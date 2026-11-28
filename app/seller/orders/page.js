@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { collection, getDocs, query, where } from "firebase/firestore";
@@ -17,6 +17,14 @@ import { requestItemAdvance } from "@/lib/sellerFulfilmentClient";
 import { deliveryTiming, formatIst, relativeToNow } from "@/lib/orderTiming";
 import { shortOrderLabel } from "@/lib/orderSla";
 import { fetchSellerOrders } from "@/lib/sellerOrders/sellerOrdersClient";
+import { BULK_ACCEPT_MAX, bulkAcceptEligibility } from "@/lib/sellerOrders/bulkAccept";
+
+const BULK_STATUS_TEXT = {
+  accepted: "Accepted",
+  partial: "Partly accepted",
+  already: "Already accepted — nothing to do",
+  failed: "Not accepted",
+};
 
 // Seller Orders — backed by the seller's own `sellerOrders` records.
 //
@@ -48,14 +56,18 @@ export default function SellerOrdersPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [busyKey, setBusyKey] = useState(null);
+  // The parent order's status per orderId, from the seller-scoped view: a
+  // cancelled order keeps its items' stages on the seller record, so it is
+  // the only way the page can tell it is closed (display only — the server
+  // refuses it regardless).
+  const [orderStatusByOrder, setOrderStatusByOrder] = useState({});
+  // Bulk Order Processing (V1): selected orderIds, the confirm step, results.
+  const [selected, setSelected] = useState(() => new Set());
+  const [confirming, setConfirming] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkResult, setBulkResult] = useState(null);
 
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
-      if (!firebaseUser) {
-        router.push("/vendor-login");
-        return;
-      }
-
+  const loadRecords = useCallback(async (firebaseUser) => {
       try {
         const snapshot = await getDocs(
           query(
@@ -85,6 +97,7 @@ export default function SellerOrdersPage() {
         const deliveryMap = {};
         const views = (await fetchSellerOrders()) || [];
         const viewByOrder = new Map(views.map((v) => [v.orderId, v]));
+        setOrderStatusByOrder(Object.fromEntries(views.map((v) => [v.orderId, v.orderStatus])));
         for (const record of list) {
           const v = viewByOrder.get(record.orderId);
           if (!v) continue;
@@ -102,10 +115,59 @@ export default function SellerOrdersPage() {
       } finally {
         setLoading(false);
       }
+  }, []);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (firebaseUser) => {
+      if (!firebaseUser) {
+        router.push("/vendor-login");
+        return;
+      }
+      loadRecords(firebaseUser);
     });
 
     return () => unsub();
-  }, [router]);
+  }, [router, loadRecords]);
+
+  const toggleSelected = (orderId) => {
+    setBulkResult(null);
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(orderId)) next.delete(orderId);
+      else next.add(orderId);
+      return next;
+    });
+  };
+  const clearSelection = () => setSelected(new Set());
+
+  // Accept every selected order (Confirmed -> Packed for each of this
+  // seller's items still at Confirmed) through app/api/seller/bulk-accept-orders,
+  // which re-checks ownership and eligibility for every order and item.
+  const runBulkAccept = async () => {
+    const user = auth.currentUser;
+    if (!user || bulkBusy) return;
+    setBulkBusy(true);
+    try {
+      const res = await fetch("/api/seller/bulk-accept-orders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${await user.getIdToken()}` },
+        body: JSON.stringify({ orderIds: [...selected] }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setBulkResult({ error: data?.error || `Could not accept the selected orders (error ${res.status}). Nothing was changed.` });
+      } else {
+        setBulkResult(data);
+        clearSelection();
+        await loadRecords(user);
+      }
+    } catch {
+      setBulkResult({ error: "The request did not finish. You can safely try again — orders already accepted are not changed twice." });
+    } finally {
+      setBulkBusy(false);
+      setConfirming(false);
+    }
+  };
 
   // Advancing goes through the server so the parent order's derived status is
   // recalculated in the same transaction. A direct write is refused by the
@@ -168,6 +230,29 @@ export default function SellerOrdersPage() {
       record.customerName?.toLowerCase().includes(search.toLowerCase())
   );
 
+  // Bulk accept: which visible orders can be selected, and the selection's totals.
+  const eligibilityOf = (record) => bulkAcceptEligibility(record, orderStatusByOrder[record.orderId]);
+  const eligibleVisible = filtered.filter((record) => eligibilityOf(record).ok);
+  const allVisibleSelected = eligibleVisible.length > 0 && eligibleVisible.every((r) => selected.has(r.orderId));
+  const selectedRecords = records.filter((r) => selected.has(r.orderId));
+  const selectedItems = selectedRecords.reduce((sum, r) => {
+    const e = eligibilityOf(r);
+    return sum + (e.ok ? e.items : 0);
+  }, 0);
+  const labelFor = (orderId) => {
+    const r = records.find((x) => x.orderId === orderId);
+    return r?.orderNumber || shortOrderLabel(orderId || "");
+  };
+  const toggleAllVisible = () => {
+    setBulkResult(null);
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) eligibleVisible.forEach((r) => next.delete(r.orderId));
+      else eligibleVisible.slice(0, Math.max(0, BULK_ACCEPT_MAX - next.size)).forEach((r) => next.add(r.orderId));
+      return next;
+    });
+  };
+
   return (
     <div className="p-5">
       <div className="bg-gradient-to-r from-green-600 to-blue-600 text-white p-6 rounded-3xl mb-6">
@@ -190,6 +275,57 @@ export default function SellerOrdersPage() {
         className="w-full border p-4 rounded-2xl mb-6"
       />
 
+      {/* Bulk accept — select orders, then accept them together. */}
+      {records.length > 0 && (
+        <div className="mb-4 flex flex-wrap items-center gap-3 rounded-2xl bg-white p-4 shadow">
+          <label className="flex items-center gap-2 font-medium">
+            <input
+              type="checkbox"
+              className="h-5 w-5"
+              checked={allVisibleSelected}
+              disabled={eligibleVisible.length === 0 || bulkBusy}
+              onChange={toggleAllVisible}
+            />
+            Select all orders ready to accept ({eligibleVisible.length})
+          </label>
+          {selected.size > 0 && (
+            <>
+              <span className="text-sm text-gray-600">{selected.size} selected</span>
+              <button type="button" onClick={clearSelection} disabled={bulkBusy} className="text-sm font-semibold text-blue-600 hover:underline">
+                Clear selection
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {bulkResult && (
+        <div className="mb-6 rounded-2xl border bg-white p-4 shadow">
+          {bulkResult.error ? (
+            <p className="text-red-700">{bulkResult.error}</p>
+          ) : (
+            <>
+              <p className="font-semibold">
+                {bulkResult.summary.accepted + bulkResult.summary.partial} order
+                {bulkResult.summary.accepted + bulkResult.summary.partial === 1 ? "" : "s"} accepted
+                {bulkResult.summary.failed ? ` · ${bulkResult.summary.failed} not accepted` : ""}
+                {bulkResult.summary.already ? ` · ${bulkResult.summary.already} already accepted` : ""}
+              </p>
+              <ul className="mt-2 space-y-1 text-sm">
+                {bulkResult.results.map((r) => (
+                  <li key={r.orderId} className={r.status === "failed" || r.status === "partial" ? "text-red-700" : r.status === "already" ? "text-gray-600" : "text-green-700"}>
+                    <span className="font-medium">{labelFor(r.orderId)}</span>: {BULK_STATUS_TEXT[r.status]}
+                    {r.accepted ? ` (${r.accepted} product${r.accepted === 1 ? "" : "s"})` : ""}
+                    {r.errors.length ? ` — ${r.errors.join(" ")}` : ""}
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+          <button type="button" onClick={() => setBulkResult(null)} className="mt-2 text-sm text-blue-600 hover:underline">Dismiss</button>
+        </div>
+      )}
+
       {records.length === 0 ? (
         <div className="bg-white p-10 rounded-3xl text-center shadow">
           <p className="text-gray-500 text-lg">
@@ -211,11 +347,30 @@ export default function SellerOrdersPage() {
             return (
               <div
                 key={record.id}
-                className="bg-white border rounded-xl p-5 shadow"
+                className={`bg-white border rounded-xl p-5 shadow ${selected.has(record.orderId) ? "ring-2 ring-green-500" : ""}`}
               >
-                <h2 className="font-bold text-lg break-words" title={record.orderId}>
-                  Order ID: {record.orderNumber || shortOrderLabel(record.orderId || "")}
-                </h2>
+                <div className="flex items-start gap-3">
+                  {(() => {
+                    const e = eligibilityOf(record);
+                    return e.ok ? (
+                      <input
+                        type="checkbox"
+                        aria-label={`Select order ${record.orderNumber || record.orderId}`}
+                        className="mt-1 h-5 w-5 shrink-0"
+                        checked={selected.has(record.orderId)}
+                        disabled={bulkBusy || (!selected.has(record.orderId) && selected.size >= BULK_ACCEPT_MAX)}
+                        onChange={() => toggleSelected(record.orderId)}
+                      />
+                    ) : (
+                      <span className="mt-1 shrink-0 rounded-full bg-gray-100 px-2 py-0.5 text-[11px] text-gray-500" title="Not available for bulk accept">
+                        {e.reason}
+                      </span>
+                    );
+                  })()}
+                  <h2 className="font-bold text-lg break-words" title={record.orderId}>
+                    Order ID: {record.orderNumber || shortOrderLabel(record.orderId || "")}
+                  </h2>
+                </div>
 
                 <p className="break-words">Customer: {record.customerName || "Customer"}</p>
 
@@ -351,6 +506,59 @@ export default function SellerOrdersPage() {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Bulk action bar — shown while orders are selected. */}
+      {selected.size > 0 && (
+        <>
+          <div className="h-24" aria-hidden="true" />
+          <div className="fixed inset-x-0 bottom-0 z-40 border-t bg-white/95 p-3 shadow-lg backdrop-blur sm:p-4">
+            <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3">
+              <p className="text-sm sm:text-base">
+                <span className="font-semibold">{selected.size}</span> order{selected.size === 1 ? "" : "s"} selected ·{" "}
+                {selectedItems} product{selectedItems === 1 ? "" : "s"} to accept
+              </p>
+              <div className="flex gap-2">
+                <button type="button" onClick={clearSelection} disabled={bulkBusy} className="rounded-lg border px-4 py-2 font-semibold text-gray-700">
+                  Clear
+                </button>
+                <button type="button" onClick={() => setConfirming(true)} disabled={bulkBusy} className="rounded-lg bg-green-600 px-4 py-2 font-semibold text-white hover:bg-green-700 disabled:opacity-60">
+                  Accept selected
+                </button>
+              </div>
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* Confirmation before anything is changed. */}
+      {confirming && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 p-4 sm:items-center" role="dialog" aria-modal="true">
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-xl">
+            <h2 className="text-lg font-bold">Accept {selected.size} order{selected.size === 1 ? "" : "s"}?</h2>
+            <p className="mt-2 text-sm text-gray-600">
+              Every product of yours still at &quot;Confirmed&quot; in these orders will be marked{" "}
+              <span className="font-semibold">Accept</span> ({selectedItems} product{selectedItems === 1 ? "" : "s"}). This is the same step as
+              pressing MARK ACCEPT on each product and can&apos;t be undone.
+            </p>
+            <ul className="mt-3 max-h-40 overflow-y-auto rounded-lg bg-gray-50 p-3 text-sm">
+              {selectedRecords.map((r) => (
+                <li key={r.orderId}>
+                  {r.orderNumber || shortOrderLabel(r.orderId || "")} — {r.customerName || "Customer"}
+                </li>
+              ))}
+            </ul>
+            <p className="mt-2 text-xs text-gray-500">Each order is checked again before it is accepted. Any that can&apos;t be accepted are listed afterwards with the reason.</p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button type="button" onClick={() => setConfirming(false)} disabled={bulkBusy} className="rounded-lg border px-4 py-2 font-semibold text-gray-700">
+                Cancel
+              </button>
+              <button type="button" onClick={runBulkAccept} disabled={bulkBusy} className="rounded-lg bg-green-600 px-4 py-2 font-semibold text-white hover:bg-green-700 disabled:opacity-60">
+                {bulkBusy ? "Accepting…" : "Accept orders"}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
