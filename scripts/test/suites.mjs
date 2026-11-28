@@ -72,6 +72,8 @@ export const suites = [
   { name: "bulk-upload", file: "scripts/test/bulk-upload/route.mts", ...fs("firestore"), harness: true },
   { name: "bulk-edit-rules", file: "scripts/test/bulk-edit/run.test.mts", emulators: "" },
   { name: "bulk-edit", file: "scripts/test/bulk-edit/route.mts", ...fs("firestore"), harness: true },
+  { name: "variant-matrix-rules", file: "scripts/test/variant-matrix/run.test.mts", emulators: "" },
+  { name: "variant-matrix", file: "scripts/test/variant-matrix/route.mts", ...fs("firestore"), harness: true },
   { name: "product-mrp-rules", file: "scripts/test/product-mrp/rules.test.mts", ...fs("firestore") },
   { name: "product-mrp", file: "scripts/test/product-mrp/run.mts", ...fs("firestore"), harness: true },
   { name: "seller-settlement-rules", file: "scripts/test/seller-settlement/rules.test.mts", ...fs("firestore") },

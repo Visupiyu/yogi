@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useParams } from "next/navigation";
+import Link from "next/link";
 
 import {
   doc,
@@ -124,11 +125,23 @@ export default function EditProductPage() {
 
     <div className="mx-auto max-w-7xl p-4 sm:p-6">
 
-      <h1 className="mb-8 text-3xl font-bold">
+      <div className="mb-8 flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
 
-        Edit Product
+        <h1 className="text-3xl font-bold">
 
-      </h1>
+          Edit Product
+
+        </h1>
+
+        {/* Every variant's price and stock in one grid (lib/products/variantMatrix.ts). */}
+        <Link
+          href={`/seller/products/variants/${product.id}`}
+          className="rounded-xl border border-indigo-200 bg-white px-5 py-3 font-semibold text-indigo-700 hover:bg-indigo-50"
+        >
+          Manage Variants (grid)
+        </Link>
+
+      </div>
 
       <ProductForm
 
