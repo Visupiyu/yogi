@@ -137,7 +137,7 @@ return (
       </div>
 
       <div className="mt-6">
-        <LowStockProducts products={products?.restock || []} loading={dataLoading} />
+        <LowStockProducts />
       </div>
 
       {/* SECONDARY STATS */}

@@ -17,6 +17,7 @@ const navItems = [
   { href: "/seller#add-product", label: "Add Product", icon: "➕" },
   { href: "/seller#products", label: "Products", icon: "🏷️" },
   { href: "/seller/inventory", label: "Inventory", icon: "📋" },
+  { href: "/seller/inventory/low-stock", label: "Low Stock Alerts", icon: "⚠️" },
   { href: "/seller/store", label: "My Store", icon: "🛍️" },
   { href: "/seller/settings", label: "Store Settings", icon: "🏬" },
   { href: "/seller/business", label: "Seller Business", icon: "🏢" },
@@ -198,10 +199,16 @@ export default function SellerLayout({ children }) {
         <nav className="flex-1 overflow-y-auto p-4 space-y-1.5">
           {navItems.map((item) => {
             const base = item.href.split("#")[0];
+            // The most specific matching item wins (e.g. Low Stock Alerts
+            // under Inventory), so only one item is highlighted.
+            const moreSpecific = navItems.some((other) => {
+              const otherBase = other.href.split("#")[0];
+              return otherBase.length > base.length && otherBase.startsWith(base + "/") && pathname.startsWith(otherBase);
+            });
             const active =
               base === "/seller"
                 ? pathname === "/seller"
-                : pathname.startsWith(base);
+                : pathname.startsWith(base) && !moreSpecific;
 
             return (
               <Link
