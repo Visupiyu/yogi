@@ -77,12 +77,23 @@ return (
 
       </div>
 
-      <Link
-        href="/seller/products/add"
-        className="rounded-lg bg-blue-600 px-5 py-3 text-white hover:bg-blue-700"
-      >
-        + Add Product
-      </Link>
+      <div className="flex flex-wrap gap-3">
+
+        <Link
+          href="/seller/inventory/low-stock"
+          className="rounded-lg border border-amber-300 bg-amber-50 px-5 py-3 font-medium text-amber-800 hover:bg-amber-100"
+        >
+          ⚠️ Low Stock Alerts
+        </Link>
+
+        <Link
+          href="/seller/products/add"
+          className="rounded-lg bg-blue-600 px-5 py-3 text-white hover:bg-blue-700"
+        >
+          + Add Product
+        </Link>
+
+      </div>
 
     </div>
 
