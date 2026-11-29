@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { logAIError } from "@/lib/ai/client";
 import { answerProductQuestion } from "@/lib/ai/customer/productQA";
 import { verifyRequestUser } from "@/lib/serverAuth";
 import { getAdminDb } from "@/lib/firebaseAdmin";
@@ -97,7 +98,7 @@ export async function POST(request: Request) {
   } catch (error) {
     // Log the real cause server-side only — provider errors can carry
     // internal details that shouldn't reach the browser.
-    console.error("Product Q&A AI error:", error);
+    logAIError("Product Q&A AI error:", error);
     return NextResponse.json(
       { error: "Couldn't answer that right now. Please try again." },
       { status: 500 }

@@ -11,7 +11,28 @@
 // NEXT_PUBLIC_ prefix) — this file must only ever be imported from
 // app/api/** route handlers, never from a "use client" component.
 
-import { GoogleGenAI, type Content } from "@google/genai";
+import { GoogleGenAI, type Content, type HttpRetryOptions } from "@google/genai";
+
+// Retry for Gemini's transient "model is currently experiencing high demand"
+// (HTTP 503 UNAVAILABLE) — seen in production on 2026-11-29. Uses the SDK's
+// own bounded exponential backoff (HttpRetryOptions -> p-retry), which is OFF
+// unless configured, so no retry loop of our own. Deliberately narrow:
+//   - 503 only. 429 (quota), 400/401/403/404 and every other status are
+//     returned at once — retrying them cannot help, and retrying a quota
+//     error would only burn more quota.
+//   - 3 attempts in total (1 + 2 retries), 0.5 s then 1 s, each capped at
+//     2 s, with jitter so many clients do not retry in lockstep. Worst case
+//     about 3 s of extra wait per Gemini request.
+// Applies to every Gemini request made through this client (each round of a
+// tool-calling chat is its own request).
+export const GEMINI_RETRY_OPTIONS: HttpRetryOptions = {
+  attempts: 3,
+  initialDelay: 0.5,
+  maxDelay: 2,
+  expBase: 2,
+  jitter: 1,
+  httpStatusCodes: [503],
+};
 
 let client: GoogleGenAI | null = null;
 
@@ -25,10 +46,37 @@ function getClient(): GoogleGenAI {
   }
 
   if (!client) {
-    client = new GoogleGenAI({ apiKey });
+    client = new GoogleGenAI({ apiKey, httpOptions: { retryOptions: GEMINI_RETRY_OPTIONS } });
   }
 
   return client;
+}
+
+// ==========================================
+// Safe logging
+// ==========================================
+//
+// AI requests and tool results carry business data (a seller's sales and
+// earnings, order details, customer questions). None of it is ever logged:
+// not prompts, not responses, not tool arguments or results. Only
+// operational metadata is — which step, whether it worked, how long it took,
+// and for a Gemini (provider) error its HTTP status and Google's own error
+// message, which describes the failure (e.g. "model is currently
+// experiencing high demand") and never echoes request content.
+
+/** Safe description of an error: name and status / code; a message only for Gemini's own errors. */
+export function safeErrorInfo(error: unknown): { name: string; status: number | string | null; message?: string } {
+  const e = (error && typeof error === "object" ? error : {}) as { name?: unknown; status?: unknown; code?: unknown; message?: unknown };
+  const name = typeof e.name === "string" ? e.name : "Error";
+  const status = typeof e.status === "number" || typeof e.status === "string" ? e.status : typeof e.code === "number" || typeof e.code === "string" ? e.code : null;
+  // The SDK's ApiError: Google's response to the request, not our data.
+  const isProviderError = name === "ApiError" && typeof e.status === "number";
+  return isProviderError && typeof e.message === "string" ? { name, status, message: e.message.slice(0, 300) } : { name, status };
+}
+
+/** Logs a failed AI request — metadata only (see above). */
+export function logAIError(label: string, error: unknown): void {
+  console.error(label, safeErrorInfo(error));
 }
 
 // gemini-2.5-flash was retired for new API keys as of this writing —
@@ -201,15 +249,22 @@ export async function chatWithTools({
     for (const call of functionCalls) {
       const name = call.name ?? "";
       let response: Record<string, unknown>;
+      const startedAt = Date.now();
       try {
         const args = call.args ?? {};
         const output = await executeTool(name, args);
-        console.log(`AI Engine: tool ${name} round ${round + 1} ->`, JSON.stringify(output).slice(0, 500));
+        // Metadata only — the tool's arguments and result (e.g. a seller's
+        // earnings) are never logged.
+        console.log(`AI Engine: tool ${name} round ${round + 1} ok`, { ms: Date.now() - startedAt });
         toolCalls.push({ name, args, output });
         response = { output };
       } catch (error) {
         const message = error instanceof Error ? error.message : "Tool execution failed.";
-        console.error(`AI Engine: tool ${name} round ${round + 1} threw:`, error);
+        // The error's name only: a tool's error message may carry its data.
+        console.error(`AI Engine: tool ${name} round ${round + 1} failed`, {
+          ms: Date.now() - startedAt,
+          error: error instanceof Error ? error.name : "unknown",
+        });
         response = { error: message };
       }
       responseParts.push({

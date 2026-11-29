@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { logAIError } from "@/lib/ai/client";
 import { generateProductContent } from "@/lib/ai/seller/contentGenerator";
 import { verifyRequestUser } from "@/lib/serverAuth";
 import { getAdminDb } from "@/lib/firebaseAdmin";
@@ -90,7 +91,7 @@ export async function POST(request: Request) {
   } catch (error) {
     // Log the real cause server-side only — provider errors can carry
     // internal details that shouldn't reach the browser.
-    console.error("Seller AI content generation error:", error);
+    logAIError("Seller AI content generation error:", error);
     return NextResponse.json(
       { error: "Couldn't generate content right now. Please try again." },
       { status: 500 }

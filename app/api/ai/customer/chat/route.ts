@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { chatWithTools, type ChatTurn, type ToolCallRecord } from "@/lib/ai/client";
+import { chatWithTools, type ChatTurn, type ToolCallRecord, logAIError } from "@/lib/ai/client";
 import { customerTools } from "@/lib/ai/tools/customerTools";
 import { buildToolRegistry } from "@/lib/ai/tools/types";
 import { verifyRequestUser } from "@/lib/serverAuth";
@@ -134,7 +134,7 @@ export async function POST(request: Request) {
   } catch (error) {
     // Log the real cause server-side only — provider and Firestore errors can
     // carry internal details that shouldn't reach the browser.
-    console.error("Customer AI chat error:", error);
+    logAIError("Customer AI chat error:", error);
     return NextResponse.json({ error: "Couldn't get a response right now. Please try again." }, { status: 500 });
   }
 }
