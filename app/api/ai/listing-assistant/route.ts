@@ -4,6 +4,7 @@ import { isWithinRateLimit } from "@/lib/rateLimit";
 import { findSellerVendor } from "@/lib/sellerBusinessServer";
 import { buildListingInput } from "@/lib/ai/seller/listingAssistantShared";
 import { generateListing } from "@/lib/ai/seller/listingAssistant";
+import { logAIError } from "@/lib/ai/client";
 
 // ---------------------------------------------------------------------------
 // AI Product Listing Assistant (V1) — POST { title, brand, model, category,
@@ -48,9 +49,10 @@ export async function POST(request: Request) {
     const { output, removedClaims } = await generateListing(checked.input);
     return Response.json({ ...output, removedClaims });
   } catch (error) {
-    // The cause server-side only — provider errors can carry internal details.
-    const e = (error && typeof error === "object" ? error : {}) as { code?: unknown; status?: unknown; message?: unknown };
-    console.error("AI listing assistant failed:", { code: e.code ?? e.status ?? null, message: String(e.message ?? error).slice(0, 300) });
+    // Metadata only (lib/ai/client.ts logAIError): error name and status, plus
+    // Gemini's own error message — never an application error's message, the
+    // seller's input or the generated text. The browser gets a generic message.
+    logAIError("AI listing assistant failed:", error);
     return Response.json({ error: "Couldn't generate suggestions right now. Please try again." }, { status: 500 });
   }
 }
