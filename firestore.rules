@@ -1570,6 +1570,14 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Low-stock digest state (app/api/cron/low-stock-alerts): which items a
+    // seller was last told are low / out of stock. Fully server-only — the
+    // Admin SDK bypasses these rules; no client, the seller included, may
+    // read or change it (a seller could otherwise silence their own alerts).
+    match /lowStockAlertState/{sellerUid} {
+      allow read, write: if false;
+    }
+
     match /withdrawals/{withdrawalId} {
       allow read: if isAdmin() || isOwnerEmail(resource.data.vendorEmail);
       // vendorEmail was the ONLY field bound to the caller. vendorId and
