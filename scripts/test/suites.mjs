@@ -74,6 +74,8 @@ export const suites = [
   { name: "bulk-edit", file: "scripts/test/bulk-edit/route.mts", ...fs("firestore"), harness: true },
   { name: "low-stock-rules", file: "scripts/test/low-stock/run.test.mts", emulators: "" },
   { name: "low-stock", file: "scripts/test/low-stock/route.mts", ...fs("firestore"), harness: true },
+  { name: "low-stock-alerts-rules", file: "scripts/test/low-stock-alerts/run.test.mts", emulators: "" },
+  { name: "low-stock-alerts", file: "scripts/test/low-stock-alerts/route.mts", ...fs("firestore"), harness: true },
   { name: "bulk-orders-rules", file: "scripts/test/bulk-orders/run.test.mts", emulators: "" },
   { name: "bulk-orders", file: "scripts/test/bulk-orders/route.mts", ...fs("firestore"), harness: true },
   { name: "ai-client", file: "scripts/test/ai-client/run.test.mts", emulators: "" },
