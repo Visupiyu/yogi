@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { chatWithTools, type ChatTurn } from "@/lib/ai/client";
+import { chatWithTools, type ChatTurn, logAIError } from "@/lib/ai/client";
 import { adminTools } from "@/lib/ai/tools/adminTools";
 import { buildToolRegistry } from "@/lib/ai/tools/types";
 import { verifyRequestUser } from "@/lib/serverAuth";
@@ -63,7 +63,7 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ reply: result.text });
   } catch (error) {
-    console.error("Admin AI chat error:", error);
+    logAIError("Admin AI chat error:", error);
     // Same safe message as the customer/seller chat routes — the provider's
     // raw error text (which can carry request details) stays in the server log.
     return NextResponse.json({ error: "Couldn't get a response right now. Please try again." }, { status: 500 });
