@@ -10,6 +10,8 @@ import {
   type LastUploadDraft,
 } from "@/lib/products/lastUpload";
 import CategorySelector from "./CategorySelector";
+import ListingAssistant from "./ListingAssistant";
+import { findNodeById } from "@/lib/catalog/categoryUtils";
 import BrandSelector from "./BrandSelector";
 import VariantSelector from "./VariantSelector";
 import SpecificationForm from "./SpecificationForm";
@@ -253,6 +255,10 @@ const [imagePreviews, setImagePreviews] = useState<string[]>(
     useState("");
     const router = useRouter();
 
+  // AI Listing Assistant panel (./ListingAssistant). Suggestions are applied
+  // into the form only when the seller chooses; nothing is saved by it.
+  const [showAssistant, setShowAssistant] = useState(false);
+
   // ==========================================
   // Start Fresh
   // ==========================================
@@ -342,6 +348,31 @@ const [imagePreviews, setImagePreviews] = useState<string[]>(
     }));
 
   };
+
+  // What the AI Listing Assistant may change: title (through updateTitle, so
+  // the slug follows exactly as when typing), short title and description.
+  // Nothing else — price, stock, SKU, GST, category, images, variants — is
+  // reachable from here.
+  const applyAssistantSuggestion = (patch: {
+    title?: string;
+    shortTitle?: string;
+    description?: string;
+  }) => {
+    if (typeof patch.title === "string") updateTitle(patch.title);
+    setProduct((prev) => ({
+      ...prev,
+      ...(typeof patch.shortTitle === "string" ? { shortTitle: patch.shortTitle } : {}),
+      ...(typeof patch.description === "string" ? { description: patch.description } : {}),
+    }));
+  };
+
+  // The category's readable name for the assistant (most specific level chosen).
+  const assistantCategoryName = (() => {
+    const id = product.leafCategoryId || product.subCategoryId || product.categoryId || "";
+    if (!id) return "";
+    if (id.startsWith("CUSTOM:")) return id.slice("CUSTOM:".length);
+    return findNodeById(id)?.name || "";
+  })();
 
   const updateBrand = (
 
@@ -801,11 +832,38 @@ className="space-y-8"
 
 <div className="rounded-xl border bg-white p-4 sm:p-6 shadow-sm">
 
-<h2 className="mb-6 text-2xl font-bold">
+<div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+
+<h2 className="text-2xl font-bold">
 
 Basic Information
 
 </h2>
+
+<button
+  type="button"
+  onClick={() => setShowAssistant((open) => !open)}
+  className="rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-2 text-sm font-semibold text-indigo-700 hover:bg-indigo-100"
+>
+  ✨ AI Listing Assistant
+</button>
+
+</div>
+
+{showAssistant && (
+  <ListingAssistant
+    context={{
+      title: product.title || "",
+      brand: product.brand || "",
+      model: product.model || "",
+      category: assistantCategoryName,
+      description: product.description || "",
+    }}
+    onApply={applyAssistantSuggestion}
+    onClose={() => setShowAssistant(false)}
+    isEditing={isEditing}
+  />
+)}
 
 <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
 
