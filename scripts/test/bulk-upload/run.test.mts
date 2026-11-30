@@ -7,7 +7,9 @@
  * are read with the spreadsheet's own row numbers; every row rule — required
  * columns, the ₹499 / MRP pricing policy, GST slab, whole-unit stock, return
  * days, category, SKU, photos — is enforced; duplicate SKUs in one file are
- * flagged; and the server's re-check accepts only the bulk product shape with
+ * flagged; a blank SKU is allowed (but not a missing SKU column), matched by
+ * title + brand + model + leaf category, and given a generated SKU; and the
+ * server's re-check accepts only the bulk product shape with
  * photos from this seller's own Storage folder, rebuilding the product itself.
  *
  * Run: npx tsx scripts/test/bulk-upload/run.test.mts
@@ -15,10 +17,11 @@
 import * as XLSX from "xlsx";
 import {
   BULK_COLUMNS, BULK_PRODUCT_KEYS, CATEGORIES_SHEET, INSTRUCTIONS_SHEET, MAX_BULK_ROWS, TEMPLATE_SHEET,
-  categoryOptions, checkSubmittedBulkProduct, draftFromRow, isOwnProductImageUrl, markDuplicateSkus,
-  resolveCategoryCode, rowsFromSheet, withImages, type RawBulkRow,
+  blankSkuMatches, categoryOptions, checkSubmittedBulkProduct, draftFromRow, duplicateMessage, importSummaryMessage,
+  isOwnProductImageUrl, markDuplicateSkus, productFingerprint, resolveCategoryCode, rowsFromSheet, withImages, type RawBulkRow,
 } from "../../../lib/products/bulkUpload.ts";
 import { buildTemplateWorkbook, readProductsMatrix } from "../../../lib/products/bulkTemplate.ts";
+import { autoSkuProductDocId, bulkProductDocId, generateBulkSku } from "../../../lib/products/bulkUploadServer.ts";
 import { SELLER_PRODUCT_FIELDS } from "../../../lib/products/sellerProductFields.ts";
 
 let pass = 0, fail = 0;
@@ -52,7 +55,17 @@ const has = (errs: string[], re: RegExp) => errs.some((e) => re.test(e));
   check("T4 every Categories-sheet code resolves to a real path (and the list is the full catalog)",
     cats.length === categoryOptions().length && cats.length > 300 && cats.every((c) => !!resolveCategoryCode(String(c[0]))), String(cats.length));
   const instr = JSON.stringify(XLSX.utils.sheet_to_json(wb.Sheets[INSTRUCTIONS_SHEET], { header: 1 }));
-  check("T5 Instructions state the ₹499 minimum and the duplicate-safe re-upload", instr.includes("₹499") && /never creates duplicates/.test(instr));
+  check("T5 Instructions state the ₹499 minimum and when importing the same rows again is safe",
+    instr.includes("₹499") && /import the same unchanged rows again: while a product added from a row is still in your products/.test(instr));
+  check("T7 Instructions explain the matching limits and never promise that a re-upload can't create duplicates",
+    /matched a product added another way \(for example with Add Product/.test(instr) && /uploading the same row again can add a second product/.test(instr) &&
+    /Changing the brand or category with Edit can also change the SKU/.test(instr) && /remove rows for products you already have/.test(instr) &&
+    !/never creates? duplicates|never add(s|ed)? (it |them )?(again|twice)/i.test(instr));
+  const instrRows = XLSX.utils.sheet_to_json<string[]>(wb.Sheets[INSTRUCTIONS_SHEET], { header: 1 });
+  const skuRow = instrRows.find((r) => /^SKU/.test(String(r[0])));
+  check("T6 the template keeps a 'SKU (optional)' column; Instructions mark it not required, explain blank cells and their matching, and never say each product needs a SKU",
+    matrix[0].includes("SKU (optional)") && skuRow?.[1] === "No" && /leave its cells blank/.test(instr) && /FAS-LUM-P000123/.test(instr) &&
+    /Product Name, Brand, Model and Category Code/.test(instr) && !/needs its own SKU/.test(instr), JSON.stringify(skuRow));
 }
 
 // ---- reading a filled sheet ----
@@ -80,6 +93,15 @@ const has = (errs: string[], re: RegExp) => errs.some((e) => re.test(e));
   const tooMany = rowsFromSheet([HEADERS, ...Array.from({ length: MAX_BULK_ROWS + 1 }, (_, i) => [`S${i}`])]);
   check(`S5 more than ${MAX_BULK_ROWS} products in one file is refused`, !tooMany.ok && /at most 50/.test((tooMany as any).error));
   const lowerHeaders = rowsFromSheet([HEADERS.map((h) => h.toLowerCase().replace(" *", "")), BULK_COLUMNS.map((c) => (base as any)[c.key])]);
+  const line = BULK_COLUMNS.map((c) => (base as any)[c.key]);
+  const withSkuHeader = (h: string) => rowsFromSheet([HEADERS.map((x) => (x === "SKU (optional)" ? h : x)), line]);
+  check("S7 old ('SKU *'), plain ('SKU') and new SKU headers are all read as the SKU",
+    ["SKU *", "SKU", "SKU (optional)"].every((h) => { const r = withSkuHeader(h); return r.ok && r.rows[0].cells.sku === "LAMP-001"; }));
+  const renamed = withSkuHeader("Seller SKU");
+  const removed = rowsFromSheet([HEADERS.filter((h) => h !== "SKU (optional)"), line.slice(1)]);
+  check("S8 a renamed or removed SKU column is refused (the seller's SKUs are never silently replaced)",
+    [renamed, removed].every((r) => !r.ok && /missing required columns: SKU\./.test((r as any).error) && /Keep the SKU column/.test((r as any).error)),
+    (renamed as any).error);
   check("S6 headers match case-insensitively and without the * marker", lowerHeaders.ok);
 }
 
@@ -102,7 +124,7 @@ const has = (errs: string[], re: RegExp) => errs.some((e) => re.test(e));
   check("R8 non-numeric price refused, never coerced", has(errorsOf({ sellingPrice: "eight hundred" }), /Selling Price must be a number/));
   check("R9 unknown category refused; a lower-case code is accepted",
     has(errorsOf({ categoryCode: "NOT_A_CATEGORY" }), /not a YOMICO category/) && errorsOf({ categoryCode: "men_tshirt_round_neck" }).length === 0);
-  check("R10 required text: SKU, name, description, brand", ["sku", "title", "description", "brand"].every((k) => errorsOf({ [k]: "" }).length > 0));
+  check("R10 required text: name, description, brand", ["title", "description", "brand"].every((k) => errorsOf({ [k]: "" }).length > 0));
   check("R11 SKU characters and HSN digits are checked", has(errorsOf({ sku: "LAMP 001!" }), /SKU may only use/) && has(errorsOf({ hsn: "61A9" }), /HSN Code must be/) && errorsOf({ hsn: 61091000 }).length === 0);
   check("R12 photos: none refused, 6 refused, repeated names counted once",
     has(errorsOf({ imageFiles: "" }), /Image Files is required/) && has(errorsOf({ imageFiles: "a,b,c,d,e,f" }), /At most 5 photos/) &&
@@ -110,6 +132,60 @@ const has = (errs: string[], re: RegExp) => errs.some((e) => re.test(e));
   const dups = markDuplicateSkus([draftFromRow(row({}, 2)), draftFromRow(row({ sku: "lamp-001" }, 3)), draftFromRow(row({ sku: "OTHER" }, 4))]);
   check("R13 the same SKU twice in one file (case-insensitive) flags BOTH rows; others untouched",
     has(dups[0].errors, /also used in row 3/) && has(dups[1].errors, /also used in row 2/) && dups[2].errors.length === 0);
+  check("R14 a blank, missing or whitespace-only SKU is valid and stays \"\" (the browser never makes one up)",
+    ["", undefined, "   ", "\u00a0"].every((sku) => { const d = draftFromRow(row({ sku })); return d.errors.length === 0 && d.sku === "" && d.product.sku === ""; }));
+  const blanks = markDuplicateSkus([draftFromRow(row({ sku: "" }, 2)), draftFromRow(row({ sku: "" }, 3))]);
+  check("R15 blank SKUs are not 'the same SKU twice'", blanks.every((d) => d.errors.length === 0));
+}
+
+// ---- blank SKU: fingerprint, ids, generated SKU ----
+{
+  const p = { title: "Brass Table Lamp", brand: "Lumo", model: "M1", leafCategoryId: "MEN_TSHIRT_ROUND_NECK" };
+  const fp = productFingerprint(p);
+  check("F1 case, whitespace and Unicode form (NFKC) are ignored, in all four fields",
+    productFingerprint({ title: "  BRASS \u00a0table\n lamp ", brand: "\uff2c\uff55\uff4d\uff4f", model: " m1 ", leafCategoryId: "men_tshirt_round_neck" }) === fp &&
+    productFingerprint({ ...p, brand: "Caf\u00e9" }) === productFingerprint({ ...p, brand: "CAFE\u0301" }));
+  check("F2 each of title, brand, model and leaf category tells products apart",
+    new Set([fp, ...Object.keys(p).map((k) => productFingerprint({ ...p, [k]: "OTHER" }))]).size === 5);
+  check("F3 price, stock, description, photos, SKU and row number are not part of it",
+    productFingerprint({ ...p, mrp: 1, sellingPrice: 2, stock: 3, description: "x", images: ["a"], thumbnail: "a", sku: "S", rowNumber: 9 }) === fp);
+  check("F4 text can't shift between fields and still match",
+    productFingerprint({ ...p, title: "A B", brand: "C" }) !== productFingerprint({ ...p, title: "A", brand: "B C" }) &&
+    productFingerprint({ ...p, title: 'A","B', brand: "C" }) !== productFingerprint({ ...p, title: "A", brand: 'B","C' }));
+  check("F5 nothing to match on without a title, brand or category; a missing model equals a blank one",
+    ["title", "brand", "leafCategoryId"].every((k) => productFingerprint({ ...p, [k]: undefined }) === "") &&
+    productFingerprint({ ...p, model: undefined }) === productFingerprint({ ...p, model: " " }));
+  check("F6 PINNED auto-v1 fingerprint and document id, and the unchanged SKU document id (changing any lets old files create duplicates)",
+    fp === "[\"brass table lamp\",\"lumo\",\"m1\",\"men_tshirt_round_neck\"]" && autoSkuProductDocId("u1", fp) === "bp_10b6277de7e5b997e51c85d466ddc0fa" &&
+    bulkProductDocId("u1", " lamp-001 ") === "bp_9047fd5179be9a26b97348274e96d5d8", `${fp} ${autoSkuProductDocId("u1", fp)}`);
+  const throws = (fn: () => unknown) => { try { fn(); return false; } catch { return true; } };
+  check("F7 a blank SKU or fingerprint can never become a (shared) document id; ids are per seller",
+    throws(() => bulkProductDocId("u1", " ")) && throws(() => autoSkuProductDocId("u1", "")) &&
+    autoSkuProductDocId("u1", fp) !== autoSkuProductDocId("u2", fp));
+
+  const m = (list: [number, string, Record<string, unknown>][]) =>
+    JSON.stringify([...blankSkuMatches(list.map(([rowNumber, sku, product]) => ({ rowNumber, sku, product })))]);
+  const other = { ...p, title: "Other" };
+  check("F8 same product in one file: blank/blank flags both; blank/SKU flags only the blank row, in either order; SKU/SKU and different products flag nothing",
+    m([[2, "", p], [3, " ", p]]) === "[[2,[3]],[3,[2]]]" && m([[2, "", p], [3, "X", p]]) === "[[2,[3]]]" &&
+    m([[2, "X", p], [3, "", p]]) === "[[3,[2]]]" && m([[2, "X", p], [3, "Y", p]]) === "[]" && m([[2, "", p], [3, "", other]]) === "[]");
+
+  const none = new Set<string>();
+  const gen = (categoryId: unknown, brand: unknown) => generateBulkSku({ categoryId, brand }, "PCT000123", none);
+  check("G1 generated SKU: FAS-LUM-P000123", gen("FASHION", "Lumo") === "FAS-LUM-P000123", gen("FASHION", "Lumo"));
+  const odd = ["H&M", "A B", "X", "\u00c9lan", "\u0936\u094d\u0930\u0940", "", undefined].map((b) => gen("FASHION", b));
+  check("G2 prefixes are cleaned to A-Z0-9 (GEN when nothing is left) and always pass the SKU rule",
+    odd.join() === ["HM", "AB", "X", "ELA", "GEN", "GEN", "GEN"].map((b) => `FAS-${b}-P000123`).join() &&
+    gen("\u0936", "!!") === "GEN-GEN-P000123" && odd.every((sku) => errorsOf({ sku }).length === 0), odd.join());
+  check("G3 a SKU already taken (any case) gets the next free suffix; a number past six digits is kept whole",
+    generateBulkSku({ categoryId: "FASHION", brand: "Lumo" }, "PCT000123", new Set(["FAS-LUM-P000123", "FAS-LUM-P000123-2"])) === "FAS-LUM-P000123-3" &&
+    generateBulkSku({ categoryId: "FASHION", brand: "Lumo" }, "PCT1234567", none) === "FAS-LUM-P1234567");
+
+  const counts = (created: number, duplicate: number, error: number) => importSummaryMessage({ ready: 0, created, duplicate, error });
+  check("M1 seller messages: a retry says the products are already there; a blank-SKU skip explains the match",
+    counts(0, 3, 0) === "No new products were added. 3 products were already in your products and skipped." &&
+    counts(1, 1, 2) === "1 product added and sent to YOMICO for review. 1 product was already in your products and skipped. 2 could not be added — see the list below." &&
+    /name, brand, model and category/.test(duplicateMessage(true)) && !/name, brand/.test(duplicateMessage(false)), counts(1, 1, 2));
 }
 
 // ---- photo URLs ----
@@ -153,6 +229,10 @@ const has = (errs: string[], re: RegExp) => errs.some((e) => re.test(e));
   check("V7 check mode needs no photos yet", errs(noPhotos, { ...opts, requireImages: false }).length === 0);
   const spaced = checkSubmittedBulkProduct({ ...good, title: "  Brass   Table Lamp ", sku: " LAMP-001 " }, opts);
   check("V8 the stored values are the server's normalised ones, not the browser's", spaced.ok && (spaced as any).product.title === "Brass Table Lamp" && (spaced as any).product.sku === "LAMP-001");
+  const { sku: _sku, ...noSku } = good as any;
+  check("V10 the server accepts a blank or absent SKU (stored value decided by the route), still refuses a malformed one",
+    [{ ...good, sku: "" }, noSku].every((x) => { const r = checkSubmittedBulkProduct(x, opts); return r.ok && r.product.sku === ""; }) &&
+    has(errs({ ...good, sku: "BAD SKU!" }), /SKU may only use/) && has(errs({ ...good, sku: null }), /sku must be text/));
   check("V9 not an object -> refused", has(errs(null), /missing/) && has(errs([good]), /missing/));
 }
 
