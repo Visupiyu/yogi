@@ -24,9 +24,8 @@ import {
   variantAttributes,
   legacySizeColor,
 } from "@/lib/products/variantSelection";
-import { categoryFields } from "@/lib/catalog/categoryFields";
 import { findNodeById } from "@/lib/catalog/categoryUtils";
-import { UNIVERSAL_SPEC_FIELDS } from "@/lib/catalog/universalSpecFields";
+import { specificationFieldsFor, specificationLabel } from "@/lib/catalog/specificationLabels";
 import { customerLoginUrl } from "@/lib/authRedirect";
 import { PRE_ORDER_DELIVERY_TEXT } from "@/lib/deliveryEstimate";
 import ProductImage from "@/components/ProductImage";
@@ -809,19 +808,13 @@ const savings = hasDiscount ? mrp - price : 0;
   // "fitType" for categories that have them defined, or free-text keys for
   // custom specs). Resolve field IDs back to their human-readable labels
   // where a matching category field definition exists; fall back to the
-  // raw key for custom specs.
-  const categoryFieldDefs: any[] =
-    categoryFields[(product as any).leafCategoryId ?? ""] ??
-    categoryFields[(product as any).subCategoryId ?? ""] ??
-    categoryFields[product.category ?? ""] ??
-    [];
-
-  const specLabel = (key: string) => {
-    const match =
-      categoryFieldDefs.find((f) => f.id === key) ||
-      UNIVERSAL_SPEC_FIELDS.find((f) => f.id === key);
-    return match?.label || key;
-  };
+  // raw key for custom specs. Same rule as the form, including categories
+  // whose definitions are grouped (lib/catalog/specificationLabels.ts).
+  const specificationFields = specificationFieldsFor({
+    leafCategoryId: (product as any).leafCategoryId,
+    subCategoryId: (product as any).subCategoryId,
+    categoryId: product.category,
+  });
 
   const displayCategoryId =
     (product as any).leafCategoryId ||
@@ -840,7 +833,7 @@ const savings = hasDiscount ? mrp - price : 0;
     ["Country of Origin", (product as any).countryOfOrigin],
     ...Object.entries((product as any).specifications || {}).map(
       ([key, value]): [string, string | undefined] => [
-        specLabel(key),
+        specificationLabel(specificationFields, key),
         value as string,
       ]
     ),
