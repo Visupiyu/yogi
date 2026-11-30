@@ -4,8 +4,10 @@
 // product per row, selects the sheet and the product photos, reviews what will
 // be added, and imports. Rules live in lib/products/bulkUpload.ts (shared with
 // the server); app/api/seller/bulk-create-products is the enforcement:
-// it re-checks every row, refuses ineligible sellers, and never creates the
-// same SKU twice.
+// it re-checks every row, refuses ineligible sellers, generates the SKU of rows
+// that leave it blank, and skips rows that match a product the seller has (by
+// SKU, or by name, brand, model and category when it is blank). The limits of
+// that matching are explained in the route, the template and on this page.
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
@@ -21,7 +23,11 @@ import {
   MAX_BULK_ROWS,
   MAX_IMAGE_BYTES,
   MAX_IMAGES_PER_PRODUCT,
+  blankSkuMatchError,
+  blankSkuMatches,
   draftFromRow,
+  duplicateMessage,
+  importSummaryMessage,
   markDuplicateSkus,
   rowsFromSheet,
   withImages,
@@ -35,7 +41,10 @@ type RowView = {
   draft: BulkRowDraft;
   status: "ready" | "duplicate" | "error" | "created";
   errors: string[];
+  /** From the server, for a created or already existing product. */
+  sku?: string;
   productNumber?: string;
+  message?: string;
 };
 
 const photoKey = (name: string) => name.trim().toLowerCase();
@@ -137,8 +146,12 @@ export default function BulkUploadPage() {
           }
           return { ...d, errors: [...d.errors, ...photoErrors] };
         });
-        // The server's own check (seller eligibility, SKUs already in your
-        // products) for every row that passed here — before any photo upload.
+        // Blank-SKU rows matching another row, over ALL rows: the server only
+        // sees the valid ones. Applied after its check, because a product
+        // that was already added must show as that, not as needing a SKU.
+        const matchingRows = blankSkuMatches(drafts);
+        // The server's own check (seller eligibility, products you already
+        // have) for every row that passed here — before any photo upload.
         const okDrafts = drafts.filter((d) => d.errors.length === 0);
         const server = new Map<number, BulkRowResult>();
         if (okDrafts.length) {
@@ -151,7 +164,12 @@ export default function BulkUploadPage() {
             if (draft.errors.length) return { draft, status: "error", errors: draft.errors };
             const r = server.get(draft.rowNumber);
             if (!r || r.status === "error") return { draft, status: "error", errors: r?.errors || ["Could not be checked."] };
-            return { draft, status: r.status === "duplicate" ? "duplicate" : "ready", errors: [] };
+            if (r.status === "duplicate") {
+              return { draft, status: "duplicate", errors: [], sku: r.sku, productNumber: r.productNumber, message: r.message };
+            }
+            const sameAs = matchingRows.get(draft.rowNumber);
+            if (sameAs) return { draft, status: "error", errors: [blankSkuMatchError(sameAs)] };
+            return { draft, status: "ready", errors: [] };
           })
         );
         setPhase("reviewed");
@@ -218,20 +236,19 @@ export default function BulkUploadPage() {
         prev.map((row) => {
           const r = byRow.get(row.draft.rowNumber);
           if (!r) return row;
-          if (r.status === "created") return { ...row, status: "created", errors: [], productNumber: r.productNumber };
-          if (r.status === "duplicate") return { ...row, status: "duplicate", errors: [] };
+          const saved = { sku: r.sku, productNumber: r.productNumber, message: r.message };
+          if (r.status === "created") return { ...row, ...saved, status: "created", errors: [] };
+          if (r.status === "duplicate") return { ...row, ...saved, status: "duplicate", errors: [] };
           return { ...row, status: "error", errors: r.errors || ["Could not be added."] };
         })
       );
-      setMessage(
-        `${res.summary.created} product${res.summary.created === 1 ? "" : "s"} added and sent to YOMICO for review.` +
-          (res.summary.error ? ` ${res.summary.error} could not be added — see the list below.` : "")
-      );
+      setMessage(importSummaryMessage(res.summary));
       setPhase("done");
     } catch (error) {
-      // Nothing is lost: photos already uploaded are reused, and products
-      // already created are recognised by SKU if the seller tries again.
-      setMessage(`${(error as Error)?.message || "The upload did not finish."} You can safely press Import again — products already added are not duplicated.`);
+      // Nothing is lost: photos already uploaded are reused, and a product
+      // this import already created is recognised by its document id (from
+      // the row's SKU, or its four details) if the seller tries again.
+      setMessage(`${(error as Error)?.message || "The upload did not finish."} You can press Import again — products this import already added will not be added twice.`);
       setPhase("reviewed");
     } finally {
       setProgress("");
@@ -285,6 +302,7 @@ export default function BulkUploadPage() {
               <h2 className="mt-1 text-lg font-bold text-gray-900">Download the template</h2>
               <p className="mt-1 text-sm text-gray-500">
                 Fill one product per row. The Instructions and Categories sheets explain every column.
+                SKU is optional: keep the column, and leave a cell blank to have YOMICO create that SKU.
                 Selling price must be at least ₹{MIN_SELLING_PRICE}.
               </p>
               <button type="button" onClick={handleDownloadTemplate} className="mt-4 rounded-xl bg-indigo-600 px-5 py-3 font-semibold text-white transition hover:bg-indigo-700">
@@ -371,7 +389,14 @@ export default function BulkUploadPage() {
 
               {counts.error > 0 && phase !== "done" && (
                 <p className="mt-3 text-sm text-gray-500">
-                  Rows that need fixing are skipped. Fix them in your sheet and upload it again — products already added will not be duplicated.
+                  Rows that need fixing are skipped. Fix them in your sheet and upload it again, without the rows for products you already have.
+                </p>
+              )}
+              {(counts.error > 0 || counts.duplicate > 0 || counts.created > 0) && (
+                <p className="mt-3 text-sm text-gray-500">
+                  Before uploading this sheet again, remove rows for products you already have. Rows are matched by SKU or, if it is blank, by
+                  name, brand, model and category. If those details change in the sheet or in your products, a row can add a second product,
+                  even if it was skipped before. See the template&apos;s Instructions sheet.
                 </p>
               )}
               {progress && <p className="mt-3 text-sm font-medium text-indigo-700">{progress}</p>}
@@ -394,7 +419,11 @@ export default function BulkUploadPage() {
                     {rows.map((row) => (
                       <tr key={row.draft.rowNumber} className="border-b align-top last:border-0">
                         <td className="py-3 pr-3 text-gray-500">{row.draft.rowNumber}</td>
-                        <td className="py-3 pr-3 font-mono text-xs">{row.draft.sku || "—"}</td>
+                        <td className="py-3 pr-3 font-mono text-xs">{row.sku || row.draft.sku || (
+                            <span className="font-sans text-gray-500">
+                              {row.status === "ready" ? "Auto — created on import" : row.status === "error" ? "Auto" : "—"}
+                            </span>
+                          )}</td>
                         <td className="py-3 pr-3 font-medium text-gray-900">{row.draft.title || "—"}</td>
                         <td className="py-3 pr-3">
                           {typeof row.draft.product.sellingPrice === "number" ? `₹${row.draft.product.sellingPrice}` : "—"}
@@ -406,7 +435,12 @@ export default function BulkUploadPage() {
                             <span className="font-semibold text-green-700">Added{row.productNumber ? ` · ${row.productNumber}` : ""} · Pending review</span>
                           )}
                           {row.status === "ready" && <span className="font-semibold text-green-700">Ready</span>}
-                          {row.status === "duplicate" && <span className="font-semibold text-gray-600">Already in your products — skipped</span>}
+                          {row.status === "duplicate" && (
+                            <span className="text-gray-600">
+                              {row.productNumber && <span className="font-semibold">{row.productNumber} · </span>}
+                              {row.message || duplicateMessage(!row.draft.sku)}
+                            </span>
+                          )}
                           {row.status === "error" && (
                             <ul className="list-disc space-y-1 pl-4 text-red-700">
                               {row.errors.map((e, i) => <li key={i}>{e}</li>)}

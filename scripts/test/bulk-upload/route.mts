@@ -11,6 +11,12 @@
  * refused; and duplicates are impossible: re-submitting, two concurrent
  * submissions, the same SKU twice in one file, or a SKU already used by a
  * form-created product never produce a second product. SKUs are per seller.
+ * Blank SKUs: different rows become different products with generated SKUs;
+ * retries, races, re-uploads of a row that created a product (also after that
+ * product was edited), and rows currently matching an existing product or
+ * another row never create a second one; check mode agrees and creates
+ * nothing. A skipped row reports the product that matches it now, and its own
+ * edited product only when no other one matches.
  *
  * Firestore EMULATOR only (FIRESTORE_EMULATOR_HOST injected by
  * `firebase emulators:exec`). Auth is faked by intercepting the Identity
@@ -61,9 +67,9 @@ globalThis.fetch = (async (input: any, init?: any) => {
 const { getAdminDb } = await import("../../../lib/firebaseAdmin.ts");
 const { POST: bulkRoute } = await import("../../../app/api/seller/bulk-create-products/route.ts");
 const { POST: createProduct } = await import("../../../app/api/seller/create-product/route.ts");
-const { draftFromRow, withImages, MAX_BULK_ROWS } = await import("../../../lib/products/bulkUpload.ts");
+const { draftFromRow, productFingerprint, withImages, MAX_BULK_ROWS } = await import("../../../lib/products/bulkUpload.ts");
 const { selectFirebaseConfig } = await import("../../../lib/firebaseConfig.ts");
-const { bulkProductDocId } = await import("../../../lib/products/bulkUploadServer.ts");
+const { autoSkuProductDocId, bulkProductDocId } = await import("../../../lib/products/bulkUploadServer.ts");
 
 const db = getAdminDb();
 const BUCKET = selectFirebaseConfig().storageBucket;
@@ -79,6 +85,10 @@ const COLLECTIONS = ["products", "vendors", "counters", "rateLimits"];
 async function clearAll() { for (const name of COLLECTIONS) await db.recursiveDelete(db.collection(name)); }
 
 const A = "seller_bulk_a", B = "seller_bulk_b", P = "seller_bulk_pending", G = "seller_bulk_gst_pending", D = "seller_bulk_dup";
+// Blank-SKU scenarios (own sellers, so the scenarios above stay independent).
+const E = "seller_bulk_blank_e", F = "seller_bulk_blank_f", H = "seller_bulk_blank_h", I = "seller_bulk_blank_i";
+// Which existing product a skipped row reports.
+const J = "seller_bulk_lookup_j", K = "seller_bulk_lookup_k";
 
 async function call(fn: (r: Request) => Promise<Response>, url: string, body: unknown, uid: string | null) {
   const res = await fn(new Request(url, {
@@ -120,6 +130,7 @@ async function seed() {
   await vendor(G, { taxVerificationStatus: "PENDING" });
   await vendor(D, {});
   await vendor(D, {});
+  for (const uid of [E, F, H, I, J, K]) await vendor(uid, {});
 }
 
 try {
@@ -213,6 +224,160 @@ try {
   record("12 SKUs are per seller: seller B may use SKU-2 too — a separate product under B, A's untouched",
     statusOf(otherSeller) === "2:created" && bDoc?.vendorId === B && bDoc.id !== p2.id && (await productsOf(A)).length === 5,
     statusOf(otherSeller));
+
+  // ============ 14+. Blank SKUs ============
+  const blank = (n: number, uid: string, over: Record<string, unknown> = {}) => pageRow(n, uid, { sku: "", ...over });
+  const seq = async () => Number((await db.collection("counters").doc("product").get()).get("seq") || 0);
+  const rowOf = (res: any, n: number) => (res.body.results || []).find((r: any) => r.rowNumber === n) || {};
+  const GENERATED = /^FAS-LUM-P(\d{6})$/;
+
+  const before14 = [await seq(), (await productsOf(E)).length];
+  const blankCheck = await bulk(E, { mode: "check", rows: [2, 3, 4].map((n) => noPhotos(blank(n, E))) });
+  record("14 check mode with blank SKUs: all 'ready', SKU still blank; no product, no product number used",
+    statusOf(blankCheck) === "2:ready,3:ready,4:ready" && blankCheck.body.results.every((r: any) => r.sku === "") &&
+    (await seq()) === before14[0] && (await productsOf(E)).length === before14[1], statusOf(blankCheck));
+
+  const firstRows = [blank(2, E), blank(3, E), blank(4, E), pageRow(5, E, { sku: "OWN-5" })];
+  const firstImp = await bulk(E, { mode: "import", rows: firstRows });
+  const eDocs = await productsOf(E);
+  const autoDocs = eDocs.filter((p) => p.sku !== "OWN-5");
+  record("15 blank rows do NOT collapse: 3 different blank rows + 1 with a SKU -> 4 products; each generated SKU is FAS-LUM-P + that product's own number, as reported",
+    statusOf(firstImp) === "2:created,3:created,4:created,5:created" && eDocs.length === 4 && autoDocs.length === 3 &&
+    new Set(eDocs.map((p) => p.sku)).size === 4 &&
+    autoDocs.every((p) => GENERATED.exec(p.sku)?.[1] === p.productNumber.slice(3) && p.id === autoSkuProductDocId(E, productFingerprint(p)) &&
+      firstImp.body.results.some((r: any) => r.productId === p.id && r.sku === p.sku && r.productNumber === p.productNumber)) &&
+    rowOf(firstImp, 5).sku === "OWN-5" && rowOf(firstImp, 5).productId === bulkProductDocId(E, "OWN-5"),
+    JSON.stringify(eDocs.map((p) => [p.sku, p.productNumber])));
+  record("16 a generated-SKU product stores the same key set as a form-created one",
+    autoDocs.length > 0 && keys(formDoc) === keys(autoDocs[0]), Object.keys(autoDocs[0] || {}).filter((k) => !(k in formDoc)).join(","));
+
+  const secondImp = await bulk(E, { mode: "import", rows: [blank(2, E, { title: "Second File One" }), blank(3, E, { title: "Second File Two" })] });
+  record("17 a later upload of other blank rows (same row numbers) creates them too",
+    statusOf(secondImp) === "2:created,3:created" && (await productsOf(E)).length === 6, statusOf(secondImp));
+
+  const seqBefore = await seq();
+  const retry = await bulk(E, { mode: "import", rows: firstRows });
+  const same = (n: number) => ["productId", "sku", "productNumber"].every((k) => rowOf(retry, n)[k] && rowOf(retry, n)[k] === rowOf(firstImp, n)[k]);
+  record("18 retry -> all 'duplicate' with the existing product id, SKU and number (blank and own SKU); no product, no number used; blank rows explain the match",
+    statusOf(retry) === "2:duplicate,3:duplicate,4:duplicate,5:duplicate" && [2, 3, 4, 5].every(same) &&
+    /name, brand, model and category/.test(rowOf(retry, 2).message) && !/name, brand/.test(rowOf(retry, 5).message) &&
+    (await productsOf(E)).length === 6 && (await seq()) === seqBefore, JSON.stringify(rowOf(retry, 2)));
+
+  const changed = [
+    blank(40, E, { title: "  bulk   PRODUCT 2 ", brand: "ＬＵＭＯ", sellingPrice: 599, mrp: 1500, stock: 1, description: "New words." }),
+    blank(41, E, { title: "Bulk Product 3" }),
+  ];
+  const changedCheck = await bulk(E, { mode: "check", rows: changed.map(noPhotos) });
+  const changedImp = await bulk(E, { mode: "import", rows: changed });
+  record("19 moved rows, new price/stock/description/photos, and other case/spacing/Unicode form are still the same products (check and import)",
+    [changedCheck, changedImp].every((r) => statusOf(r) === "40:duplicate,41:duplicate") &&
+    rowOf(changedImp, 40).productId === rowOf(firstImp, 2).productId && (await productsOf(E)).length === 6 && (await seq()) === seqBefore,
+    statusOf(changedImp));
+
+  await db.collection("products").doc(rowOf(firstImp, 3).productId).update({ title: "Renamed By Seller", sku: "FAS-LUM-777777" });
+  await db.collection("products").doc(rowOf(firstImp, 5).productId).update({ sku: "FAS-LUM-888888" });
+  const editedRows = [blank(3, E), pageRow(5, E, { sku: "OWN-5" })];
+  const editedCheck = await bulk(E, { mode: "check", rows: editedRows.map(noPhotos) });
+  const editedImp = await bulk(E, { mode: "import", rows: editedRows });
+  record("20 after the product's title or SKU was edited, the original rows are still 'duplicate' — in check mode too — with the CURRENT SKU",
+    [editedCheck, editedImp].every((r) => statusOf(r) === "3:duplicate,5:duplicate" && rowOf(r, 3).sku === "FAS-LUM-777777" && rowOf(r, 5).sku === "FAS-LUM-888888") &&
+    (await productsOf(E)).length === 6, `${statusOf(editedCheck)} / ${statusOf(editedImp)}`);
+
+  // ---- seller F: existing form product, matching rows, other seller ----
+  const form = await call(createProduct, "http://x/api/seller/create-product", { product: pageRow(60, F, { sku: "FORM-60" }).product }, F);
+  const formRows = [blank(60, F), pageRow(61, F, { sku: "OWN-61", title: "Bulk Product 60" })];
+  const formCheck = await bulk(F, { mode: "check", rows: formRows.map(noPhotos) });
+  const formImp = await bulk(F, { mode: "import", rows: formRows });
+  record("21 a blank row matching a form-created product is skipped with that product's id, SKU and number — not reported as 'matches another row'; a matching row with its own new SKU is a different product",
+    form.status === 200 && statusOf(formCheck) === "60:duplicate,61:ready" && statusOf(formImp) === "60:duplicate,61:created" &&
+    [formCheck, formImp].every((r) => rowOf(r, 60).productId === form.body.productId && rowOf(r, 60).sku === "FORM-60" && rowOf(r, 60).productNumber === form.body.productNumber),
+    `${statusOf(formCheck)} / ${statusOf(formImp)}`);
+
+  const fCount = (await productsOf(F)).length;
+  const twins = [blank(70, F, { title: "Twin" }), blank(71, F, { title: " TWIN " }), blank(72, F, { title: "Single" })];
+  const twinCheck = await bulk(F, { mode: "check", rows: twins.map(noPhotos) });
+  const twinImp = await bulk(F, { mode: "import", rows: twins });
+  const mixed = await bulk(F, { mode: "import", rows: [pageRow(73, F, { sku: "PAIR-1", title: "Pair A" }), blank(74, F, { title: "Pair A" }), blank(75, F, { title: "Pair B" }), pageRow(76, F, { sku: "PAIR-2", title: "Pair B" })] });
+  const badTwin = { ...pageRow(78, F, { title: "Pair C" }), product: { ...pageRow(78, F, { title: "Pair C" }).product, sellingPrice: 100 } };
+  const invalidOther = await bulk(F, { mode: "import", rows: [blank(77, F, { title: "Pair C" }), badTwin] });
+  record("22 matching rows in one upload: blank/blank both refused, blank/SKU only the blank one (either order, also when the other row is invalid); other rows still created",
+    statusOf(twinCheck) === "70:error,71:error,72:ready" && statusOf(twinImp) === "70:error,71:error,72:created" &&
+    /as row 71/.test(rowOf(twinImp, 70).errors?.join()) && statusOf(mixed) === "73:created,74:error,75:error,76:created" &&
+    statusOf(invalidOther) === "77:error,78:error" && /as row 78/.test(rowOf(invalidOther, 77).errors?.join()) &&
+    (await productsOf(F)).length === fCount + 3, `${statusOf(twinImp)} / ${statusOf(mixed)} / ${statusOf(invalidOther)}`);
+
+  const otherF = await bulk(F, { mode: "import", rows: [blank(2, F)] });
+  const fDoc = (await productsOf(F)).find((p) => p.id === rowOf(otherF, 2).productId);
+  record("23 another seller can list the same product without a SKU: their own product and SKU",
+    statusOf(otherF) === "2:created" && fDoc?.vendorId === F && rowOf(otherF, 2).productId !== rowOf(firstImp, 2).productId &&
+    rowOf(otherF, 2).sku !== rowOf(firstImp, 2).sku, statusOf(otherF));
+
+  // ---- seller H: race ----
+  const seqRace = await seq();
+  const blankRace = await Promise.all([1, 2, 3].map(() => bulk(H, { mode: "import", rows: [blank(2, H)] })));
+  const hDocs = await productsOf(H);
+  const blankRaceStatuses = blankRace.map((r) => r.body.results?.[0]?.status).sort().join(",");
+  record("24 three concurrent imports of one blank row -> ONE product, one number used; every response names it (id, SKU, number)",
+    hDocs.length === 1 && blankRaceStatuses === "created,duplicate,duplicate" && (await seq()) === seqRace + 1 &&
+    blankRace.every((r) => { const x = r.body.results[0]; return x.productId === hDocs[0].id && x.sku === hDocs[0].sku && x.productNumber === hDocs[0].productNumber; }),
+    `${blankRaceStatuses} docs=${hDocs.length}`);
+
+  // ---- seller I: generated-SKU collisions, partial success ----
+  const nextSku = async (ahead: number) => `FAS-LUM-P${String((await seq()) + ahead).padStart(6, "0")}`;
+  // The existing product itself uses one number, so the next blank row gets +2.
+  const takenSku = await nextSku(2);
+  await call(createProduct, "http://x/api/seller/create-product", { product: pageRow(80, I, { sku: takenSku.toLowerCase() }).product }, I);
+  const collide = await bulk(I, { mode: "import", rows: [blank(81, I)] });
+  const laterSku = await nextSku(1);
+  const collideInFile = await bulk(I, { mode: "import", rows: [blank(82, I), pageRow(83, I, { sku: laterSku })] });
+  record("25 a generated SKU never equals one the seller uses: an existing one (any case) or one typed LATER in the same file -> suffix, and the typed SKU is kept",
+    statusOf(collide) === "81:created" && rowOf(collide, 81).sku === `${takenSku}-2` &&
+    statusOf(collideInFile) === "82:created,83:created" && rowOf(collideInFile, 82).sku === `${laterSku}-2` && rowOf(collideInFile, 83).sku === laterSku,
+    JSON.stringify([takenSku, rowOf(collide, 81).sku, laterSku, rowOf(collideInFile, 82).sku]));
+
+  const badPrice = { ...blank(91, I), product: { ...blank(91, I).product, sellingPrice: 100 } };
+  const badSku = { ...blank(92, I), product: { ...blank(92, I).product, sku: "BAD SKU!" } };
+  const partial = await bulk(I, { mode: "import", rows: [blank(90, I, { brand: "श्री" }), badPrice, badSku, blank(93, I, { brand: "H&M" })] });
+  record("26 partial success with blank SKUs: invalid rows refused, the others created; brands without A-Z0-9 characters use GEN",
+    statusOf(partial) === "90:created,91:error,92:error,93:created" && /^FAS-GEN-P\d{6}$/.test(rowOf(partial, 90).sku) && /^FAS-HM-P\d{6}$/.test(rowOf(partial, 93).sku),
+    `${statusOf(partial)} ${rowOf(partial, 90).sku} ${rowOf(partial, 93).sku}`);
+
+  // ---- which existing product a skipped row reports ----
+  // P1 is the product the row created (its deterministic id). P2 is another
+  // product; its id sorts before "bp_", so it is read first and P1 can only be
+  // preferred by the rule, not by query order.
+  async function lookupScenario(uid: string, row: ReturnType<typeof pageRow>, edited: Record<string, unknown>, unrelated: Record<string, unknown>) {
+    const first = await bulk(uid, { mode: "import", rows: [row] });
+    const p1 = db.collection("products").doc(rowOf(first, row.rowNumber).productId);
+    const original = (await p1.get()).data()!;
+    const p2 = db.collection("products").doc(`a_other_${uid}`);
+    await p2.set({ ...original, productNumber: `PCT9${uid.length}0001`, sku: row.product.sku || "OTHER-SKU" });
+    const start = [await seq(), (await productsOf(uid)).length];
+    // Check and import must both skip the row and report exactly this product.
+    const reports = async (want: typeof p1) => {
+      const data = (await want.get()).data()!;
+      const res = [await bulk(uid, { mode: "check", rows: [noPhotos(row)] }), await bulk(uid, { mode: "import", rows: [row] })];
+      return res.every((r) => {
+        const x = rowOf(r, row.rowNumber);
+        return x.status === "duplicate" && x.productId === want.id && x.sku === data.sku && x.productNumber === data.productNumber &&
+          Object.keys(x).sort().join() === "message,productId,productNumber,rowNumber,sku,status";
+      });
+    };
+    const bothMatch = await reports(p1);
+    await p1.update(edited);
+    const onlyOtherMatches = await reports(p2);
+    await p2.update(unrelated);
+    const noneMatches = await reports(p1);
+    const unchanged = (await seq()) === start[0] && (await productsOf(uid)).length === start[1];
+    return { ok: statusOf(first) === `${row.rowNumber}:created` && bothMatch && onlyOtherMatches && noneMatches && unchanged,
+      detail: JSON.stringify({ bothMatch, onlyOtherMatches, noneMatches, unchanged }) };
+  }
+  const bySku = await lookupScenario(J, pageRow(2, J, { sku: "LOOK-1" }), { sku: "EDITED-1" }, { sku: "UNRELATED-1" });
+  record("27 own SKU, existing product reported: the row's own product while its SKU still matches; else the product that has the SKU now; else its own edited product — check and import, nothing created, no number used",
+    bySku.ok, bySku.detail);
+  const byDetails = await lookupScenario(K, blank(2, K), { title: "Edited Title" }, { title: "Unrelated Title" });
+  record("28 blank SKU, existing product reported: the row's own product while its four details still match; else the product that matches now; else its own edited product — check and import, nothing created, no number used",
+    byDetails.ok, byDetails.detail);
 
   // ============ 13. Rate limit ============
   await db.collection("rateLimits").doc(`bulk-create-products_${A}`).set({ windowStart: Date.now(), count: 20 });

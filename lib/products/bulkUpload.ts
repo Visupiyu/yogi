@@ -56,14 +56,21 @@ export type BulkColumnKey =
 export type BulkColumn = {
   key: BulkColumnKey;
   header: string;
+  /** Every product row must fill this cell. */
   required: boolean;
+  /**
+   * The column must be in the sheet although its cells may be blank. Without
+   * this, a renamed SKU column would be ignored and every product would
+   * silently get a generated SKU instead of the seller's own.
+   */
+  keepColumn?: boolean;
   help: string;
   example: string | number;
 };
 
 /** The template's columns, in order. Headers are matched case-insensitively. */
 export const BULK_COLUMNS: readonly BulkColumn[] = [
-  { key: "sku", header: "SKU *", required: true, help: "Your own unique code for this product (letters, numbers, - _ . /). Used to stop the same product being added twice.", example: "TSHIRT-BLK-001" },
+  { key: "sku", header: "SKU (optional)", required: false, keepColumn: true, help: "Keep this column, but you may leave the cell blank and YOMICO creates the SKU (e.g. FAS-LUM-P000123). To use your own, enter a code you use for no other product (letters, numbers, - _ . /, up to 64 characters).", example: "TSHIRT-BLK-001" },
   { key: "title", header: "Product Name *", required: true, help: "Full product name shown on the product page (3–200 characters).", example: "Men's Cotton Round Neck T-Shirt" },
   { key: "shortTitle", header: "Short Title", required: false, help: "Optional short name for cards (up to 80 characters).", example: "Cotton T-Shirt" },
   { key: "description", header: "Description *", required: true, help: "Product description (up to 5000 characters).", example: "Soft 100% cotton t-shirt, regular fit." },
@@ -171,9 +178,11 @@ export function rowsFromSheet(matrix: unknown[][]): SheetParseResult {
     const key = HEADER_TO_KEY.get(headerKey(h));
     if (key && !columnOf.has(key)) columnOf.set(key, i);
   });
-  const missing = BULK_COLUMNS.filter((c) => c.required && !columnOf.has(c.key)).map((c) => c.header.replace(" *", ""));
+  const missing = BULK_COLUMNS.filter((c) => (c.required || c.keepColumn) && !columnOf.has(c.key));
   if (missing.length) {
-    return { ok: false, error: `This file is missing required columns: ${missing.join(", ")}. Download the template and keep its header row.` };
+    const names = missing.map((c) => c.header.replace(/ \*$| \(optional\)$/, "")).join(", ");
+    const skuHint = missing.some((c) => c.key === "sku") ? " Keep the SKU column even if you leave its cells blank." : "";
+    return { ok: false, error: `This file is missing required columns: ${names}. Download the template and keep its header row.${skuHint}` };
   }
   const rows: RawBulkRow[] = [];
   for (let r = 1; r < matrix.length; r++) {
@@ -215,6 +224,32 @@ export function normalizeSku(sku: unknown): string {
   return text(sku).toUpperCase();
 }
 
+/** One fingerprint field: Unicode (NFKC), case and whitespace differences ignored. */
+function fingerprintPart(v: unknown): string {
+  if (typeof v !== "string" && typeof v !== "number") return "";
+  return String(v).normalize("NFKC").toLowerCase().normalize("NFKC").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * What identifies a product whose SKU cell is blank: title, brand, model and
+ * leaf category — never price, stock, description, photos or the row number,
+ * so changing those and uploading again is still the same product. "" when a
+ * title, brand or category is missing (nothing to match on).
+ *
+ * FROZEN as "auto-v1": document ids are derived from this value
+ * (lib/products/bulkUploadServer.ts autoSkuProductDocId). Changing the fields
+ * or their normalisation would let files already uploaded create duplicates.
+ */
+export function productFingerprint(product: Record<string, unknown>): string {
+  const title = fingerprintPart(product.title);
+  const brand = fingerprintPart(product.brand);
+  const model = fingerprintPart(product.model);
+  const leafCategoryId = fingerprintPart(product.leafCategoryId);
+  if (!title || !brand || !leafCategoryId) return "";
+  // JSON, not a joined string: text can't shift between fields and still match.
+  return JSON.stringify([title, brand, model, leafCategoryId]);
+}
+
 /** The image file names a row lists, in order, without duplicates. */
 export function imageNamesOf(cell: unknown): string[] {
   const names = text(cell).split(/[,;\n]/).map((s) => s.trim()).filter(Boolean);
@@ -254,8 +289,8 @@ export function draftFromRow(row: RawBulkRow): BulkRowDraft {
   const errors: string[] = [];
 
   const sku = text(c.sku);
-  if (!sku) errors.push("SKU is required.");
-  else if (!SKU_PATTERN.test(sku)) errors.push("SKU may only use letters, numbers and - _ . / (up to 64 characters).");
+  // Blank is allowed: the server generates the SKU when it creates the product.
+  if (sku && !SKU_PATTERN.test(sku)) errors.push("SKU may only use letters, numbers and - _ . / (up to 64 characters).");
 
   const title = text(c.title);
   if (!title) errors.push("Product Name is required.");
@@ -366,8 +401,35 @@ export function markDuplicateSkus(drafts: BulkRowDraft[]): BulkRowDraft[] {
     const rows = rowsBySku.get(normalizeSku(d.sku)) || [];
     if (rows.length < 2) return d;
     const others = rows.filter((r) => r !== d.rowNumber).join(", ");
-    return { ...d, errors: [...d.errors, `SKU "${d.sku}" is also used in row ${others}. Each product needs its own SKU.`] };
+    return { ...d, errors: [...d.errors, `SKU "${d.sku}" is also used in row ${others}. Each SKU can be used only once.`] };
   });
+}
+
+/**
+ * Blank-SKU rows that describe the same product as another row of the file
+ * (with or without a SKU), mapped to those other rows. Nothing tells such rows
+ * apart, so a blank one is not created. A row with its own SKU is never in the
+ * result: the SKU says which product it is.
+ */
+export function blankSkuMatches(
+  rows: readonly { rowNumber: number; sku: string; product: Record<string, unknown> }[]
+): Map<number, number[]> {
+  const prints = rows.map((r) => productFingerprint(r.product));
+  const rowsByPrint = new Map<string, number[]>();
+  rows.forEach((r, i) => {
+    if (prints[i]) rowsByPrint.set(prints[i], [...(rowsByPrint.get(prints[i]) || []), r.rowNumber]);
+  });
+  const matches = new Map<number, number[]>();
+  rows.forEach((r, i) => {
+    if (normalizeSku(r.sku) || !prints[i]) return;
+    const others = (rowsByPrint.get(prints[i]) || []).filter((n) => n !== r.rowNumber);
+    if (others.length) matches.set(r.rowNumber, others);
+  });
+  return matches;
+}
+
+export function blankSkuMatchError(otherRows: number[]): string {
+  return `Same name, brand, model and category as row ${otherRows.join(", ")}. If they are different products, give each one its own SKU; otherwise remove the extra row.`;
 }
 
 /** The draft's product with its uploaded photo URLs (first = main photo). */
@@ -503,10 +565,17 @@ export type BulkRowRequest = { rowNumber: number; product: Record<string, unknow
 export type BulkRowStatus = "ready" | "created" | "duplicate" | "error";
 export type BulkRowResult = {
   rowNumber: number;
+  /**
+   * The product's SKU: the stored one for "created" and "duplicate" (for a
+   * blank cell, the generated one), otherwise what the row says ("" = blank).
+   */
   sku: string;
   status: BulkRowStatus;
+  /** "created" and "duplicate": the new or already existing product. */
   productId?: string;
   productNumber?: string;
+  /** "duplicate": why the row is skipped, for the seller. */
+  message?: string;
   errors?: string[];
 };
 export type BulkResponse = {
@@ -514,6 +583,26 @@ export type BulkResponse = {
   results: BulkRowResult[];
   summary: Record<BulkRowStatus, number>;
 };
+
+/** Why a row that is already one of the seller's products is skipped. */
+export function duplicateMessage(blankSku: boolean): string {
+  return blankSku
+    ? "Already in your products — skipped. Rows without a SKU are matched by name, brand, model and category. If this is a different product, give it its own SKU."
+    : "Already in your products — skipped.";
+}
+
+/** The result line shown after an import. */
+export function importSummaryMessage(summary: Record<BulkRowStatus, number>): string {
+  const products = (n: number) => `${n} product${n === 1 ? "" : "s"}`;
+  const parts = [
+    summary.created ? `${products(summary.created)} added and sent to YOMICO for review.` : "No new products were added.",
+  ];
+  if (summary.duplicate) {
+    parts.push(`${products(summary.duplicate)} ${summary.duplicate === 1 ? "was" : "were"} already in your products and skipped.`);
+  }
+  if (summary.error) parts.push(`${summary.error} could not be added — see the list below.`);
+  return parts.join(" ");
+}
 
 export function summarize(results: BulkRowResult[]): Record<BulkRowStatus, number> {
   const s: Record<BulkRowStatus, number> = { ready: 0, created: 0, duplicate: 0, error: 0 };

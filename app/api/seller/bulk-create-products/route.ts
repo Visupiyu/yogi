@@ -1,5 +1,5 @@
 import { verifyRequestUser } from "@/lib/serverAuth";
-import { bulkProductDocId } from "@/lib/products/bulkUploadServer";
+import { autoSkuProductDocId, bulkProductDocId, generateBulkSku } from "@/lib/products/bulkUploadServer";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { isWithinRateLimit } from "@/lib/rateLimit";
 import { Timestamp } from "firebase-admin/firestore";
@@ -11,8 +11,12 @@ import { findSellerVendor } from "@/lib/sellerBusinessServer";
 import { selectFirebaseConfig } from "@/lib/firebaseConfig";
 import {
   MAX_BULK_ROWS,
+  blankSkuMatchError,
+  blankSkuMatches,
   checkSubmittedBulkProduct,
+  duplicateMessage,
   normalizeSku,
+  productFingerprint,
   summarize,
   type BulkMode,
   type BulkRowResult,
@@ -33,12 +37,21 @@ import {
 //   mode "import" — create every valid row; each row independently, so one
 //                   bad row never blocks the others (partial success).
 //
-// Duplicates: a product's document id is derived from (seller, SKU), and the
-// row is written with a create-only transaction, so a double click, a retry
-// after a dropped connection, or re-uploading the same file can never create
-// the same SKU twice — the second attempt reports "duplicate". A SKU the
-// seller already uses on any other product (e.g. one added with the form) is
-// a duplicate too. Every created product starts exactly like a form-created
+// Duplicates: a product's document id is derived from (seller, SKU) — or, when
+// the SKU cell is blank, from (seller, title + brand + model + leaf category;
+// productFingerprint) — and the row is written with a create-only transaction,
+// so a double click, a retry after a dropped connection, or re-uploading an
+// unchanged row never creates a second product from a row that already created
+// one (while that product exists) — the second attempt reports "duplicate"
+// with the existing product's id, SKU and number. A SKU the seller currently
+// uses on any other product (e.g. one added with the form), or a blank-SKU row
+// currently matching any product they have, is a duplicate too. That second
+// kind of match reserves nothing: if that product's SKU / matching details
+// change later, the same row can create a product. A blank-SKU row matching
+// another row of the same upload is refused.
+//
+// A blank SKU is generated here, from the product number minted in the same
+// transaction (generateBulkSku); the browser never chooses it. Every created product starts exactly like a form-created
 // one: pending admin review and hidden (NEW_PRODUCT_MODERATION), vendorId and
 // vendorName from the server, counters at zero, a freshly minted
 // productNumber, and the server-derived discount.
@@ -130,7 +143,13 @@ export async function POST(request: Request) {
       bucket: selectFirebaseConfig().storageBucket,
       allowEmulator: process.env.NEXT_PUBLIC_USE_FIREBASE_EMULATORS === "true",
     };
-    type Checked = { rowNumber: number; sku: string; product?: Record<string, unknown>; errors: string[] };
+    type Checked = {
+      rowNumber: number;
+      /** As submitted; "" = generate one. */
+      sku: string;
+      product?: Record<string, unknown>;
+      errors: string[];
+    };
     const checked: Checked[] = (rows as { rowNumber: number; product?: unknown }[]).map((row) => {
       const result = checkSubmittedBulkProduct(row.product, {
         uid: requester.uid,
@@ -153,14 +172,50 @@ export async function POST(request: Request) {
     for (const c of checked) {
       const same = rowsBySku.get(normalizeSku(c.sku)) || [];
       if (same.length > 1) {
-        c.errors.push(`SKU "${c.sku}" is also used in row ${same.filter((r) => r !== c.rowNumber).join(", ")}. Each product needs its own SKU.`);
+        c.errors.push(`SKU "${c.sku}" is also used in row ${same.filter((r) => r !== c.rowNumber).join(", ")}. Each SKU can be used only once.`);
         c.product = undefined;
       }
     }
 
-    // SKUs this seller already uses on any product.
-    const existing = await db.collection("products").where("vendorId", "==", requester.uid).select("sku").get();
-    const existingSkus = new Set(existing.docs.map((d) => normalizeSku(d.get("sku"))).filter(Boolean));
+    // Blank-SKU rows that match another row of this upload. An invalid row
+    // still counts as the other row, so the outcome doesn't depend on it.
+    const matchingRows = blankSkuMatches(
+      checked.map((c, i) => {
+        const raw = (rows[i] as { product?: unknown }).product;
+        const fallback = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        return { rowNumber: c.rowNumber, sku: c.sku, product: c.product ?? fallback };
+      })
+    );
+
+    // Every product this seller has (form-created ones too), by document id
+    // (which still matches after the product was edited), SKU and fingerprint.
+    type Existing = { productId: string; sku: string; productNumber?: string };
+    const existingById = new Map<string, { found: Existing; skuKey: string; fingerprint: string }>();
+    const existingBySku = new Map<string, Existing>();
+    const existingByFingerprint = new Map<string, Existing>();
+    const toExisting = (productId: string, data: Record<string, unknown>): Existing => ({
+      productId,
+      sku: typeof data.sku === "string" ? data.sku : "",
+      ...(typeof data.productNumber === "string" ? { productNumber: data.productNumber } : {}),
+    });
+    const existing = await db
+      .collection("products")
+      .where("vendorId", "==", requester.uid)
+      .select("sku", "productNumber", "title", "brand", "model", "leafCategoryId")
+      .get();
+    for (const doc of existing.docs) {
+      const data = doc.data();
+      const found = toExisting(doc.id, data);
+      const skuKey = normalizeSku(data.sku);
+      const fingerprint = productFingerprint(data);
+      existingById.set(doc.id, { found, skuKey, fingerprint });
+      if (skuKey && !existingBySku.has(skuKey)) existingBySku.set(skuKey, found);
+      if (fingerprint && !existingByFingerprint.has(fingerprint)) existingByFingerprint.set(fingerprint, found);
+    }
+
+    // SKUs a generated one must not equal: the seller's existing ones and
+    // every SKU typed in this upload (its row may be created after a blank one).
+    const takenSkus = new Set<string>([...existingBySku.keys(), ...rowsBySku.keys()]);
 
     const results: BulkRowResult[] = [];
     const vendorName = vendor.businessName || vendor.fullName || "";
@@ -170,9 +225,37 @@ export async function POST(request: Request) {
         results.push({ rowNumber: c.rowNumber, sku: c.sku, status: "error", errors: c.errors });
         continue;
       }
-      const ref = db.collection("products").doc(bulkProductDocId(requester.uid, c.sku));
-      if (existingSkus.has(normalizeSku(c.sku))) {
-        results.push({ rowNumber: c.rowNumber, sku: c.sku, status: "duplicate" });
+      const product = c.product;
+      const blankSku = !normalizeSku(c.sku);
+      const fingerprint = blankSku ? productFingerprint(product) : "";
+      const docId = blankSku
+        ? autoSkuProductDocId(requester.uid, fingerprint)
+        : bulkProductDocId(requester.uid, c.sku);
+      const ref = db.collection("products").doc(docId);
+      const duplicateOf = (found: Existing): BulkRowResult => ({
+        rowNumber: c.rowNumber,
+        status: "duplicate",
+        ...found,
+        message: duplicateMessage(blankSku),
+      });
+
+      // Which product to report: (1) this row's own product (its document id)
+      // while it still matches, so a retry names the product it created; (2)
+      // any other product that matches now; (3) its own product, since edited.
+      const skuKey = normalizeSku(c.sku);
+      const own = existingById.get(docId);
+      const ownStillMatches = own !== undefined && (blankSku ? own.fingerprint === fingerprint : own.skuKey === skuKey);
+      const current = blankSku ? existingByFingerprint.get(fingerprint) : existingBySku.get(skuKey);
+      const found = ownStillMatches ? own.found : current ?? own?.found;
+      if (found) {
+        results.push(duplicateOf(found));
+        continue;
+      }
+      // After the existing-product check: a product already added must be
+      // reported as such, not as needing a SKU (which would add it again).
+      const sameAs = matchingRows.get(c.rowNumber);
+      if (sameAs) {
+        results.push({ rowNumber: c.rowNumber, sku: c.sku, status: "error", errors: [blankSkuMatchError(sameAs)] });
         continue;
       }
       if (mode === "check") {
@@ -180,18 +263,19 @@ export async function POST(request: Request) {
         continue;
       }
 
-      const product = c.product;
       try {
         const outcome = await db.runTransaction(async (tx) => {
           // All reads before any write: the row's own document, then the
           // product counter (mintSequential reads, then writes it).
           const snap = await tx.get(ref);
-          if (snap.exists) return { created: false as const };
+          if (snap.exists) return { created: false as const, found: toExisting(ref.id, snap.data() || {}) };
           const productNumber = await mintSequential(tx, db, "product");
+          const sku = blankSku ? generateBulkSku(product, productNumber, takenSkus) : c.sku;
           // Exactly the server-owned fields app/api/seller/create-product
           // stores (the bulk-upload harness compares the two key sets).
           tx.create(ref, {
             ...product,
+            sku,
             discount: deriveDiscountPercent(product.mrp, product.sellingPrice),
             ...NEW_PRODUCT_MODERATION,
             vendorId: requester.uid,
@@ -204,14 +288,14 @@ export async function POST(request: Request) {
             productNumber,
             createdAt: Timestamp.now(),
           });
-          return { created: true as const, productNumber };
+          return { created: true as const, productNumber, sku };
         });
-        existingSkus.add(normalizeSku(c.sku));
-        results.push(
-          outcome.created
-            ? { rowNumber: c.rowNumber, sku: c.sku, status: "created", productId: ref.id, productNumber: outcome.productNumber }
-            : { rowNumber: c.rowNumber, sku: c.sku, status: "duplicate", productId: ref.id }
-        );
+        if (outcome.created) {
+          takenSkus.add(normalizeSku(outcome.sku));
+          results.push({ rowNumber: c.rowNumber, sku: outcome.sku, status: "created", productId: ref.id, productNumber: outcome.productNumber });
+        } else {
+          results.push(duplicateOf(outcome.found));
+        }
       } catch (error) {
         console.error("bulk-create-products row failed:", c.rowNumber, error);
         results.push({ rowNumber: c.rowNumber, sku: c.sku, status: "error", errors: ["Could not save this product. Please try again."] });
