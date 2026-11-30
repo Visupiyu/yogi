@@ -2,6 +2,16 @@
 // the browser-safe lib/products/bulkUpload.ts.
 import crypto from "node:crypto";
 import { normalizeSku } from "@/lib/products/bulkUpload";
+import type { BulkVariant } from "@/lib/products/bulkVariants";
+
+/**
+ * Checked variants as they are stored, each with a new id — the { id,
+ * attributes, stock, price } shape and random UUID of the seller's
+ * VariantSelector. Cart and order lines identify a variant by this id.
+ */
+export function withVariantIds(variants: unknown): (BulkVariant & { id: string })[] {
+  return (variants as BulkVariant[]).map((v) => ({ id: crypto.randomUUID(), ...v }));
+}
 
 /**
  * The product document id a bulk-uploaded SKU is created under: stable for

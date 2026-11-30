@@ -1,7 +1,7 @@
 "use client";
 
 // Bulk Product Upload (V1). The seller downloads the Excel template, fills one
-// product per row, selects the sheet and the product photos, reviews what will
+// product per row (and any variants on the Variants sheet), selects the sheet and the product photos, reviews what will
 // be added, and imports. Rules live in lib/products/bulkUpload.ts (shared with
 // the server); app/api/seller/bulk-create-products is the enforcement:
 // it re-checks every row, refuses ineligible sellers, generates the SKU of rows
@@ -25,11 +25,9 @@ import {
   MAX_IMAGES_PER_PRODUCT,
   blankSkuMatchError,
   blankSkuMatches,
-  draftFromRow,
+  draftsFromSheets,
   duplicateMessage,
   importSummaryMessage,
-  markDuplicateSkus,
-  rowsFromSheet,
   withImages,
   type BulkResponse,
   type BulkRowDraft,
@@ -46,6 +44,15 @@ type RowView = {
   productNumber?: string;
   message?: string;
 };
+
+/** "6 variants · 4 specifications", so the seller can see both were read. */
+function detailsOf(product: Record<string, unknown>): string {
+  const count = (n: number, word: string) => (n ? [`${n} ${word}${n === 1 ? "" : "s"}`] : []);
+  return [
+    ...count((product.variants as unknown[]).length, "variant"),
+    ...count(Object.keys(product.specifications as object).length, "specification"),
+  ].join(" · ");
+}
 
 const photoKey = (name: string) => name.trim().toLowerCase();
 
@@ -130,13 +137,14 @@ export default function BulkUploadPage() {
       }
       setPhase("checking");
       try {
-        const { readProductsMatrix } = await import("@/lib/products/bulkTemplate");
-        const parsed = rowsFromSheet(readProductsMatrix(await sheetFile.arrayBuffer()));
+        const { readProductsMatrix, readVariantsMatrix } = await import("@/lib/products/bulkTemplate");
+        const data = await sheetFile.arrayBuffer();
+        const parsed = draftsFromSheets(readProductsMatrix(data), readVariantsMatrix(data));
         if (!parsed.ok) {
           if (!cancelled) { setSheetError(parsed.error); setPhase("idle"); }
           return;
         }
-        const drafts = markDuplicateSkus(parsed.rows.map(draftFromRow)).map((d) => {
+        const drafts = parsed.drafts.map((d) => {
           const photoErrors: string[] = [];
           for (const name of d.imageNames) {
             const file = photoByName.get(photoKey(name));
@@ -301,7 +309,8 @@ export default function BulkUploadPage() {
               <p className="text-sm font-semibold text-indigo-600">Step 1</p>
               <h2 className="mt-1 text-lg font-bold text-gray-900">Download the template</h2>
               <p className="mt-1 text-sm text-gray-500">
-                Fill one product per row. The Instructions and Categories sheets explain every column.
+                Fill one product per row. The Instructions sheet explains every column.
+                Specifications are optional. For sizes, colours or other options, use the Variants sheet.
                 SKU is optional: keep the column, and leave a cell blank to have YOMICO create that SKU.
                 Selling price must be at least ₹{MIN_SELLING_PRICE}.
               </p>
@@ -313,7 +322,7 @@ export default function BulkUploadPage() {
             <div className="rounded-2xl bg-white p-5 shadow-sm">
               <p className="text-sm font-semibold text-indigo-600">Step 2</p>
               <h2 className="mt-1 text-lg font-bold text-gray-900">Select your filled sheet</h2>
-              <p className="mt-1 text-sm text-gray-500">.xlsx, .xls or .csv, up to {MAX_BULK_ROWS} products.</p>
+              <p className="mt-1 text-sm text-gray-500">.xlsx, .xls or .csv (no variants in .csv), up to {MAX_BULK_ROWS} products.</p>
               <input
                 key={`sheet-${inputKey}`}
                 type="file"
@@ -424,7 +433,12 @@ export default function BulkUploadPage() {
                               {row.status === "ready" ? "Auto — created on import" : row.status === "error" ? "Auto" : "—"}
                             </span>
                           )}</td>
-                        <td className="py-3 pr-3 font-medium text-gray-900">{row.draft.title || "—"}</td>
+                        <td className="py-3 pr-3 font-medium text-gray-900">
+                          {row.draft.title || "—"}
+                          {detailsOf(row.draft.product) && (
+                            <span className="block text-xs font-normal text-gray-500">{detailsOf(row.draft.product)}</span>
+                          )}
+                        </td>
                         <td className="py-3 pr-3">
                           {typeof row.draft.product.sellingPrice === "number" ? `₹${row.draft.product.sellingPrice}` : "—"}
                         </td>

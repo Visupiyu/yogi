@@ -10,13 +10,15 @@
 // the enforcement). The browser check is a convenience; the server re-runs
 // everything here and is the authority.
 //
-// A bulk row is a SIMPLE product: one listing, no variants, no category
-// specifications (both can be added afterwards with Edit). Everything a row
-// becomes is a field of lib/products/sellerProductFields.ts, and every money
+// A bulk row is one product, optionally with specifications (its
+// Specifications cell, lib/products/bulkSpecifications.ts) and variants (rows
+// of the Variants sheet with its Product Ref, lib/products/bulkVariants.ts).
+// Both are stored as the product form stores them. Everything a row becomes
+// is a field of lib/products/sellerProductFields.ts, and every money
 // rule is the existing one (lib/products/sellerProductValidation.ts) — MRP
 // mandatory, selling price within [₹499, MRP], GST slab, whole-unit stock.
-// Server-owned fields (vendor identity, product number, moderation, counters,
-// timestamps) are never produced here.
+// Server-owned fields (vendor identity, product number, variant ids,
+// moderation, counters, timestamps) are never produced here.
 //
 // Dependency-free apart from shared pure modules: safe for the browser, the
 // server route and plain-Node tests.
@@ -25,6 +27,10 @@ import { catalogTree } from "@/lib/catalog/catalogTree";
 import { flattenTree } from "@/lib/catalog/categoryUtils";
 import { MAX_RETURN_DAYS, MIN_RETURN_DAYS } from "@/lib/returnEligibility";
 import { generateSlug } from "@/lib/products/helpers";
+import { headerKey, isBlank, longText, nameKey, numberCell, text } from "@/lib/products/bulkCells";
+import { specificationsFromCell, specificationsFromSubmitted, type SpecificationsResult } from "@/lib/products/bulkSpecifications";
+import { VARIANTS_SHEET, checkVariants, linkVariantRows, refKey, variantRowsFromSheet, variantsFromSubmitted, type VariantsResult } from "@/lib/products/bulkVariants";
+import { sumVariantStock } from "@/lib/products/inventory";
 import {
   GST_SLABS,
   MIN_SELLING_PRICE,
@@ -32,6 +38,8 @@ import {
   validateSellerProductPricing,
 } from "@/lib/products/sellerProductValidation";
 import { unknownSellerProductFields } from "@/lib/products/sellerProductFields";
+
+export { numberCell };
 
 /** Most product rows one upload may carry (photos are uploaded per row). */
 export const MAX_BULK_ROWS = 50;
@@ -47,8 +55,10 @@ const DEFAULT_MAX_STOCK = 1000;
 export const TEMPLATE_SHEET = "Products";
 export const INSTRUCTIONS_SHEET = "Instructions";
 export const CATEGORIES_SHEET = "Categories";
+export const SPECIFICATIONS_SHEET = "Specification Guide";
 
 export type BulkColumnKey =
+  | "productRef" | "specifications"
   | "sku" | "title" | "shortTitle" | "description" | "brand" | "model" | "categoryPath"
   | "mrp" | "sellingPrice" | "stock" | "gstRate" | "hsn" | "returnDays" | "warranty"
   | "weight" | "imageFiles";
@@ -77,6 +87,7 @@ export type BulkColumn = {
 
 /** The template's columns, in order. Headers are matched case-insensitively. */
 export const BULK_COLUMNS: readonly BulkColumn[] = [
+  { key: "productRef", header: "Product Ref", required: false, help: `Only for a product with variants: a short name of your choice, e.g. P1. Use it for one product only, and repeat it on each of that product's rows on the "${VARIANTS_SHEET}" sheet. Leave it blank for a product without variants. It is not saved.`, example: "P1" },
   { key: "sku", header: "SKU (optional)", required: false, keepColumn: true, help: "Keep this column, but you may leave the cell blank and YOMICO creates the SKU (e.g. FAS-LUM-P000123). To use your own, enter a code you use for no other product (letters, numbers, - _ . /, up to 64 characters).", example: "TSHIRT-BLK-001" },
   { key: "title", header: "Product Name *", required: true, help: "Full product name shown on the product page (3–200 characters).", example: "Men's Cotton Round Neck T-Shirt" },
   { key: "shortTitle", header: "Short Title", required: false, help: "Optional short name for cards (up to 80 characters).", example: "Cotton T-Shirt" },
@@ -84,9 +95,10 @@ export const BULK_COLUMNS: readonly BulkColumn[] = [
   { key: "brand", header: "Brand *", required: true, help: "Brand name.", example: "YourBrand" },
   { key: "model", header: "Model", required: false, help: "Optional model number or name.", example: "RN-01" },
   { key: "categoryPath", header: "Category path *", required: true, help: `The full path, copied from the "${CATEGORIES_SHEET}" sheet. Pick the most specific one that fits.`, example: "Fashion > Men > Clothing > Top Wear > T-Shirts > Round Neck" },
+  { key: "specifications", header: "Specifications", required: false, help: `Optional. Write each one as Name: Value and put ; between them. If your category is on the "${SPECIFICATIONS_SHEET}" sheet, use its names and choices. Otherwise you can use your own names.`, example: "Material: Cotton; Pattern: Printed; Fit: Regular; Sleeve Type: Full Sleeve" },
   { key: "mrp", header: "MRP (₹) *", required: true, help: "Maximum retail price in rupees.", example: 999 },
   { key: "sellingPrice", header: "Selling Price (₹) *", required: true, help: `Your price in rupees, GST included. At least ₹${MIN_SELLING_PRICE} and not more than the MRP.`, example: 799 },
-  { key: "stock", header: "Stock *", required: true, help: "Units available (whole number, 0 or more).", example: 25 },
+  { key: "stock", header: "Stock *", required: true, help: `Units available (whole number, 0 or more). If the product has variants, leave this cell blank: it becomes the total of their stock on the "${VARIANTS_SHEET}" sheet. If you fill it in, it must equal that total.`, example: 25 },
   { key: "gstRate", header: "GST Rate (%) *", required: true, help: `One of ${GST_SLABS.join(", ")}.`, example: 5 },
   { key: "hsn", header: "HSN Code", required: false, help: "Optional HSN/SAC code (4 to 8 digits).", example: "6109" },
   { key: "returnDays", header: "Return Days", required: false, help: `Return window in days, ${MIN_RETURN_DAYS}–${MAX_RETURN_DAYS}. Leave blank for ${DEFAULT_RETURN_DAYS}.`, example: 7 },
@@ -141,10 +153,8 @@ export function categoryOptions(): { code: string; path: string }[] {
 
 const PATH_SEPARATOR = " > ";
 
-/** A category name as compared: Unicode form (NFKC), case and spacing ignored. */
-const categoryName = (name: string) => name.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
 /** A whole path as compared. No category name contains ">" or "→". */
-const categoryPathKey = (path: string) => path.normalize("NFKC").split(/[>→]/).map(categoryName).join(">");
+const categoryPathKey = (path: string) => path.normalize("NFKC").split(/[>→]/).map(nameKey).join(">");
 
 type CategoryPath = { path: string; code: string; mostSpecific: boolean };
 
@@ -229,13 +239,13 @@ export function categoryFieldsFor(path: string[]) {
 // Sheet -> rows
 // ------------------------------------------
 
-const headerKey = (h: unknown) =>
-  String(h ?? "").toLowerCase().replace(/\(.*?\)/g, "").replace(/[^a-z0-9]/g, "");
-
 const HEADER_TO_KEY: Map<string, BulkCellKey> = new Map<string, BulkCellKey>([
   ...BULK_COLUMNS.map((c): [string, BulkCellKey] => [headerKey(c.header), c.key]),
   // Files made from an older template.
   [headerKey("Category Code"), "categoryCode"],
+  // Otherwise these likely slips would silently drop what the seller typed.
+  [headerKey("Specification"), "specifications"],
+  [headerKey("Specs"), "specifications"],
 ]);
 
 export type RawBulkRow = { rowNumber: number; cells: Partial<Record<BulkCellKey, unknown>> };
@@ -243,8 +253,6 @@ export type RawBulkRow = { rowNumber: number; cells: Partial<Record<BulkCellKey,
 export type SheetParseResult =
   | { ok: true; rows: RawBulkRow[] }
   | { ok: false; error: string };
-
-const isBlank = (v: unknown) => v === undefined || v === null || String(v).trim() === "";
 
 /**
  * The product rows of a sheet given as a matrix (first row = headers, as
@@ -261,6 +269,11 @@ export function rowsFromSheet(matrix: unknown[][]): SheetParseResult {
     const key = HEADER_TO_KEY.get(headerKey(h));
     if (key && !columnOf.has(key)) columnOf.set(key, i);
   });
+  for (const [key, name] of [["productRef", "Product Ref"], ["specifications", "Specifications"]] as const) {
+    if (header.filter((h) => HEADER_TO_KEY.get(headerKey(h)) === key).length > 1) {
+      return { ok: false, error: `This file has more than one ${name} column. Keep only one of them.` };
+    }
+  }
   if (columnOf.has("categoryPath") && columnOf.has("categoryCode")) {
     // They could disagree, and an approved product's category can't be changed.
     return { ok: false, error: "This file has both a Category path and a Category Code column. Keep only one of them." };
@@ -293,20 +306,6 @@ export function rowsFromSheet(matrix: unknown[][]): SheetParseResult {
 // ------------------------------------------
 // Cell parsing (strict: nothing is guessed)
 // ------------------------------------------
-
-const text = (v: unknown) => (isBlank(v) ? "" : String(v).replace(/\s+/g, " ").trim());
-/** Description keeps the seller's line breaks. */
-const longText = (v: unknown) => (isBlank(v) ? "" : String(v).replace(/\r\n?/g, "\n").trim());
-
-/** A number from a cell: a real number, or text like "1,299" / "₹799" / "18%". */
-export function numberCell(v: unknown): number | null {
-  if (typeof v === "number") return Number.isFinite(v) ? v : null;
-  if (typeof v !== "string") return null;
-  const s = v.trim().replace(/^₹\s*/, "").replace(/\s*%$/, "").replace(/,/g, "");
-  if (!/^-?\d+(\.\d+)?$/.test(s)) return null;
-  const n = Number(s);
-  return Number.isFinite(n) ? n : null;
-}
 
 /** Normalised SKU used for duplicate detection (case and spaces ignored). */
 export function normalizeSku(sku: unknown): string {
@@ -368,12 +367,72 @@ export type BulkRowDraft = {
 const SKU_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$/;
 const HSN_PATTERN = /^\d{4,8}$/;
 
+type CategoryIds = ReturnType<typeof categoryFieldsFor>;
+
+/** Where a row's specifications and variants come from: the sheets or a request. */
+type RowDetails = {
+  specifications: (category: CategoryIds) => SpecificationsResult;
+  variants: (category: CategoryIds) => VariantsResult;
+  /** The row is meant to have variants, so its stock is their total. */
+  hasVariants: boolean;
+  /** What to call the product's nth variant (from 0) in an error. */
+  variantLabel: (index: number) => string;
+};
+
 /**
- * One sheet row as a product draft, with every problem found. Photos are not
- * part of the draft yet: the page uploads them and adds their URLs
- * (withImages) before import.
+ * One row of the Products sheet, without any Variants rows, as a product
+ * draft. Use draftsFromSheets for a whole file.
  */
 export function draftFromRow(row: RawBulkRow): BulkRowDraft {
+  return draftWithVariants(row, []);
+}
+
+function draftWithVariants(row: RawBulkRow, variantRows: Parameters<typeof checkVariants>[0]): BulkRowDraft {
+  const ref = text(row.cells.productRef);
+  return buildDraft(row, {
+    specifications: (category) => specificationsFromCell(row.cells.specifications, category),
+    variants: (category) =>
+      ref && !variantRows.length
+        ? { variants: [], errors: [`Product Ref "${ref.slice(0, 40)}" has no rows on the ${VARIANTS_SHEET} sheet. Add its variants there, or clear its Product Ref if it has none. A .csv file can't hold variants; use an Excel file (.xlsx).`] }
+        : checkVariants(variantRows, category),
+    hasVariants: ref !== "",
+    variantLabel: (i) => variantRows[i].label,
+  });
+}
+
+/**
+ * Every product of a file, from its Products and Variants sheets as matrices
+ * ([] = no Variants sheet). Refused whole when a sheet can't be understood or
+ * a variant row belongs to no product; otherwise each draft has its own errors.
+ */
+export function draftsFromSheets(
+  products: unknown[][],
+  variants: unknown[][]
+): { ok: true; drafts: BulkRowDraft[] } | { ok: false; error: string } {
+  const parsed = rowsFromSheet(products);
+  if (!parsed.ok) return parsed;
+  const variantRows = variantRowsFromSheet(variants);
+  if (!variantRows.ok) return variantRows;
+  const refs = parsed.rows.map((r) => ({ rowNumber: r.rowNumber, ref: text(r.cells.productRef) }));
+  const linked = linkVariantRows(refs, variantRows.rows);
+  if (!linked.ok) return linked;
+
+  const drafts = parsed.rows.map((row, i) => {
+    const draft = draftWithVariants(row, linked.byProduct.get(row.rowNumber) || []);
+    const { ref } = refs[i];
+    const others = refs.filter((o) => ref && o.rowNumber !== row.rowNumber && refKey(o.ref) === refKey(ref)).map((o) => o.rowNumber);
+    if (!others.length) return draft;
+    return { ...draft, errors: [...draft.errors, `Product Ref "${ref.slice(0, 40)}" is also used in row ${others.join(", ")}. Give each product with variants its own Product Ref.`] };
+  });
+  return { ok: true, drafts: markDuplicateSkus(drafts) };
+}
+
+/**
+ * One row as a product draft, with every problem found. Photos are not part
+ * of the draft yet: the page uploads them and adds their URLs (withImages)
+ * before import.
+ */
+function buildDraft(row: RawBulkRow, details: RowDetails): BulkRowDraft {
   const c = row.cells;
   const errors: string[] = [];
 
@@ -421,6 +480,13 @@ export function draftFromRow(row: RawBulkRow): BulkRowDraft {
     else if (!path) errors.push(`Category Code "${categoryCode}" is not a YOMICO category. Use a code from the ${CATEGORIES_SHEET} sheet of the file you downloaded, or download the new template and use its Category path column.`);
   }
 
+  const category = categoryFieldsFor(path || []);
+  // Without a category there is nothing to check these against; its own
+  // error is already reported.
+  const specs = path ? details.specifications(category) : { specifications: {}, errors: [] };
+  const { variants, errors: variantErrors } = path ? details.variants(category) : { variants: [], errors: [] };
+  errors.push(...specs.errors, ...variantErrors);
+
   const numeric = (key: BulkColumnKey, label: string, required: boolean): number | undefined => {
     if (isBlank(c[key])) {
       if (required) errors.push(`${label} is required.`);
@@ -432,7 +498,17 @@ export function draftFromRow(row: RawBulkRow): BulkRowDraft {
   };
   const mrp = numeric("mrp", "MRP", true);
   const sellingPrice = numeric("sellingPrice", "Selling Price", true);
-  const stock = numeric("stock", "Stock", true);
+  // Variants own the stock, and the product's is their total, exactly as the
+  // form stores it (lib/products/inventory.ts, Strategy 1). A different
+  // number in the product's own cell is a conflict, so neither is chosen.
+  const enteredStock = numeric("stock", "Stock", !details.hasVariants);
+  let stock = enteredStock;
+  if (variants.length && (isBlank(c.stock) || enteredStock !== undefined)) {
+    stock = sumVariantStock(variants);
+    if (enteredStock !== undefined && enteredStock !== stock) {
+      errors.push(`Stock (${enteredStock}) is not the total of this product's variants (${stock}). Leave Stock blank to use the total, or correct the numbers.`);
+    }
+  }
   const gstRate = numeric("gstRate", "GST Rate", true);
   const returnDays = numeric("returnDays", "Return Days", false);
   const weight = numeric("weight", "Weight", false);
@@ -448,11 +524,12 @@ export function draftFromRow(row: RawBulkRow): BulkRowDraft {
   if (imageNames.length === 0) errors.push("Image Files is required: list at least one photo file name.");
   else if (imageNames.length > MAX_IMAGES_PER_PRODUCT) errors.push(`At most ${MAX_IMAGES_PER_PRODUCT} photos per product.`);
 
-  // Exactly the fields the single-product form sends for a simple product.
+  // Exactly the fields the single-product form sends (the server adds each
+  // variant's id).
   const product: Record<string, unknown> = {
     sku,
     slug: generateSlug(title),
-    ...categoryFieldsFor(path || []),
+    ...category,
     title,
     shortTitle,
     description,
@@ -467,8 +544,8 @@ export function draftFromRow(row: RawBulkRow): BulkRowDraft {
     minStock: DEFAULT_MIN_STOCK,
     maxStock: DEFAULT_MAX_STOCK,
     video: "",
-    specifications: {},
-    variants: [],
+    specifications: specs.specifications,
+    variants,
     weight: weight ?? 0,
     length: 0,
     width: 0,
@@ -483,10 +560,12 @@ export function draftFromRow(row: RawBulkRow): BulkRowDraft {
   // The existing money rules, verbatim. Only reported when the values parsed
   // (a "must be a number" error is already there otherwise).
   if ([mrp, sellingPrice, stock, gstRate].every((v) => v !== undefined)) {
+    // "Variant 2 price …" names the seller's own row instead.
+    const named = (list: string[]) => list.map((e) => e.replace(/^Variant (\d+)/, (_, n) => `${details.variantLabel(Number(n) - 1)}:`));
     const money = validateSellerProductMoney(product);
-    if (!money.ok) errors.push(...money.errors);
+    if (!money.ok) errors.push(...named(money.errors));
     const pricing = validateSellerProductPricing(product, { checkLegacyPrice: true });
-    if (!pricing.ok) errors.push(...pricing.errors.filter((e) => !errors.includes(e)));
+    if (!pricing.ok) errors.push(...named(pricing.errors));
   } else if (returnDays !== undefined) {
     const money = validateSellerProductMoney({ ...product, sellingPrice: 1, stock: 0, gstRate: 0 });
     if (!money.ok) errors.push(...money.errors.filter((e) => /return days/i.test(e)));
@@ -593,10 +672,12 @@ export type SubmittedBulkProduct =
 /**
  * A product as the route receives it, checked and REBUILT by the server: the
  * product that is stored is derived here from the submitted values with the
- * sheet's own rules (draftFromRow), never the browser's object as sent. Only
+ * sheet's own rules (buildDraft), never the browser's object as sent. Only
  * the bulk product keys are accepted; text must be text and numbers numbers;
- * the category / slug / fixed simple-product fields must be exactly what the
- * rules derive; and, when photos are required (import), 1–5 photos this seller
+ * specifications and variants are checked against the category and rebuilt
+ * (a variant id is refused — the route creates them), and with variants the
+ * stock must be their total; the category / slug / fixed fields must be
+ * exactly what the rules derive; and, when photos are required (import), 1–5 photos this seller
  * uploaded, the first one as the main photo.
  */
 export function checkSubmittedBulkProduct(
@@ -628,12 +709,18 @@ export function checkSubmittedBulkProduct(
   for (const key of Object.keys(BULK_NUMBER_KEYS) as (keyof typeof BULK_NUMBER_KEYS)[]) cells[key] = num(key);
   cells.imageFiles = "photos"; // photos are checked below, as URLs
 
-  const re = draftFromRow({ rowNumber: 0, cells });
+  const re = buildDraft({ rowNumber: 0, cells }, {
+    specifications: (category) => specificationsFromSubmitted(p.specifications, category),
+    variants: (category) => variantsFromSubmitted(p.variants, category),
+    hasVariants: Array.isArray(p.variants) && p.variants.length > 0,
+    variantLabel: (i) => `Variant ${i + 1}`,
+  });
   errors.push(...re.errors);
 
   // Everything else the browser sent must equal what the rules derive.
   for (const key of Object.keys(re.product)) {
     if ((BULK_TEXT_KEYS as readonly string[]).includes(key) || key in BULK_NUMBER_KEYS) continue;
+    if (key === "specifications" || key === "variants") continue; // checked and rebuilt above
     if (p[key] !== undefined && stableJson(p[key]) !== stableJson(re.product[key])) {
       errors.push(`${key} does not match what bulk upload sets for this product.`);
     }

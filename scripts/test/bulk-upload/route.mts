@@ -18,6 +18,10 @@
  * nothing. A skipped row reports the product that matches it now, and its own
  * edited product only when no other one matches. A row with a Category path
  * and the same row with its Category Code are one product, in either order.
+ * Variants and specifications are stored as a form-created product's are, with
+ * ids made by the server; forged ones are refused, and retries and races keep
+ * the one product with its first variant ids. The stored variants work with
+ * the shared order-stock and Bulk Edit code.
  *
  * Firestore EMULATOR only (FIRESTORE_EMULATOR_HOST injected by
  * `firebase emulators:exec`). Auth is faked by intercepting the Identity
@@ -68,7 +72,9 @@ globalThis.fetch = (async (input: any, init?: any) => {
 const { getAdminDb } = await import("../../../lib/firebaseAdmin.ts");
 const { POST: bulkRoute } = await import("../../../app/api/seller/bulk-create-products/route.ts");
 const { POST: createProduct } = await import("../../../app/api/seller/create-product/route.ts");
-const { draftFromRow, productFingerprint, withImages, MAX_BULK_ROWS } = await import("../../../lib/products/bulkUpload.ts");
+const { POST: bulkEdit } = await import("../../../app/api/seller/bulk-edit-products/route.ts");
+const { hasStockBearingVariants, planVariantDecrements, sumVariantStock } = await import("../../../lib/products/inventory.ts");
+const { BULK_COLUMNS, draftFromRow, draftsFromSheets, productFingerprint, withImages, MAX_BULK_ROWS } = await import("../../../lib/products/bulkUpload.ts");
 const { selectFirebaseConfig } = await import("../../../lib/firebaseConfig.ts");
 const { autoSkuProductDocId, bulkProductDocId } = await import("../../../lib/products/bulkUploadServer.ts");
 
@@ -92,6 +98,8 @@ const E = "seller_bulk_blank_e", F = "seller_bulk_blank_f", H = "seller_bulk_bla
 const J = "seller_bulk_lookup_j", K = "seller_bulk_lookup_k";
 // Category path rows and older Category Code rows.
 const L = "seller_bulk_path_l";
+// Variants and specifications; retries and races of a product with variants.
+const M = "seller_bulk_variants_m", N = "seller_bulk_variants_n";
 
 async function call(fn: (r: Request) => Promise<Response>, url: string, body: unknown, uid: string | null) {
   const res = await fn(new Request(url, {
@@ -142,7 +150,7 @@ async function seed() {
   await vendor(G, { taxVerificationStatus: "PENDING" });
   await vendor(D, {});
   await vendor(D, {});
-  for (const uid of [E, F, H, I, J, K, L]) await vendor(uid, {});
+  for (const uid of [E, F, H, I, J, K, L, M, N]) await vendor(uid, {});
 }
 
 try {
@@ -414,6 +422,93 @@ try {
     pathAgain.every((r) => statusOf(r) === "2:duplicate,3:duplicate,4:duplicate,5:duplicate" &&
       [2, 3, 4, 5].every((n) => ["productId", "sku", "productNumber"].every((k) => rowOf(r, n)[k] && rowOf(r, n)[k] === rowOf(pathImp, n)[k]))) &&
     (await productsOf(L)).length === 4 && (await seq()) === lSeq, pathAgain.map(statusOf).join(" / "));
+
+  // ---- sellers M and N: variants and specifications ----
+  const sizes = [["S", 10], ["M", 15], ["L", 8], ["XL", 5], ["XXL", 3], ["3XL", 2]] as const;
+  const kurtis = "Fashion > Women > Clothing > Ethnic Wear > Kurtis";
+  /** A product with the brief's six sizes, read from its two sheets as the page does. */
+  const variantProduct = (n: number, uid: string, over: Record<string, unknown> = {}) => {
+    const cells: Record<string, unknown> = { productRef: "P1", sku: "", title: `Variant Product ${n}`, description: "Made for the bulk test.", brand: "Lumo",
+      categoryPath: kurtis, specifications: "Material: Cotton; Fit: Regular", mrp: 999, sellingPrice: 799, gstRate: 12, imageFiles: "a.jpg", ...over };
+    const file = draftsFromSheets([BULK_COLUMNS.map((c) => c.header), BULK_COLUMNS.map((c) => cells[c.key] ?? "")],
+      [["Product Ref", "Colour", "Size", "Stock", "Price"], ...sizes.map(([size, stock]) => ["P1", "Black", size, stock, ""])]);
+    if (!file.ok || file.drafts[0].errors.length) throw new Error(`test file invalid: ${file.ok ? file.drafts[0].errors.join("; ") : file.error}`);
+    return { rowNumber: n, product: withImages(file.drafts[0].product, [photo(uid, `r${n}-0.jpg`)]) };
+  };
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+  const mRows = [variantProduct(2, M), variantProduct(3, M, { sku: "VAR-3" }), pageRow(4, M, { sku: "PLAIN-4" })];
+  const mCheck = await bulk(M, { mode: "check", rows: mRows.map(noPhotos) });
+  const mBefore = (await productsOf(M)).length;
+  const mImp = await bulk(M, { mode: "import", rows: mRows });
+  const mDocs = await productsOf(M);
+  const mDoc = (n: number) => mDocs.find((p) => p.id === rowOf(mImp, n).productId);
+  const allIds = [2, 3].flatMap((n) => (mDoc(n)?.variants || []).map((v: any) => v.id));
+  record("31 variants and specifications: check writes nothing; import stores the six listed sizes with new server ids, stock 43 and field ids; a simple product beside them keeps variants [], specifications {} and its own stock",
+    statusOf(mCheck) === "2:ready,3:ready,4:ready" && mBefore === 0 && statusOf(mImp) === "2:created,3:created,4:created" &&
+    [2, 3].every((n) => mDoc(n).stock === 43 && JSON.stringify(mDoc(n).specifications) === '{"material":"Cotton","fitType":"Regular"}' &&
+      mDoc(n).variants.map((v: any) => `${v.attributes.Color}/${v.attributes.Size}/${v.stock}/${v.price}`).join() === sizes.map(([s, q]) => `Black/${s}/${q}/0`).join() &&
+      mDoc(n).approvalStatus === "pending" && mDoc(n).active === false && mDoc(n).vendorId === M) &&
+    allIds.length === 12 && new Set(allIds).size === 12 && allIds.every((id) => UUID.test(id)) &&
+    JSON.stringify([mDoc(4).variants, mDoc(4).specifications, mDoc(4).stock]) === "[[],{},10]", `${statusOf(mCheck)} / ${statusOf(mImp)}`);
+
+  const formVariants = sizes.map(([Size, stock]) => ({ id: crypto.randomUUID(), attributes: { Color: "Black", Size }, stock, price: 0 }));
+  const formRes = await call(createProduct, "http://x/api/seller/create-product", { product: { ...mRows[0].product, sku: "FORM-VAR", title: "Form variants", variants: formVariants } }, M);
+  const formVar = (await db.collection("products").doc(formRes.body.productId).get()).data() as any;
+  const variantShape = (p: any) => JSON.stringify(p.variants.map((v: any) => [Object.keys(v).sort(), v.attributes, v.stock, v.price]));
+  record("32 the stored product has the same keys, variants (apart from ids), specifications and stock as one created with the form's route",
+    formRes.status === 200 && Object.keys(formVar).sort().join() === keys(mDoc(2)) && variantShape(formVar) === variantShape(mDoc(2)) &&
+    JSON.stringify(formVar.specifications) === JSON.stringify(mDoc(2).specifications) && formVar.stock === mDoc(2).stock, String(formRes.status));
+
+  const plan = planVariantDecrements(mDoc(2).variants, new Map([[mDoc(2).variants[0].id, 4]]));
+  const tooMany = planVariantDecrements(mDoc(2).variants, new Map([[mDoc(2).variants[5].id, 3]]));
+  const exported = await call(bulkEdit, "http://x/api/seller/bulk-edit-products", { mode: "export" }, M);
+  const exportedRow = (exported.body.rows || []).find((r: any) => r.productId === mDoc(2).id);
+  const stockEdit = await call(bulkEdit, "http://x/api/seller/bulk-edit-products",
+    { mode: "check", rows: [{ rowNumber: 2, productId: mDoc(2).id, version: exportedRow?.version, values: { stock: 5 } }] }, M);
+  record("33 shared order-stock code can use the stored variants: stock comes off the chosen size (the total becomes 39), and 3 of a size with 2 left is refused; Bulk Edit won't change this product's stock",
+    hasStockBearingVariants(mDoc(2).variants) && plan.allSatisfied && plan.newVariants[0].stock === 6 && sumVariantStock(plan.newVariants) === 39 && !tooMany.allSatisfied &&
+    /This product has variants/.test(JSON.stringify(stockEdit.body)), JSON.stringify(stockEdit.body).slice(0, 200));
+
+  // ---- forged requests, in check and import mode ----
+  const base31 = variantProduct(20, M).product as any;
+  const forge = (n: number, over: Record<string, unknown>) => ({ rowNumber: n, product: { ...base31, title: `Forged ${n}`, slug: `forged-${n}`, ...over } });
+  const first = base31.variants[0];
+  const forgedRows = [
+    forge(20, { variants: base31.variants.map((v: any, i: number) => ({ ...v, id: `mine-${i}` })) }),
+    forge(21, { stock: 9999 }),
+    forge(22, { variants: [{ ...first, price: 1 }], stock: first.stock }),
+    forge(23, { variants: [{ ...first, stock: -5 }], stock: -5 }),
+    forge(24, { variants: [first, first], stock: first.stock * 2 }),
+    forge(25, { variants: [{ ...first, attributes: { RAM: "8 GB" } }], stock: first.stock }),
+    forge(26, { specifications: { material: "Gold" } }),
+    forge(27, { specifications: { vendorId: "x" } }),
+    forge(28, { vendorId: A }),
+    forge(29, {}),
+  ];
+  const docsBefore = (await productsOf(M)).length;
+  const forgedCheck = await bulk(M, { mode: "check", rows: forgedRows.map(noPhotos) });
+  const forgedImp = await bulk(M, { mode: "import", rows: forgedRows });
+  const want = [20, 21, 22, 23, 24, 25, 26, 27, 28].map((n) => `${n}:error`).join(",");
+  record("34 forged variants and specifications (ids, stock, price, negative, repeated, other options, unknown choice or field) and another seller's id are refused in check and import; only the valid row is created",
+    statusOf(forgedCheck) === `${want},29:ready` && statusOf(forgedImp) === `${want},29:created` && (await productsOf(M)).length === docsBefore + 1,
+    `${statusOf(forgedCheck)} / ${statusOf(forgedImp)}`);
+
+  // ---- retries, changed variants, races ----
+  const idsBefore = JSON.stringify(mDoc(2).variants);
+  const mSeq = await seq();
+  const mCount = (await productsOf(M)).length;
+  const changedVariants = mRows.slice(0, 2).map((r) => ({ ...r, product: { ...r.product, variants: [{ ...first, stock: 99 }], stock: 99, specifications: {} } }));
+  const retries = [await bulk(M, { mode: "import", rows: mRows }), await bulk(M, { mode: "import", rows: changedVariants })];
+  record("35 uploading again, even with other variants, stock or specifications -> 'duplicate'; the product, its variant ids and stock stay as they were, and no number is used",
+    statusOf(retries[0]) === "2:duplicate,3:duplicate,4:duplicate" && statusOf(retries[1]) === "2:duplicate,3:duplicate" && (await seq()) === mSeq &&
+    (await productsOf(M)).length === mCount && JSON.stringify((await productsOf(M)).find((p) => p.id === mDoc(2).id).variants) === idsBefore, retries.map(statusOf).join(" / "));
+
+  const nRace = await Promise.all([1, 2, 3].map(() => bulk(N, { mode: "import", rows: [variantProduct(2, N)] })));
+  const nDocs = await productsOf(N);
+  record("36 three concurrent imports of one product with variants -> ONE product with exactly six variants",
+    nRace.map((r) => r.body.results?.[0]?.status).sort().join() === "created,duplicate,duplicate" && nDocs.length === 1 &&
+    nDocs[0].variants.length === 6 && new Set(nDocs[0].variants.map((v: any) => v.id)).size === 6 && nDocs[0].stock === 43, `docs=${nDocs.length}`);
 
   // ============ 13. Rate limit ============
   await db.collection("rateLimits").doc(`bulk-create-products_${A}`).set({ windowStart: Date.now(), count: 20 });

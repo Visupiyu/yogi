@@ -8,9 +8,9 @@
 // lib/products/bulkUpload.ts so the rules module stays dependency-free; the
 // seller page loads this one lazily.
 //
-// The "Products" sheet holds ONLY the header row: the worked example lives on
-// the Instructions sheet, so an example product can never be imported by
-// accident.
+// The "Products" and "Variants" sheets hold ONLY their header rows: the worked
+// examples live on the Instructions sheet, so an example can never be imported
+// by accident.
 
 import * as XLSX from "xlsx";
 import {
@@ -19,20 +19,35 @@ import {
   INSTRUCTIONS_SHEET,
   MAX_BULK_ROWS,
   MAX_IMAGES_PER_PRODUCT,
+  SPECIFICATIONS_SHEET,
   TEMPLATE_SHEET,
+  categoryFieldsFor,
   categoryPaths,
+  resolveCategoryCode,
 } from "@/lib/products/bulkUpload";
+import { specificationGuideFor } from "@/lib/products/bulkSpecifications";
+import { MAX_VARIANTS_PER_PRODUCT, VARIANTS_SHEET, VARIANT_COLUMNS, optionLabel, variantFieldsFor, variantValueGuide } from "@/lib/products/bulkVariants";
 import { MIN_SELLING_PRICE } from "@/lib/products/sellerProductValidation";
 
 export const TEMPLATE_FILE_NAME = "yomico-bulk-products-template.xlsx";
 
-/** The template workbook (Products, Instructions, Categories sheets). */
+const fieldsOf = (code: string) => categoryFieldsFor(resolveCategoryCode(code) || []);
+
+/** One line of the Variants sheet, from values by heading. */
+const variantLine = (values: Record<string, string | number>) =>
+  VARIANT_COLUMNS.map((c) => values[c.header.replace(" *", "")] ?? "");
+
+/** The template workbook: Products, Variants, Instructions and the two guides. */
 export function buildTemplateWorkbook(): XLSX.WorkBook {
   const wb = XLSX.utils.book_new();
 
   const products = XLSX.utils.aoa_to_sheet([BULK_COLUMNS.map((c) => c.header)]);
   products["!cols"] = BULK_COLUMNS.map((c) => ({ wch: Math.max(14, c.header.length + 4) }));
   XLSX.utils.book_append_sheet(wb, products, TEMPLATE_SHEET);
+
+  const variants = XLSX.utils.aoa_to_sheet([VARIANT_COLUMNS.map((c) => c.header)]);
+  variants["!cols"] = VARIANT_COLUMNS.map((c) => ({ wch: Math.max(12, c.header.length + 2) }));
+  XLSX.utils.book_append_sheet(wb, variants, VARIANTS_SHEET);
 
   const instructions = XLSX.utils.aoa_to_sheet([
     ["How to use this template"],
@@ -48,7 +63,31 @@ export function buildTemplateWorkbook(): XLSX.WorkBook {
     ["10. Changing a row's SKU, or any of the four details in a row without a SKU, can also add a second product. So can entering a new SKU for a product you added without one. Before you upload a file again, remove rows for products you already have. To change a product, use Edit."],
     ["11. If different products share the same name, brand, model and category, give each one its own SKU."],
     ["12. Files made from an older template, with a Category Code column, still work. Use either Category path or Category Code in a file, not both."],
-    ["13. New products are sent to YOMICO for review and appear in your store once approved. Add variants (sizes, colours) or specifications later with Edit."],
+    ["13. New products are sent to YOMICO for review and appear in your store once approved. You can change specifications and variants later with Edit."],
+    [`14. Specifications (optional): write each one as Name: Value and put ; between them, for example Material: Cotton; Pattern: Printed; Fit: Regular; Sleeve Type: Full Sleeve. Fill in only the ones you know, and use each name once. If your category is on the "${SPECIFICATIONS_SHEET}" sheet, use its names and choices. Otherwise you can use your own names.`],
+    [`15. Variants (optional) are the sizes, colours or other options of one product. Enter them on the "${VARIANTS_SHEET}" sheet, one per row. List only the ones you have, up to ${MAX_VARIANTS_PER_PRODUCT} per product. For a product without variants, leave Product Ref blank and add nothing to the ${VARIANTS_SHEET} sheet.`],
+    [`16. Product Ref links the two sheets. Give each product with variants its own Product Ref on the ${TEMPLATE_SHEET} sheet (for example P1), then type the same one on every row of that product on the ${VARIANTS_SHEET} sheet. Don't merge cells. If a Product Ref on the ${VARIANTS_SHEET} sheet is missing or matches no product, the whole file is refused. Product Ref is not your SKU and is not saved.`],
+    [`17. Variant options depend on the category: see Variant options on the "${CATEGORIES_SHEET}" sheet, and the values below. On every row, fill in all the options shown for your category, and leave the other option columns blank. For example, each phone variant needs RAM, Storage and Colour. You don't need a row for every possible combination, only for the ones you have. Where it says "Colour, Size" or "Shade, Size", use only one colour or shade per product, and leave Price blank. Add each other colour or shade as its own product, with its own Product Ref and SKU.`],
+    ["18. Variant Stock is required on every row (0 is allowed). On the Products sheet, leave Stock blank for a product with variants: YOMICO adds up the variants. If you fill it in, it must equal that total."],
+    [`19. Variant Price: leave it blank to use the product's Selling Price. Where a variant can have its own price, it must be at least ₹${MIN_SELLING_PRICE} and not more than the product's MRP.`],
+    ["20. Excel may change a size such as 6-7 into a date. Before typing sizes like that, format the column as Text. A date in an option column or Product Ref is refused."],
+    [`21. Variants need an Excel file (.xlsx or .xls). A .csv file holds only the ${TEMPLATE_SHEET} sheet, so its Product Ref cells must be blank. Specifications work in both. Older templates without these columns still work.`],
+    [],
+    [`Example: the "${VARIANTS_SHEET}" sheet rows for one T-shirt whose Product Ref is P1 (Stock is blank on the ${TEMPLATE_SHEET} sheet and becomes 43)`],
+    VARIANT_COLUMNS.map((c) => c.header),
+    ...([["S", 10], ["M", 15], ["L", 8], ["XL", 5], ["XXL", 3], ["3XL", 2]] as const).map(([Size, Stock]) =>
+      variantLine({ "Product Ref": "P1", Colour: "Black", Size, Stock })
+    ),
+    [`Example: the "${VARIANTS_SHEET}" sheet rows for one phone whose Product Ref is P2 (the second one has its own price)`],
+    VARIANT_COLUMNS.map((c) => c.header),
+    variantLine({ "Product Ref": "P2", Colour: "Blue", RAM: "8 GB", Storage: "128 GB", Stock: 4 }),
+    variantLine({ "Product Ref": "P2", Colour: "Blue", RAM: "8 GB", Storage: "256 GB", Stock: 2, Price: 21999 }),
+    [],
+    [`"${VARIANTS_SHEET}" column`, "Required", "What to enter"],
+    ...VARIANT_COLUMNS.map((c) => [c.header.replace(" *", ""), c.required ? "Yes" : "No", c.help]),
+    [],
+    ["Variant values for", "Option", "Values", "Other values"],
+    ...variantValueGuide().map((g) => [g.group, g.option, g.values, g.ownValues ? "You can also type your own" : "Only these values"]),
     [],
     ["Column", "Required", "What to enter", "Example"],
     ...BULK_COLUMNS.map((c) => [c.header.replace(" *", ""), c.required ? "Yes" : "No", c.help, c.example]),
@@ -57,15 +96,25 @@ export function buildTemplateWorkbook(): XLSX.WorkBook {
   XLSX.utils.book_append_sheet(wb, instructions, INSTRUCTIONS_SHEET);
 
   const categories = XLSX.utils.aoa_to_sheet([
-    ["Category path", "Main category", "Sub-category", "Most specific"],
+    ["Category path", "Main category", "Sub-category", "Most specific", "Variant options"],
     ...categoryPaths().map((c) => {
       const [main, sub = ""] = c.path.split(" > ");
-      return [c.path, main, sub, c.mostSpecific ? "Yes" : "No"];
+      const options = variantFieldsFor(fieldsOf(c.code)).map((f) => optionLabel(f.name));
+      return [c.path, main, sub, c.mostSpecific ? "Yes" : "No", options.join(", ") || "None"];
     }),
   ]);
-  categories["!cols"] = [{ wch: 74 }, { wch: 18 }, { wch: 24 }, { wch: 14 }];
-  categories["!autofilter"] = { ref: `A1:D${categoryPaths().length + 1}` };
+  categories["!cols"] = [{ wch: 74 }, { wch: 18 }, { wch: 24 }, { wch: 14 }, { wch: 26 }];
+  categories["!autofilter"] = { ref: `A1:E${categoryPaths().length + 1}` };
   XLSX.utils.book_append_sheet(wb, categories, CATEGORIES_SHEET);
+
+  // Only categories with fixed names; any other takes the seller's own.
+  const guide = categoryPaths().flatMap((c) =>
+    specificationGuideFor(fieldsOf(c.code)).map((g) => [c.path, g.name, g.choices || "Any text"])
+  );
+  const specifications = XLSX.utils.aoa_to_sheet([["Category path", "Specification", "Choices"], ...guide]);
+  specifications["!cols"] = [{ wch: 74 }, { wch: 24 }, { wch: 100 }];
+  specifications["!autofilter"] = { ref: `A1:C${guide.length + 1}` };
+  XLSX.utils.book_append_sheet(wb, specifications, SPECIFICATIONS_SHEET);
 
   return wb;
 }
@@ -82,7 +131,27 @@ export function downloadTemplate(): void {
 export function readProductsMatrix(data: ArrayBuffer): unknown[][] {
   const wb = XLSX.read(data, { type: "array" });
   const name = wb.SheetNames.find((n) => n.trim().toLowerCase() === TEMPLATE_SHEET.toLowerCase()) || wb.SheetNames[0];
+  return sheetMatrix(name ? wb.Sheets[name] : undefined);
+}
+
+/**
+ * The cell matrix of an uploaded workbook's "Variants" sheet, or [] without
+ * one (every .csv). Cells Excel turned into dates are read as Dates, and
+ * formula errors as their text ("#REF!"), so bulkVariants refuses them: a
+ * size "6-7" must not become a number, nor a broken price a blank one.
+ */
+export function readVariantsMatrix(data: ArrayBuffer): unknown[][] {
+  const wb = XLSX.read(data, { type: "array", cellDates: true });
+  const name = wb.SheetNames.find((n) => n.trim().toLowerCase() === VARIANTS_SHEET.toLowerCase());
   const sheet = name ? wb.Sheets[name] : undefined;
+  for (const address of Object.keys(sheet || {})) {
+    const cell = address.startsWith("!") ? undefined : (sheet![address] as XLSX.CellObject);
+    if (cell?.t === "e") sheet![address] = { t: "s", v: cell.w || "#ERROR!" };
+  }
+  return sheetMatrix(sheet);
+}
+
+function sheetMatrix(sheet: XLSX.WorkSheet | undefined): unknown[][] {
   if (!sheet) return [];
   // Blank rows are kept (and skipped by rowsFromSheet) so each row's index is
   // the spreadsheet row number the seller sees in error messages. The range
