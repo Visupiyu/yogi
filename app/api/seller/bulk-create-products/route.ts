@@ -1,5 +1,5 @@
 import { verifyRequestUser } from "@/lib/serverAuth";
-import { autoSkuProductDocId, bulkProductDocId, generateBulkSku } from "@/lib/products/bulkUploadServer";
+import { autoSkuProductDocId, bulkProductDocId, generateBulkSku, withVariantIds } from "@/lib/products/bulkUploadServer";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { isWithinRateLimit } from "@/lib/rateLimit";
 import { Timestamp } from "firebase-admin/firestore";
@@ -24,14 +24,16 @@ import {
 
 // ---------------------------------------------------------------------------
 // Bulk Product Upload (V1) — server-authoritative creation of up to
-// MAX_BULK_ROWS simple products from one Excel upload.
+// MAX_BULK_ROWS products, with or without variants, from one Excel upload.
 //
 // Same gates as app/api/seller/create-product, applied once per request:
 // verified identity, an admin-Approved seller (one vendor record — duplicates
 // are refused, lib/sellerBusinessServer), GST listing eligibility. Each row is
 // then checked and REBUILT by lib/products/bulkUpload (only bulk product
 // fields, the existing money rules incl. the ₹499 floor, a real category,
-// photos this seller uploaded) — the browser's object is never stored as sent.
+// specifications and variants that category allows, stock equal to the
+// variants' total, photos this seller uploaded) — the browser's object is
+// never stored as sent. Variant ids are created here, never by the browser.
 //
 //   mode "check"  — validate only (photos not required yet); nothing written.
 //   mode "import" — create every valid row; each row independently, so one
@@ -276,6 +278,7 @@ export async function POST(request: Request) {
           tx.create(ref, {
             ...product,
             sku,
+            variants: withVariantIds(product.variants),
             discount: deriveDiscountPercent(product.mrp, product.sellingPrice),
             ...NEW_PRODUCT_MODERATION,
             vendorId: requester.uid,
