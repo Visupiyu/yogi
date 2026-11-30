@@ -49,9 +49,16 @@ export const INSTRUCTIONS_SHEET = "Instructions";
 export const CATEGORIES_SHEET = "Categories";
 
 export type BulkColumnKey =
-  | "sku" | "title" | "shortTitle" | "description" | "brand" | "model" | "categoryCode"
+  | "sku" | "title" | "shortTitle" | "description" | "brand" | "model" | "categoryPath"
   | "mrp" | "sellingPrice" | "stock" | "gstRate" | "hsn" | "returnDays" | "warranty"
   | "weight" | "imageFiles";
+
+/**
+ * What a row can hold: the template's columns, plus the Category Code column
+ * of templates downloaded before Category path replaced it. Those files still
+ * work, and the server also reads a submitted leafCategoryId as a code.
+ */
+export type BulkCellKey = BulkColumnKey | "categoryCode";
 
 export type BulkColumn = {
   key: BulkColumnKey;
@@ -76,7 +83,7 @@ export const BULK_COLUMNS: readonly BulkColumn[] = [
   { key: "description", header: "Description *", required: true, help: "Product description (up to 5000 characters).", example: "Soft 100% cotton t-shirt, regular fit." },
   { key: "brand", header: "Brand *", required: true, help: "Brand name.", example: "YourBrand" },
   { key: "model", header: "Model", required: false, help: "Optional model number or name.", example: "RN-01" },
-  { key: "categoryCode", header: "Category Code *", required: true, help: `A code from the "${CATEGORIES_SHEET}" sheet. Pick the most specific one that fits.`, example: "MEN_TSHIRT_ROUND_NECK" },
+  { key: "categoryPath", header: "Category path *", required: true, help: `The full path, copied from the "${CATEGORIES_SHEET}" sheet. Pick the most specific one that fits.`, example: "Fashion > Men > Clothing > Top Wear > T-Shirts > Round Neck" },
   { key: "mrp", header: "MRP (₹) *", required: true, help: "Maximum retail price in rupees.", example: 999 },
   { key: "sellingPrice", header: "Selling Price (₹) *", required: true, help: `Your price in rupees, GST included. At least ₹${MIN_SELLING_PRICE} and not more than the MRP.`, example: 799 },
   { key: "stock", header: "Stock *", required: true, help: "Units available (whole number, 0 or more).", example: 25 },
@@ -132,6 +139,80 @@ export function categoryOptions(): { code: string; path: string }[] {
   }));
 }
 
+const PATH_SEPARATOR = " > ";
+
+/** A category name as compared: Unicode form (NFKC), case and spacing ignored. */
+const categoryName = (name: string) => name.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+/** A whole path as compared. No category name contains ">" or "→". */
+const categoryPathKey = (path: string) => path.normalize("NFKC").split(/[>→]/).map(categoryName).join(">");
+
+type CategoryPath = { path: string; code: string; mostSpecific: boolean };
+
+let categoryPathList: CategoryPath[] | null = null;
+/**
+ * The full path of every active category, in catalog order. Unlike
+ * categoryOptions this covers every NODE, not every id: "Jackets"
+ * (WOMEN_JACKETS) is listed under both Western and Winter Wear, and a seller
+ * may use either path. Both are the same code, so both store the same fields.
+ */
+export function categoryPaths(): readonly CategoryPath[] {
+  if (!categoryPathList) {
+    const index = catalog();
+    const nodes = (flattenTree(catalogTree) as CatalogNodeLike[]).filter((n) => n.active !== false);
+    const parents = new Set(nodes.map((n) => n.parentId));
+    categoryPathList = nodes.map((node) => {
+      const above = node.parentId ? resolveCategoryCode(node.parentId) || [] : [];
+      return {
+        path: [...above.map((id) => index.get(id)?.name || id), node.name].join(PATH_SEPARATOR),
+        code: node.id,
+        mostSpecific: !parents.has(node.id),
+      };
+    });
+  }
+  return categoryPathList;
+}
+
+let codeByPath: Map<string, string | null> | null = null;
+/**
+ * The category code for a full path, or null. The WHOLE path must match —
+ * partial paths and category names alone never do (e.g. "Jeans" is six
+ * categories) — and a path two categories shared would match neither.
+ */
+export function resolveCategoryPath(path: string): string | null {
+  if (!codeByPath) {
+    codeByPath = new Map();
+    for (const p of categoryPaths()) {
+      const key = categoryPathKey(p.path);
+      codeByPath.set(key, codeByPath.has(key) && codeByPath.get(key) !== p.code ? null : p.code);
+    }
+  }
+  return codeByPath.get(categoryPathKey(path)) ?? null;
+}
+
+/**
+ * Up to three real paths to show for one that doesn't match: the category
+ * whose code was typed, else categories with a similar last name, those
+ * sharing the most names with it first. Only ever shown, never used.
+ */
+function suggestCategoryPaths(typed: string): string[] {
+  const code = typed.toUpperCase();
+  const byCode = categoryPaths().filter((p) => p.code === code);
+  if (byCode.length) return byCode.map((p) => p.path);
+  const names = categoryPathKey(typed).split(">").filter(Boolean);
+  const last = names[names.length - 1] || "";
+  if (last.length < 3) return [];
+  return categoryPaths()
+    .map((p) => ({ path: p.path, names: categoryPathKey(p.path).split(">") }))
+    .filter((p) => {
+      const name = p.names[p.names.length - 1];
+      return name.startsWith(last) || last.startsWith(name);
+    })
+    .map((p) => ({ path: p.path, shared: p.names.filter((n) => names.includes(n)).length }))
+    .sort((a, b) => b.shared - a.shared)
+    .slice(0, 3)
+    .map((p) => p.path);
+}
+
 /**
  * The form's category fields for a resolved path: categoryId is the top
  * level, subCategoryId the second, leafCategoryId the code the seller chose.
@@ -151,11 +232,13 @@ export function categoryFieldsFor(path: string[]) {
 const headerKey = (h: unknown) =>
   String(h ?? "").toLowerCase().replace(/\(.*?\)/g, "").replace(/[^a-z0-9]/g, "");
 
-const HEADER_TO_KEY: Map<string, BulkColumnKey> = new Map(
-  BULK_COLUMNS.map((c) => [headerKey(c.header), c.key])
-);
+const HEADER_TO_KEY: Map<string, BulkCellKey> = new Map<string, BulkCellKey>([
+  ...BULK_COLUMNS.map((c): [string, BulkCellKey] => [headerKey(c.header), c.key]),
+  // Files made from an older template.
+  [headerKey("Category Code"), "categoryCode"],
+]);
 
-export type RawBulkRow = { rowNumber: number; cells: Partial<Record<BulkColumnKey, unknown>> };
+export type RawBulkRow = { rowNumber: number; cells: Partial<Record<BulkCellKey, unknown>> };
 
 export type SheetParseResult =
   | { ok: true; rows: RawBulkRow[] }
@@ -173,12 +256,18 @@ export function rowsFromSheet(matrix: unknown[][]): SheetParseResult {
     return { ok: false, error: "The sheet is empty. Use the YOMICO template and add your products below the header row." };
   }
   const header = Array.isArray(matrix[0]) ? matrix[0] : [];
-  const columnOf = new Map<BulkColumnKey, number>();
+  const columnOf = new Map<BulkCellKey, number>();
   header.forEach((h, i) => {
     const key = HEADER_TO_KEY.get(headerKey(h));
     if (key && !columnOf.has(key)) columnOf.set(key, i);
   });
-  const missing = BULK_COLUMNS.filter((c) => (c.required || c.keepColumn) && !columnOf.has(c.key));
+  if (columnOf.has("categoryPath") && columnOf.has("categoryCode")) {
+    // They could disagree, and an approved product's category can't be changed.
+    return { ok: false, error: "This file has both a Category path and a Category Code column. Keep only one of them." };
+  }
+  const missing = BULK_COLUMNS.filter(
+    (c) => (c.required || c.keepColumn) && !columnOf.has(c.key) && !(c.key === "categoryPath" && columnOf.has("categoryCode"))
+  );
   if (missing.length) {
     const names = missing.map((c) => c.header.replace(/ \*$| \(optional\)$/, "")).join(", ");
     const skuHint = missing.some((c) => c.key === "sku") ? " Keep the SKU column even if you leave its cells blank." : "";
@@ -187,7 +276,7 @@ export function rowsFromSheet(matrix: unknown[][]): SheetParseResult {
   const rows: RawBulkRow[] = [];
   for (let r = 1; r < matrix.length; r++) {
     const line = Array.isArray(matrix[r]) ? matrix[r] : [];
-    const cells: Partial<Record<BulkColumnKey, unknown>> = {};
+    const cells: Partial<Record<BulkCellKey, unknown>> = {};
     for (const [key, i] of columnOf) cells[key] = line[i];
     if (Object.values(cells).every(isBlank)) continue;
     rows.push({ rowNumber: r + 1, cells });
@@ -310,10 +399,27 @@ export function draftFromRow(row: RawBulkRow): BulkRowDraft {
   const model = text(c.model);
   if (model.length > 100) errors.push("Model must be at most 100 characters.");
 
-  const categoryCode = text(c.categoryCode);
-  const path = categoryCode ? resolveCategoryCode(categoryCode) : null;
-  if (!categoryCode) errors.push("Category Code is required.");
-  else if (!path) errors.push(`Category Code "${categoryCode}" is not a YOMICO category. Use a code from the ${CATEGORIES_SHEET} sheet.`);
+  // A Category path becomes the same code an older file states directly, so
+  // everything after this — stored fields, matching, document ids — is the same.
+  let path: string[] | null = null;
+  if ("categoryPath" in c) {
+    const categoryPath = text(c.categoryPath);
+    const code = categoryPath ? resolveCategoryPath(categoryPath) : null;
+    path = code ? resolveCategoryCode(code) : null;
+    if (!categoryPath) errors.push("Category path is required.");
+    else if (!path) {
+      const suggestions = suggestCategoryPaths(categoryPath).map((s) => `"${s}"`);
+      errors.push(
+        `Category path "${categoryPath.slice(0, 150)}" is not a YOMICO category. Copy the full path from the ${CATEGORIES_SHEET} sheet.` +
+          (suggestions.length ? ` Similar: ${suggestions.join(", ")}.` : "")
+      );
+    }
+  } else {
+    const categoryCode = text(c.categoryCode);
+    path = categoryCode ? resolveCategoryCode(categoryCode) : null;
+    if (!categoryCode) errors.push("Category Code is required.");
+    else if (!path) errors.push(`Category Code "${categoryCode}" is not a YOMICO category. Use a code from the ${CATEGORIES_SHEET} sheet of the file you downloaded, or download the new template and use its Category path column.`);
+  }
 
   const numeric = (key: BulkColumnKey, label: string, required: boolean): number | undefined => {
     if (isBlank(c[key])) {
@@ -517,7 +623,7 @@ export function checkSubmittedBulkProduct(
     if (v !== undefined && typeof v !== "number") { errors.push(`${BULK_NUMBER_KEYS[key]} must be a number.`); return undefined; }
     return v;
   };
-  const cells: Partial<Record<BulkColumnKey, unknown>> = {};
+  const cells: Partial<Record<BulkCellKey, unknown>> = {};
   for (const key of BULK_TEXT_KEYS) cells[key === "leafCategoryId" ? "categoryCode" : key] = cell(key);
   for (const key of Object.keys(BULK_NUMBER_KEYS) as (keyof typeof BULK_NUMBER_KEYS)[]) cells[key] = num(key);
   cells.imageFiles = "photos"; // photos are checked below, as URLs

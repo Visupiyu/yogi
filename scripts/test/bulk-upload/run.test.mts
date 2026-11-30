@@ -8,8 +8,10 @@
  * columns, the ₹499 / MRP pricing policy, GST slab, whole-unit stock, return
  * days, category, SKU, photos — is enforced; duplicate SKUs in one file are
  * flagged; a blank SKU is allowed (but not a missing SKU column), matched by
- * title + brand + model + leaf category, and given a generated SKU; and the
- * server's re-check accepts only the bulk product shape with
+ * title + brand + model + leaf category, and given a generated SKU; a readable
+ * Category path matches exactly one catalog category (both paths of
+ * WOMEN_JACKETS included) and gives the same product as its code, while files
+ * with the older Category Code column still work; and the server's re-check accepts only the bulk product shape with
  * photos from this seller's own Storage folder, rebuilding the product itself.
  *
  * Run: npx tsx scripts/test/bulk-upload/run.test.mts
@@ -18,8 +20,10 @@ import * as XLSX from "xlsx";
 import {
   BULK_COLUMNS, BULK_PRODUCT_KEYS, CATEGORIES_SHEET, INSTRUCTIONS_SHEET, MAX_BULK_ROWS, TEMPLATE_SHEET,
   blankSkuMatches, categoryOptions, checkSubmittedBulkProduct, draftFromRow, duplicateMessage, importSummaryMessage,
-  isOwnProductImageUrl, markDuplicateSkus, productFingerprint, resolveCategoryCode, rowsFromSheet, withImages, type RawBulkRow,
+  categoryFieldsFor, categoryPaths, isOwnProductImageUrl, markDuplicateSkus, productFingerprint, resolveCategoryCode,
+  resolveCategoryPath, rowsFromSheet, withImages, type RawBulkRow,
 } from "../../../lib/products/bulkUpload.ts";
+import { catalogTree } from "../../../lib/catalog/catalogTree.ts";
 import { buildTemplateWorkbook, readProductsMatrix } from "../../../lib/products/bulkTemplate.ts";
 import { autoSkuProductDocId, bulkProductDocId, generateBulkSku } from "../../../lib/products/bulkUploadServer.ts";
 import { SELLER_PRODUCT_FIELDS } from "../../../lib/products/sellerProductFields.ts";
@@ -31,12 +35,19 @@ function check(name: string, ok: boolean, detail = "") {
 }
 
 const HEADERS = BULK_COLUMNS.map((c) => c.header);
+const ROUND_NECK = "Fashion > Men > Clothing > Top Wear > T-Shirts > Round Neck";
 const base = {
   sku: "LAMP-001", title: "Brass Table Lamp", shortTitle: "", description: "A brass lamp.", brand: "Lumo", model: "",
-  categoryCode: "MEN_TSHIRT_ROUND_NECK", mrp: 999, sellingPrice: 799, stock: 10, gstRate: 12, hsn: "", returnDays: "",
+  categoryPath: ROUND_NECK, mrp: 999, sellingPrice: 799, stock: 10, gstRate: 12, hsn: "", returnDays: "",
   warranty: "", weight: "", imageFiles: "lamp1.jpg, lamp2.jpg",
 };
 const row = (over: Record<string, unknown> = {}, rowNumber = 2): RawBulkRow => ({ rowNumber, cells: { ...base, ...over } as never });
+/** A row of a file made from an older template (Category Code column). */
+const codeRow = (categoryCode: unknown, over: Record<string, unknown> = {}): RawBulkRow => {
+  const cells: Record<string, unknown> = { ...base, categoryCode, ...over };
+  delete cells.categoryPath;
+  return { rowNumber: 2, cells: cells as never };
+};
 const errorsOf = (over: Record<string, unknown>) => draftFromRow(row(over)).errors;
 const has = (errs: string[], re: RegExp) => errs.some((e) => re.test(e));
 
@@ -51,9 +62,23 @@ const has = (errs: string[], re: RegExp) => errs.some((e) => re.test(e));
     matrix.length === 1 && JSON.stringify(matrix[0]) === JSON.stringify(HEADERS));
   const parsed = rowsFromSheet(matrix);
   check("T3 an untouched template is refused with a clear 'no products' message", !parsed.ok && /No products found/.test((parsed as any).error));
-  const cats = XLSX.utils.sheet_to_json<string[]>(wb.Sheets[CATEGORIES_SHEET], { header: 1 }).slice(1);
-  check("T4 every Categories-sheet code resolves to a real path (and the list is the full catalog)",
-    cats.length === categoryOptions().length && cats.length > 300 && cats.every((c) => !!resolveCategoryCode(String(c[0]))), String(cats.length));
+  // Read back from the written file, as a seller's copy would be.
+  const saved = XLSX.read(buf, { type: "array" });
+  const [catHeader, ...cats] = XLSX.utils.sheet_to_json<string[]>(saved.Sheets[CATEGORIES_SHEET], { header: 1 });
+  const codesListed = new Set(cats.map((c) => resolveCategoryPath(String(c[0]))));
+  check("T4 every Categories-sheet path resolves, and together they cover the full catalog",
+    cats.length > 300 && !codesListed.has(null) && codesListed.size === categoryOptions().length &&
+    categoryOptions().every((o) => codesListed.has(o.code)), `${cats.length} paths, ${codesListed.size} categories`);
+  check("T8 the Categories sheet is a filterable guide: path, main category, sub-category, most specific — matching the path",
+    catHeader.join("|") === "Category path|Main category|Sub-category|Most specific" &&
+    saved.Sheets[CATEGORIES_SHEET]["!autofilter"]?.ref === `A1:D${cats.length + 1}` &&
+    cats.every((c) => { const [main, sub = ""] = String(c[0]).split(" > "); return c[1] === main && (c[2] || "") === sub && ["Yes", "No"].includes(c[3]); }) &&
+    cats.find((c) => c[0] === ROUND_NECK)?.[3] === "Yes" && cats.find((c) => c[0] === "Fashion")?.[3] === "No");
+  const allText = JSON.stringify(saved.SheetNames.map((n) => XLSX.utils.sheet_to_json(saved.Sheets[n], { header: 1 })));
+  check("T9 the template has one Category path column, whose example is a real path, and shows no category codes anywhere",
+    HEADERS.filter((h) => /categor/i.test(h)).join() === "Category path *" &&
+    resolveCategoryPath(String(BULK_COLUMNS.find((c) => c.key === "categoryPath")?.example)) === "MEN_TSHIRT_ROUND_NECK" &&
+    !categoryOptions().some((o) => o.code.includes("_") && allText.includes(o.code)));
   const instr = JSON.stringify(XLSX.utils.sheet_to_json(wb.Sheets[INSTRUCTIONS_SHEET], { header: 1 }));
   check("T5 Instructions state the ₹499 minimum and when importing the same rows again is safe",
     instr.includes("₹499") && /import the same unchanged rows again: while a product added from a row is still in your products/.test(instr));
@@ -65,7 +90,13 @@ const has = (errs: string[], re: RegExp) => errs.some((e) => re.test(e));
   const skuRow = instrRows.find((r) => /^SKU/.test(String(r[0])));
   check("T6 the template keeps a 'SKU (optional)' column; Instructions mark it not required, explain blank cells and their matching, and never say each product needs a SKU",
     matrix[0].includes("SKU (optional)") && skuRow?.[1] === "No" && /leave its cells blank/.test(instr) && /FAS-LUM-P000123/.test(instr) &&
-    /Product Name, Brand, Model and Category Code/.test(instr) && !/needs its own SKU/.test(instr), JSON.stringify(skuRow));
+    /Product Name, Brand, Model and Category path/.test(instr) && !/needs its own SKU/.test(instr), JSON.stringify(skuRow));
+  const pathStep = String(instrRows.find((r) => /^4\. Category path:/.test(String(r[0])))?.[0]);
+  check("T10 Instructions explain how to pick a Category path, where to paste it, to use > (not an arrow) in CSV files, and that older files still work",
+    /copy its whole Category path and paste it in the Category path column on the Products sheet\./.test(pathStep) && !/paste it here/.test(instr) &&
+    /In a CSV file, always use > between the levels, not an arrow \(→\)/.test(pathStep) &&
+    /marked \\"Yes\\" under Most specific/.test(instr) &&
+    /with a Category Code column, still work/.test(instr));
 }
 
 // ---- reading a filled sheet ----
@@ -85,7 +116,7 @@ const has = (errs: string[], re: RegExp) => errs.some((e) => re.test(e));
   check("S2 text numbers like '1,299', '₹999', '18%' are read exactly; both rows valid",
     drafts.length === 2 && drafts.every((d) => d.errors.length === 0) && drafts[1].product.mrp === 1299 &&
     drafts[1].product.sellingPrice === 999 && drafts[1].product.gstRate === 18, JSON.stringify(drafts.map((d) => d.errors)));
-  const csv = readProductsMatrix(new TextEncoder().encode(`${HEADERS.join(",")}\nCSV-1,Steel Bottle,,Bottle,Brand,,MEN_TSHIRT_ROUND_NECK,999,599,5,18,,,,,b.jpg\n`).buffer as ArrayBuffer);
+  const csv = readProductsMatrix(new TextEncoder().encode(`${HEADERS.join(",")}\nCSV-1,Steel Bottle,,Bottle,Brand,,${ROUND_NECK},999,599,5,18,,,,,b.jpg\n`).buffer as ArrayBuffer);
   const csvParsed = rowsFromSheet(csv);
   check("S3 a .csv with the template headers is read too", csvParsed.ok && draftFromRow(csvParsed.rows[0]).errors.length === 0);
   const noPrice = rowsFromSheet([HEADERS.filter((h) => !h.startsWith("Selling Price")), ["x"]]);
@@ -123,7 +154,7 @@ const has = (errs: string[], re: RegExp) => errs.some((e) => re.test(e));
   check("R7 return days 1–30 (45 refused, blank = 7)", has(errorsOf({ returnDays: 45 }), /Return days must be/) && draftFromRow(row({ returnDays: "" })).product.returnDays === 7);
   check("R8 non-numeric price refused, never coerced", has(errorsOf({ sellingPrice: "eight hundred" }), /Selling Price must be a number/));
   check("R9 unknown category refused; a lower-case code is accepted",
-    has(errorsOf({ categoryCode: "NOT_A_CATEGORY" }), /not a YOMICO category/) && errorsOf({ categoryCode: "men_tshirt_round_neck" }).length === 0);
+    has(draftFromRow(codeRow("NOT_A_CATEGORY")).errors, /not a YOMICO category/) && draftFromRow(codeRow("men_tshirt_round_neck")).errors.length === 0);
   check("R10 required text: name, description, brand", ["title", "description", "brand"].every((k) => errorsOf({ [k]: "" }).length > 0));
   check("R11 SKU characters and HSN digits are checked", has(errorsOf({ sku: "LAMP 001!" }), /SKU may only use/) && has(errorsOf({ hsn: "61A9" }), /HSN Code must be/) && errorsOf({ hsn: 61091000 }).length === 0);
   check("R12 photos: none refused, 6 refused, repeated names counted once",
@@ -188,6 +219,105 @@ const has = (errs: string[], re: RegExp) => errs.some((e) => re.test(e));
     /name, brand, model and category/.test(duplicateMessage(true)) && !/name, brand/.test(duplicateMessage(false)), counts(1, 1, 2));
 }
 
+// ---- Category path ----
+{
+  // The expected paths and stored fields, built here from the raw catalog
+  // (by parentId) so they don't rely on the code under test.
+  type Node = { id: string; name: string; parentId?: string; active?: boolean; children?: Node[] };
+  const nodes: Node[] = [];
+  const walk = (list: Node[]) => { for (const n of list) { nodes.push(n); walk(n.children || []); } };
+  walk(catalogTree as unknown as Node[]);
+  const chainOf = (node: Node): Node[] => {
+    const parent = node.parentId ? nodes.find((n) => n.id === node.parentId) : undefined;
+    return parent ? [...chainOf(parent), node] : [node];
+  };
+  const expected = nodes.filter((n) => n.active !== false).map((node) => {
+    const chain = chainOf(node);
+    return { code: node.id, path: chain.map((n) => n.name).join(" > "), depth: chain.length,
+      fields: { categoryId: chain[0].id, subCategoryId: chain[1]?.id || "", leafCategoryId: node.id } };
+  });
+  const draftOf = (categoryPath: unknown) => draftFromRow(row({ categoryPath }));
+  const stored = (p: Record<string, unknown>) => JSON.stringify([p.categoryId, p.subCategoryId, p.leafCategoryId]);
+
+  const wrong = expected.filter((e) => resolveCategoryPath(e.path) !== e.code || draftOf(e.path).errors.length > 0 ||
+    stored(draftOf(e.path).product) !== stored(e.fields));
+  check("P1 every catalog path, at every depth (1 to 6 levels), matches its own category and stores the right three fields",
+    expected.length > 300 && wrong.length === 0 && [1, 2, 3, 4, 5, 6].every((d) => expected.some((e) => e.depth === d)),
+    `${expected.length} paths${wrong.length ? "; wrong: " + wrong.slice(0, 5).map((e) => e.path).join(" | ") : ""}`);
+  check("P2 no two categories share a path, no name contains a separator, and the guide lists exactly the catalog's paths",
+    expected.every((e) => expected.every((o) => o.code === e.code || o.path.toLowerCase() !== e.path.toLowerCase())) &&
+    nodes.every((n) => !/[>→＞]/.test(n.name)) &&
+    JSON.stringify(categoryPaths().map((p) => [p.path, p.code])) === JSON.stringify(expected.map((e) => [e.path, e.code])));
+  const different = categoryOptions().filter((o) => {
+    const byCode = draftFromRow(codeRow(o.code)).product;
+    return expected.filter((e) => e.code === o.code).some((e) => {
+      const byPath = draftOf(e.path).product;
+      return JSON.stringify(byPath) !== JSON.stringify(byCode) ||
+        autoSkuProductDocId("u1", productFingerprint(byPath)) !== autoSkuProductDocId("u1", productFingerprint(byCode));
+    });
+  });
+  check("P3 for every category, a path and its code give the identical product, fingerprint and blank-SKU document id",
+    different.length === 0, different.slice(0, 5).map((o) => o.code).join());
+
+  const western = "Fashion > Women > Clothing > Western Wear > Jackets";
+  const winter = "Fashion > Women > Clothing > Winter Wear > Jackets";
+  const jackets = { categoryId: "FASHION", subCategoryId: "FASHION_WOMEN", leafCategoryId: "WOMEN_JACKETS" };
+  check("P4 WOMEN_JACKETS: both paths are listed, marked most specific, and store the same fields as its code",
+    expected.filter((e) => e.code === "WOMEN_JACKETS").map((e) => e.path).join("|") === `${western}|${winter}` &&
+    categoryPaths().filter((p) => p.code === "WOMEN_JACKETS" && p.mostSpecific).length === 2 &&
+    [draftOf(western), draftOf(winter), draftFromRow(codeRow("WOMEN_JACKETS"))].every((d) => d.errors.length === 0 && stored(d.product) === stored(jackets)));
+  const pair = blankSkuMatches([western, winter].map((categoryPath, i) => draftFromRow(row({ sku: "", categoryPath }, i + 2))));
+  check("P5 WOMEN_JACKETS: the same blank-SKU product under both paths is still the same product", JSON.stringify([...pair]) === "[[2,[3]],[3,[2]]]");
+
+  check("P6 only case, spacing and Unicode form are ignored; > and → (with or without spaces) both separate levels",
+    ["  fashion >women>  CLOTHING > ethnic   wear > Kurtis ", "Fashion → Women → Clothing → Ethnic Wear → Kurtis",
+      "Ｆashion ＞ Women ＞ Clothing ＞ Ethnic\u00a0Wear ＞ Kurtis"].every((p) => resolveCategoryPath(p) === "WOMEN_KURTIS"));
+  const invalid = ["Jeans", "Kurtis", "Women > Clothing > Ethnic Wear > Kurtis", "Fashion > Women > Kurtis", "Fashion > Women > Clothing > Ethnic Wear > Kurti",
+    "Fashion > Women > Traditional Wear > Tops > Kurti", "Fashion > Women > Clothing > Ethnic Wear > Kurtis > Cotton", "Fashion > Men > Clothing > Ethnic Wear > Kurtis",
+    "Women > Fashion > Clothing > Ethnic Wear > Kurtis", "Fashion > Women > > Clothing > Ethnic Wear > Kurtis", "Fashion > Women > Clothing > Ethnic Wear > Kurtis >",
+    "> Fashion", ">", "Fashion / Women", "Fashion, Women", "WOMEN_KURTIS", "FASHION > FASHION_WOMEN", "CUSTOM:Handmade", "Fashion > CUSTOM:Handmade", "__proto__", "constructor", 42];
+  const accepted = invalid.filter((p) => resolveCategoryPath(String(p)) !== null || !has(draftOf(p).errors, /^Category path ".*" is not a YOMICO category/) ||
+    stored(draftOf(p).product) !== stored({ categoryId: "", subCategoryId: "", leafCategoryId: "" }));
+  check("P7 partial, misspelled, reordered, extended, custom or made-up paths, names alone and codes are refused and store no category",
+    accepted.length === 0, accepted.join(" | "));
+  check("P8 a blank Category path is required, with no second 'not a category' error",
+    ["", "   ", undefined].every((p) => draftOf(p).errors.join() === "Category path is required."));
+  const hint = (p: string) => draftOf(p).errors.find((e) => /Category path/.test(e)) || "";
+  check("P9 suggestions: the closest real paths, at most three, for a typed code its path; long input is cut",
+    hint("Fashion > Women > Traditional Wear > Tops > Kurti").includes('Similar: "Fashion > Women > Clothing > Ethnic Wear > Kurtis"') &&
+    hint("WOMEN_JACKETS").endsWith(`Similar: "${western}", "${winter}".`) && (hint("Jeans").match(/ > Jeans"/g) || []).length === 3 &&
+    !/Similar/.test(hint("zzzz")) && hint("x".repeat(5000)).length < 300, hint("Jeans"));
+}
+
+// ---- files made from an older template ----
+{
+  // The older template's header row, written out: these files must keep working.
+  const OLD_HEADERS = ["SKU *", "Product Name *", "Short Title", "Description *", "Brand *", "Model", "Category Code *", "MRP (₹) *", "Selling Price (₹) *",
+    "Stock *", "GST Rate (%) *", "HSN Code", "Return Days", "Warranty", "Weight (kg)", "Image Files *"];
+  const oldLine = (code: string) => ["LAMP-001", "Brass Table Lamp", "", "A brass lamp.", "Lumo", "", code, 999, 799, 10, 12, "", "", "", "", "lamp1.jpg, lamp2.jpg"];
+  const read = (headers: string[], lines: unknown[][], bookType: "xlsx" | "csv" = "xlsx") => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([headers, ...lines]), TEMPLATE_SHEET);
+    return rowsFromSheet(readProductsMatrix(XLSX.write(wb, { type: "array", bookType }) as ArrayBuffer));
+  };
+  const refusal = (f: ReturnType<typeof read>) => (f.ok ? "" : f.error);
+  const current = JSON.stringify(draftFromRow(row()).product);
+  const files = [read(OLD_HEADERS, [oldLine("MEN_TSHIRT_ROUND_NECK")]), read(OLD_HEADERS, [oldLine("men_tshirt_round_neck")], "csv"),
+    read(OLD_HEADERS.map((h) => (h === "SKU *" ? "SKU (optional)" : h)), [oldLine("MEN_TSHIRT_ROUND_NECK")])];
+  check("O1 older files (both earlier SKU headers, .xlsx and .csv) give exactly the product the new template gives",
+    files.every((f) => f.ok && draftFromRow(f.rows[0]).errors.length === 0 && JSON.stringify(draftFromRow(f.rows[0]).product) === current));
+  const broad = read(OLD_HEADERS, [oldLine("FASHION"), oldLine(""), oldLine(ROUND_NECK)]);
+  const broadErrors = broad.ok ? broad.rows.map((r) => draftFromRow(r).errors) : [];
+  check("O2 older files keep the Category Code rules: broad codes work, blank is required, a path is not a code",
+    broadErrors.length === 3 && broadErrors[0].length === 0 && broadErrors[1].join() === "Category Code is required." && has(broadErrors[2], /^Category Code ".*" is not a YOMICO category/),
+    JSON.stringify(broadErrors));
+  const both = [read([...OLD_HEADERS, "Category path"], [[...oldLine("SOFAS"), ROUND_NECK]]), read([...HEADERS, "category code"], [])];
+  check("O3 a file with both category columns is refused, whichever values they hold",
+    both.every((f) => /both a Category path and a Category Code column/.test(refusal(f))));
+  const neither = read(OLD_HEADERS.filter((h) => h !== "Category Code *"), []);
+  check("O4 a file with neither is refused, asking for Category path", /missing required columns: Category path\./.test(refusal(neither)), refusal(neither));
+}
+
 // ---- photo URLs ----
 {
   const BUCKET = "yogi-mart.firebasestorage.app";
@@ -233,6 +363,11 @@ const has = (errs: string[], re: RegExp) => errs.some((e) => re.test(e));
   check("V10 the server accepts a blank or absent SKU (stored value decided by the route), still refuses a malformed one",
     [{ ...good, sku: "" }, noSku].every((x) => { const r = checkSubmittedBulkProduct(x, opts); return r.ok && r.product.sku === ""; }) &&
     has(errs({ ...good, sku: "BAD SKU!" }), /SKU may only use/) && has(errs({ ...good, sku: null }), /sku must be text/));
+  check("V11 the server still takes the category as its code only: paths and unknown codes are refused, and so is a categoryPath field",
+    has(errs({ ...good, leafCategoryId: ROUND_NECK }), /not a YOMICO category/) && has(errs({ ...good, leafCategoryId: "NOPE" }), /not a YOMICO category/) &&
+    has(errs({ ...good, categoryPath: ROUND_NECK }), /can't be set: categoryPath/) &&
+    okRes.ok && JSON.stringify(categoryFieldsFor(resolveCategoryCode("MEN_TSHIRT_ROUND_NECK")!)) ===
+      JSON.stringify({ categoryId: okRes.product.categoryId, subCategoryId: okRes.product.subCategoryId, leafCategoryId: okRes.product.leafCategoryId }));
   check("V9 not an object -> refused", has(errs(null), /missing/) && has(errs([good]), /missing/));
 }
 

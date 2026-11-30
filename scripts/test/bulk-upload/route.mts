@@ -16,7 +16,8 @@
  * product was edited), and rows currently matching an existing product or
  * another row never create a second one; check mode agrees and creates
  * nothing. A skipped row reports the product that matches it now, and its own
- * edited product only when no other one matches.
+ * edited product only when no other one matches. A row with a Category path
+ * and the same row with its Category Code are one product, in either order.
  *
  * Firestore EMULATOR only (FIRESTORE_EMULATOR_HOST injected by
  * `firebase emulators:exec`). Auth is faked by intercepting the Identity
@@ -89,6 +90,8 @@ const A = "seller_bulk_a", B = "seller_bulk_b", P = "seller_bulk_pending", G = "
 const E = "seller_bulk_blank_e", F = "seller_bulk_blank_f", H = "seller_bulk_blank_h", I = "seller_bulk_blank_i";
 // Which existing product a skipped row reports.
 const J = "seller_bulk_lookup_j", K = "seller_bulk_lookup_k";
+// Category path rows and older Category Code rows.
+const L = "seller_bulk_path_l";
 
 async function call(fn: (r: Request) => Promise<Response>, url: string, body: unknown, uid: string | null) {
   const res = await fn(new Request(url, {
@@ -112,6 +115,15 @@ function pageRow(rowNumber: number, uid: string, over: Record<string, unknown> =
   const urls = Array.from({ length: photos }, (_, i) => photo(uid, `r${rowNumber}-${i}.jpg`));
   return { rowNumber, product: withImages(draft.product, urls) };
 }
+/** The same row as the new template gives it: a Category path, no code. */
+function pathRow(rowNumber: number, uid: string, categoryPath: string, over: Record<string, unknown> = {}) {
+  const draft = draftFromRow({ rowNumber, cells: {
+    sku: "", title: `Bulk Product ${rowNumber}`, description: "Made for the bulk test.", brand: "Lumo",
+    categoryPath, mrp: 999, sellingPrice: 799, stock: 10, gstRate: 12, imageFiles: "a.jpg", ...over,
+  } as never });
+  if (draft.errors.length) throw new Error(`test row ${rowNumber} invalid: ${draft.errors.join("; ")}`);
+  return { rowNumber, product: withImages(draft.product, [photo(uid, `r${rowNumber}-0.jpg`)]) };
+}
 const noPhotos = (r: { rowNumber: number; product: Record<string, unknown> }) => {
   const { images: _i, thumbnail: _t, ...rest } = r.product;
   return { rowNumber: r.rowNumber, product: rest };
@@ -130,7 +142,7 @@ async function seed() {
   await vendor(G, { taxVerificationStatus: "PENDING" });
   await vendor(D, {});
   await vendor(D, {});
-  for (const uid of [E, F, H, I, J, K]) await vendor(uid, {});
+  for (const uid of [E, F, H, I, J, K, L]) await vendor(uid, {});
 }
 
 try {
@@ -378,6 +390,30 @@ try {
   const byDetails = await lookupScenario(K, blank(2, K), { title: "Edited Title" }, { title: "Unrelated Title" });
   record("28 blank SKU, existing product reported: the row's own product while its four details still match; else the product that matches now; else its own edited product — check and import, nothing created, no number used",
     byDetails.ok, byDetails.detail);
+
+  // ---- seller L: Category path and Category Code rows ----
+  const western = "Fashion > Women > Clothing > Western Wear > Jackets";
+  const winter = "Fashion > Women > Clothing > Winter Wear > Jackets";
+  const roundNeck = "Fashion > Men > Clothing > Top Wear > T-Shirts > Round Neck";
+  // Row 2: path first, then code. Row 3: code first, then path. Row 4: own SKU. Row 5: Jackets, one path then the other.
+  const pathFirst = [pathRow(2, L, roundNeck), blank(3, L), pathRow(4, L, roundNeck, { sku: "PATH-4" }), pathRow(5, L, winter)];
+  const codeNext = [blank(2, L), pathRow(3, L, roundNeck), pageRow(4, L, { sku: "PATH-4" }), pathRow(5, L, western)];
+  const pathImp = await bulk(L, { mode: "import", rows: pathFirst });
+  const lDocs = await productsOf(L);
+  const lDoc = (n: number) => lDocs.find((p) => p.id === rowOf(pathImp, n).productId);
+  const cats = (n: number) => [lDoc(n)?.categoryId, lDoc(n)?.subCategoryId, lDoc(n)?.leafCategoryId].join();
+  record("29 Category path rows are created with the right stored category, the same document ids and generated SKUs as code rows, and no new stored field",
+    statusOf(pathImp) === "2:created,3:created,4:created,5:created" &&
+    [2, 3, 4].every((n) => cats(n) === "FASHION,FASHION_MEN,MEN_TSHIRT_ROUND_NECK") && cats(5) === "FASHION,FASHION_WOMEN,WOMEN_JACKETS" &&
+    lDoc(2).id === autoSkuProductDocId(L, productFingerprint(blank(2, L).product)) && lDoc(4).id === bulkProductDocId(L, "PATH-4") &&
+    [2, 3, 5].every((n) => GENERATED.test(lDoc(n).sku)) && lDocs.every((p) => keys(p) === keys(formDoc)), cats(5));
+
+  const lSeq = await seq();
+  const pathAgain = [await bulk(L, { mode: "check", rows: codeNext.map(noPhotos) }), await bulk(L, { mode: "import", rows: codeNext })];
+  record("30 the same products uploaded again with code and path swapped (and the other Jackets path) -> all 'duplicate' of the originals, in check and import; nothing created, no number used",
+    pathAgain.every((r) => statusOf(r) === "2:duplicate,3:duplicate,4:duplicate,5:duplicate" &&
+      [2, 3, 4, 5].every((n) => ["productId", "sku", "productNumber"].every((k) => rowOf(r, n)[k] && rowOf(r, n)[k] === rowOf(pathImp, n)[k]))) &&
+    (await productsOf(L)).length === 4 && (await seq()) === lSeq, pathAgain.map(statusOf).join(" / "));
 
   // ============ 13. Rate limit ============
   await db.collection("rateLimits").doc(`bulk-create-products_${A}`).set({ windowStart: Date.now(), count: 20 });
