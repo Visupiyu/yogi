@@ -78,6 +78,8 @@ export const suites = [
   { name: "low-stock-alerts-rules", file: "scripts/test/low-stock-alerts/run.test.mts", emulators: "" },
   { name: "low-stock-alerts", file: "scripts/test/low-stock-alerts/route.mts", ...fs("firestore"), harness: true },
   { name: "seller-price-calculator", file: "scripts/test/seller-price-calculator/run.test.mts", emulators: "" },
+  { name: "image-studio-rules", file: "scripts/test/image-studio/run.test.mts", emulators: "" },
+  { name: "image-studio", file: "scripts/test/image-studio/route.mts", ...fs("firestore,storage", "demo-yomico-image-studio"), harness: true },
   { name: "bulk-orders-rules", file: "scripts/test/bulk-orders/run.test.mts", emulators: "" },
   { name: "bulk-orders", file: "scripts/test/bulk-orders/route.mts", ...fs("firestore"), harness: true },
   { name: "ai-client", file: "scripts/test/ai-client/run.test.mts", emulators: "" },

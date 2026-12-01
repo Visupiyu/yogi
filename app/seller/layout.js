@@ -19,6 +19,11 @@ const navItems = [
   { href: "/seller/inventory", label: "Inventory", icon: "📋" },
   { href: "/seller/inventory/low-stock", label: "Low Stock Alerts", icon: "⚠️" },
   { href: "/seller/pricing-calculator", label: "Pricing Calculator", icon: "🧮" },
+  // Stage 1A is a local test only and is off on every deployed site, so its
+  // link is only shown with the local emulators.
+  ...(process.env.NEXT_PUBLIC_USE_FIREBASE_EMULATORS === "true"
+    ? [{ href: "/seller/image-studio", label: "Image Studio (test)", icon: "🖼️" }]
+    : []),
   { href: "/seller/store", label: "My Store", icon: "🛍️" },
   { href: "/seller/settings", label: "Store Settings", icon: "🏬" },
   { href: "/seller/business", label: "Seller Business", icon: "🏢" },
@@ -46,6 +51,7 @@ const SELLER_ROUTE_SEGMENTS = new Set([
   "chat",
   "edit",
   "fulfilment",
+  "image-studio",
   "inventory",
   "invoice",
   "notifications",
