@@ -1,0 +1,2145 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Admin authorization (lib/adminAccess.ts is the server-side mirror): a
+// VERIFIED email AND either the owner account (lib/adminConfig.ts) or an
+// active adminRoles/{uid} record. adminRoles is written only by the Admin SDK
+// (app/api/admin/staff, owner-only) — every client write is denied below — so
+// no customer, seller or delivery account can grant itself admin. No custom
+// claim is used, and users/{uid}.role is NOT an admin grant. The legacy
+// `adminUsers` collection is a disconnected staff directory and is NOT the
+// admin gate.
+//
+// Collection: products            Doc ID: auto-id
+//   vendorId(string=uid, immutable), title, thumbnail, images(array<string>),
+//   sellingPrice(number), mrp(number), costPrice(number), stock(number),
+//   active(bool), approved(bool), categoryId, ... (many descriptive fields)
+//   Read: public. Write: owning vendor or admin. Checkout is additionally
+//   allowed to decrement `stock` / increment `sales` only (no vendor account
+//   is involved in that step).
+//
+// Collection: orders               Doc ID: auto-id
+//   userId(string=uid, immutable), vendorIds(array<string=uid>), items(array),
+//   total(number), status(string), paymentStatus(string),
+//   deliveryPartnerId(string, references a deliveryPartners doc id — not a
+//   uid). Pay on Delivery (UPI Only) orders (paymentMethod ==
+//   'PAY_ON_DELIVERY_UPI') additionally carry: paymentAmount(number,
+//   server-verified at creation in app/api/create-order, never
+//   client-supplied); paymentTransactionId, paymentSubmittedAt,
+//   paymentConfirmedBy(uid), paymentConfirmedByName once the assigned
+//   delivery partner submits a claim (paymentStatus ->
+//   'AwaitingVerification', see isValidDeliveryPaymentSubmission() below);
+//   paymentVerifiedAt, paymentVerifiedBy(uid), paymentVerifiedByName once
+//   admin independently verifies it (paymentStatus -> 'Paid').
+//   Create: the customer, for themselves. Read: owning customer, any vendor
+//   listed in vendorIds, or admin. Update: admin (any field, including
+//   promoting AwaitingVerification -> Paid), owning customer (cancel only,
+//   Pending->Cancelled), listed vendor (status/tracking fields; may also
+//   self-mark paymentStatus Paid on Delivered, but only for legacy
+//   non-UPI orders — see isValidDeliveryPaymentSubmission() for the UPI
+//   path, which never lets a seller or delivery partner reach Paid
+//   directly), the assigned delivery partner (status/notes/
+//   proof-of-delivery fields, or — as a separate write — the payment-
+//   submission fields above; resolved via
+//   deliveryPartners/{deliveryPartnerId}.uid).
+//
+// Collection: vendors               Doc ID: auto-id (NOT the vendor's uid —
+//   several app call sites incorrectly assume doc-id==uid; ownership here is
+//   always via the `uid` field, never the document id)
+//   uid(string, immutable), status(string,"Pending"|"Approved"|"Rejected"),
+//   kycStatus(string), plus bank account/PAN/Aadhaar/KYC-doc-URL fields (PII).
+//   Create: signed-in user creating their own application, status/kycStatus
+//   forced to "Pending". Read/update: owner or admin only — this collection
+//   holds banking/KYC PII and must never be broadly readable, even though the
+//   public storefront page currently tries to read it (see follow-ups).
+//
+// Collection: users                 Doc ID: uid
+//   uid, name, email, role("customer"), rewardPoints(number), status.
+//   Owner CRUD on their own doc, role/status immutable by the owner. The
+//   reward balance and referral state (rewardPoints, totalReferrals,
+//   referralCode, referredBy after creation, signupRewardsGrantedAt) are
+//   SERVER-ONLY for every client, admin included — they move only through
+//   lib/points inside server transactions.
+//
+// Collection: chats                 Doc ID: auto-id
+//   sellerId(string=uid, always present). customerId(uid) and/or
+//   customerEmail are present depending on which of 3 code paths created the
+//   chat. A participant is: sellerId==auth.uid, OR customerId==auth.uid (if
+//   present), OR customerEmail==auth.token.email (if present).
+//
+// Collection: messages              Doc ID: auto-id (top-level, linked to
+//   chats only via a `chatId` field — not a subcollection)
+//   chatId(string), text/image, createdAt. The live UI never writes a uid on
+//   the message itself, so authorization is derived by reading the parent
+//   chats/{chatId} document and checking participant membership there.
+//
+// Collection: notifications         Doc ID: auto-id
+//   userId(uid, present for customer/seller docs), role("customer"|"seller"|
+//   "admin"), read(bool). These are written as a side effect of many
+//   different authenticated flows (checkout, admin actions, chat) on behalf
+//   of another user, so create is validated by shape only, not by creator
+//   identity. Read/update(mark read) restricted to the named recipient
+//   (userId==uid) or admin (for role=="admin" docs).
+//
+// Collection: addresses, tickets, returns, withdrawals   Doc ID: auto-id
+//   Web-app documents in these have no uid field — ownership is by
+//   `userEmail` / `vendorEmail` matching request.auth.token.email.
+//   addresses and tickets additionally accept the mobile app's own
+//   userId-owned documents (screens/AddressScreen.tsx,
+//   screens/SupportScreen.tsx write/query by auth.currentUser.uid,
+//   not email) — see isValidMobileAddress() and the isOwnerUid()
+//   branch on tickets' read rule. Two independent, additive
+//   ownership models on the same collection, not a replacement.
+//
+
+// Collection: coupons               Doc ID: auto-id
+//   Admin-written only. Read allowed to any signed-in user (checkout needs to
+//   look up a coupon by code before purchase).
+//
+// Collection: rewardTransactions    Doc ID: auto-id
+//   Normally {userEmail, ...}, self-write only. The signup referral-bonus
+//   path additionally writes {userId(=referrer), type:"Referral Bonus",
+//   points} with no userEmail — allowed as a narrow, bounded carve-out.
+//
+// Collection: stockNotifications    Doc ID: auto-id
+//   {userEmail, vendorId(=product's vendor uid)}. Create: self (by email).
+//   Read/delete: the named vendor or admin.
+//
+// Collection: productQuestions, productReviews   Doc ID: auto-id
+//   Public Q&A/review content on product pages. productQuestions denormalizes
+//   vendorId at write time (app/product/[id]/page.tsx), so the owning vendor
+//   can answer directly once it's present — admin-only answering is now just
+//   the fallback for legacy pre-fix docs missing the field. productReviews
+//   has no purchase-verification or one-review-per-user enforcement (a real,
+//   known gap, not a rules oversight — flagged separately).
+//
+// Collection: reviews               Doc ID: auto-id
+//   The MOBILE app's own product-review collection — separate from
+//   productReviews above, keyed by {productId, orderId, userId(=uid),
+//   customerName, customerEmail, rating(1-5), review, photos(array),
+//   createdAt}. Unlike productReviews, create requires the caller to
+//   actually own the referenced order (ownsReviewOrder()), so a review
+//   can't be filed against an order that isn't the caller's. Read:
+//   public. No client update/delete — no such UI exists in the app.
+//
+// Collection: recentlyViewed        Doc ID: auto-id
+//   {userId(=uid), productId, name, price, mrp, image, vendorId,
+//   vendorName, discountPercent, viewedAt}. Mobile-only, same
+//   userId-owned CRUD shape as the cart/wishlist blocks below.
+//
+// Collection: adminUsers   Doc ID: auto-id
+//   LEGACY staff directory — grants nothing. Admin-only in every direction.
+//
+// Collection: adminRoles   Doc ID: uid
+//   {uid, email, role:"admin", active(bool), grantedByUid, grantedByEmail,
+//   grantedAt, revokedAt?, revokedByUid?}. The admin grant consulted by
+//   isAdmin(). Read: admins. Write: NEVER from a client — Admin SDK only.
+//
+// Collection: vendor_payouts   Doc ID: auto-id
+//   {vendorId(=uid), vendorName, amount, status:"Paid", createdAt}. Admin
+//   records a direct settlement here (app/admin/payouts) separately from
+//   a seller's own withdrawal request (withdrawals collection below) —
+//   both ledgers count toward "already paid" wherever earnings are
+//   computed. Write: admin only. Read: admin, or the vendor themselves.
+//
+// Collection: settings              Doc ID: "global" (singleton)
+//   {freeShippingThreshold(number), standardShippingCharge(number),
+//   commissionEnabled(bool), commissionRate(number, 0-1, meaningful only
+//   when commissionEnabled), upiEnabled(bool), upiVpa(string, YOMICO's own
+//   UPI ID — never a real value until an admin sets one, never hardcoded
+//   in source), upiPayeeName(string), updatedAt, updatedBy}. Read: public
+//   (storefront displays shipping values to signed-out visitors; the UPI
+//   VPA is likewise not a secret — it's meant to be given to payers, same
+//   as a shop's printed QR). Write: admin only, via app/admin/settings.
+//   commissionRate is snapshotted onto each order at checkout
+//   (orders.commissionRate) — changing this doc never affects
+//   orders already placed; see lib/commission.ts / lib/vendorEarnings.ts.
+//
+// Collection: rateLimits            Doc ID: "create-order_{uid}"
+//   {windowStart(number, ms epoch), count(number)}. Written only via
+//   getAdminDb() (app/api/create-order/route.ts) — never by any client, so
+//   the default-deny fallback rule at the bottom of this file already
+//   covers it and no dedicated match block is needed.
+//
+// Collection: audit_logs            Doc ID: auto-id
+//   {actorUid, actorEmail, action(string), targetId(string), details(map),
+//   createdAt}. Written by lib/auditLog.ts after admin KYC/vendor-status/
+//   order-status/payout writes succeed, or by a delivery partner
+//   confirming a Pay on Delivery (UPI Only) payment (action ==
+//   'delivery_payment_confirmed' — the one non-admin action type allowed
+//   to self-write here). Append-only: no update or delete for anyone,
+//   admin included.
+//
+// Collection: deliveryPartners      Doc ID: auto-id
+//   name, phone, email, uid(string, set once admin provisions a login via
+//   a secondary Firebase Auth app instance — see lib/firebase.ts), status
+//   ("Active"|"Inactive"). Write: admin only. Read: admin, or the partner
+//   themselves (resource.data.uid == request.auth.uid) — needed for their
+//   own login lookup and so orders' isAssignedDeliveryPartner() can
+//   resolve who is updating a delivery.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------------------------------------------------
+    // Helper functions
+    // ---------------------------------------------------------
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Owner first, so the owner's requests never pay for the role lookup.
+    // A granted admin needs an ACTIVE adminRoles/{uid} record, which only the
+    // Admin SDK can write (see the adminRoles block below).
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && (
+          request.auth.token.email == 'adminyogimart@gmail.com'
+          || (
+            exists(/databases/$(database)/documents/adminRoles/$(request.auth.uid))
+            && get(/databases/$(database)/documents/adminRoles/$(request.auth.uid)).data.get('active', false) == true
+            && get(/databases/$(database)/documents/adminRoles/$(request.auth.uid)).data.get('role', '') == 'admin'
+          )
+        );
+    }
+
+    function isOwnerUid(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isOwnerEmail(email) {
+      return isSignedIn() && request.auth.token.email == email;
+    }
+
+    // users/{uid}.status is written by app/admin/customers/page.tsx's
+    // Block/Unblock toggle, but was never read anywhere else -- a blocked
+    // customer could still sign in and place orders. Most users never have
+    // this field set at all (signup doesn't write it), so .get() with a
+    // default is required -- direct dot-access on a genuinely absent field
+    // throws and would deny every order for every never-blocked customer.
+    //
+    // The users/{uid} document itself can also be entirely absent -- not
+    // just the status field -- for any account created through a flow that
+    // never writes one (e.g. seller/vendor registration, which only ever
+    // writes vendors/{uid}). get().data on a nonexistent document throws
+    // and denies the whole rule, so exists() must be checked first; a
+    // missing document is treated the same as an unblocked account, same
+    // as the client-side blocked-check in app/checkout/page.tsx already does.
+    function isNotBlocked() {
+      return isSignedIn()
+        && (
+          !exists(/databases/$(database)/documents/users/$(request.auth.uid))
+          || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('status', 'Active') != 'Blocked'
+        );
+    }
+
+    function affectedKeysOnly(fields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+    }
+
+    function unchanged(field) {
+      // A field being deleted entirely (present before, absent after) must
+      // count as a change, not "unchanged" — otherwise an update can strip a
+      // protected field via FieldValue.delete() to bypass this check.
+      return (field in resource.data) == (field in request.resource.data)
+        && (!(field in resource.data) || request.resource.data[field] == resource.data[field]);
+    }
+
+    function isValidString(field, maxLen) {
+      return field in request.resource.data
+        && request.resource.data[field] is string
+        && request.resource.data[field].size() <= maxLen;
+    }
+
+    // ---------------------------------------------------------
+    // products
+    // ---------------------------------------------------------
+
+    function isValidProduct() {
+      let d = request.resource.data;
+      return d.vendorId is string
+        && d.title is string && d.title.size() > 0 && d.title.size() <= 200
+        && d.sellingPrice is number && d.sellingPrice >= 0
+        && d.stock is number && d.stock >= 0;
+    }
+
+    // Stock and sales move ONLY on the server now (app/api/place-order,
+    // lib/onlineOrder, app/api/cancel-order — Admin SDK increments), and a
+    // product's rating/reviewCount is recomputed ONLY by
+    // app/api/reviews/sync-rating from its stored reviews. The client paths
+    // that used to allow those writes (isCheckoutStockUpdate /
+    // isStockRestoreUpdate / isReviewRatingUpdate) are gone: no web or
+    // Customer App flow used them any more, and they let ANY signed-in user
+    // shift a competitor's whole stock into sales (reading "Out of Stock")
+    // or set its rating without a review.
+
+    function isViewIncrement() {
+      // Any signed-in visitor loading a product page bumps its view
+      // count by exactly one — the only thing that made "Trending
+      // Products" (sorted by this field) meaningful, since nothing
+      // previously incremented it at all.
+      return isSignedIn()
+        && affectedKeysOnly(['views'])
+        && request.resource.data.views is number
+        && request.resource.data.views == resource.data.views + 1;
+    }
+
+    match /products/{productId} {
+      allow read: if true;
+
+      // Server-only: products are created by app/api/seller/create-product,
+      // which mints the productNumber (PCT…) from an atomic counter in the
+      // same transaction. The Admin SDK bypasses these rules, so denying
+      // client create is what guarantees every product gets a number and no
+      // browser can invent one. Update/read below are unchanged.
+      allow create: if false;
+
+      allow update: if isAdmin()
+        || (
+          isOwnerUid(resource.data.vendorId)
+          && unchanged('vendorId')
+          && unchanged('approved')
+          && unchanged('featured')
+          && unchanged('active')
+          // Approval moderation fields are admin-only, written solely by
+          // app/api/admin/products/[id]/moderation (Admin SDK). A seller can
+          // never mark their own product approved or forge a moderation record.
+          && unchanged('approvalStatus')
+          && unchanged('rejectionReason')
+          && unchanged('moderatedAt')
+          && unchanged('moderatedBy')
+          // Price, stock and tax fields are server-validated only: sellers
+          // change them through /api/seller/update-product (and create
+          // through /api/seller/create-product), which validate every value
+          // including each variants[] entry — something rules cannot loop
+          // over. A direct client write may not touch them at all, so no
+          // seller can write a negative/zero price, a fractional stock or an
+          // off-slab GST rate by bypassing the form.
+          && unchanged('sellingPrice')
+          && unchanged('price')
+          && unchanged('variants')
+          && unchanged('stock')
+          && unchanged('gstRate')
+          && unchanged('gstPercent')
+          // MRP, discount and cost price are frozen the same way (F-14). They
+          // were in the direct-write list below and isValidProduct() never
+          // checked them, so a seller's SDK write could set an MRP below the
+          // price, an inflated MRP (a fake "% off" badge), a negative or
+          // non-numeric MRP, any discount figure or a negative cost price on a
+          // LIVE product, with no re-review. update-product now enforces the
+          // MRP policy (lib/products/sellerProductValidation.ts), derives
+          // discount itself and re-reviews an MRP change on a live product.
+          && unchanged('mrp')
+          && unchanged('discount')
+          && unchanged('costPrice')
+          // Category is fixed once the product is approved (future category
+          // commission must not be escapable by recategorising a live product).
+          // Only an explicitly pending or rejected product may still change
+          // it; approved, blocked (approved + inactive), legacy (no
+          // approvalStatus — live under lib/products/visibility.ts) and any
+          // unknown status are all locked. Mirrors lib/products/categoryLock.ts,
+          // which app/api/seller/update-product enforces server-side.
+          && (
+            resource.data.get('approvalStatus', null) in ['pending', 'rejected']
+            || (
+              unchanged('categoryId')
+              && unchanged('subCategoryId')
+              && unchanged('leafCategoryId')
+            )
+          )
+          // Server-owned identity and counters are never the seller's to
+          // write: the storefront seller name, the product number, creation
+          // time and the sales/rating/reviewCount/views/wishlistCount counters.
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'sales', 'rating', 'reviewCount', 'views', 'wishlistCount',
+            'productNumber', 'createdAt', 'vendorName'
+          ])
+          // Beyond that, a direct write may touch ONLY the seller-editable
+          // listing fields (lib/products/sellerProductFields.ts, less the
+          // price/MRP/discount/cost/stock/tax fields frozen above, which go
+          // through app/api/seller/update-product). Lifecycle and moderation
+          // fields (archived*, lastRejectionReason, resubmit/re-review stamps,
+          // …) are outside this list, so they stay server-only.
+          && affectedKeysOnly([
+            'sku', 'slug', 'categoryId', 'subCategoryId', 'leafCategoryId',
+            'title', 'shortTitle', 'description', 'brand', 'model',
+            'currency', 'hsn',
+            'minStock', 'maxStock', 'thumbnail', 'images', 'video',
+            'specifications', 'weight', 'length', 'width', 'height',
+            'warranty', 'returnDays', 'metaTitle', 'metaDescription',
+            'keywords', 'updatedAt'
+          ])
+          // What an admin approved is frozen on an approved (or legacy live)
+          // product: changing its content or media goes through
+          // app/api/seller/update-product, which sends it back to review.
+          // Mirrors REREVIEW_FIELDS in lib/products/sellerProductFields.ts.
+          && (
+            resource.data.get('approvalStatus', null) in ['pending', 'rejected']
+            || !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+              'title', 'shortTitle', 'description', 'brand', 'model',
+              'thumbnail', 'images', 'video', 'specifications'
+            ])
+          )
+          && isValidProduct()
+        )
+        || isViewIncrement();
+
+      // Admin only. A seller takes a product off sale by ARCHIVING it
+      // (app/api/seller/product-status) — never by deleting a document that
+      // orders and statements may reference.
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // orders
+    // ---------------------------------------------------------
+
+    function isValidOrder() {
+      let d = request.resource.data;
+      return d.userId is string
+        && d.vendorIds is list
+        && d.items is list
+        && d.total is number && d.total >= 0
+        && d.status == 'Pending';
+    }
+
+    function isLegalOrderStatusTransition(from, to) {
+      // No skipping ahead, no moving backward, and no un-cancelling —
+      // a seller/admin could previously set any of the 7 values
+      // regardless of the order's current status.
+      return (from == 'Pending' && to in ['Confirmed', 'Cancelled'])
+        || (from == 'Confirmed' && to in ['Packed', 'Cancelled'])
+        || (from == 'Packed' && to in ['Shipped', 'Cancelled'])
+        || (from == 'Shipped' && to == 'Out For Delivery')
+        || (from == 'Out For Delivery' && to in ['Delivered', 'Delivery Failed'])
+        || (from == 'Delivery Failed' && to == 'Out For Delivery');
+    }
+
+    // What the assigned delivery partner may do to an order's status: the
+    // delivery leg only — exactly the moves app/delivery/[id]/page.tsx offers
+    // (NEXT_STATUSES). Confirming, packing, shipping and cancelling belong to
+    // the server routes (confirm-order, advance-item, cancel-order), which
+    // also create seller records, restore stock and record refunds; a rider
+    // write must never stand in for them.
+    function isRiderStatusTransition(from, to) {
+      return (from == 'Shipped' && to == 'Out For Delivery')
+        || (from == 'Out For Delivery' && to in ['Delivered', 'Delivery Failed'])
+        || (from == 'Delivery Failed' && to == 'Out For Delivery');
+    }
+
+    function isAssignedDeliveryPartner() {
+      // deliveryPartnerId stores the deliveryPartners doc id (not a uid) —
+      // look up that doc (ONE read) and confirm its uid is the caller's own
+      // and that the partner is still active.
+      return isSignedIn()
+        && resource.data.deliveryPartnerId is string
+        && resource.data.deliveryPartnerId != ''
+        && isActivePartnerRecordFor(get(/databases/$(database)/documents/deliveryPartners/$(resource.data.deliveryPartnerId)).data);
+    }
+
+    // A partner record authorizes its own rider only while Active. Deactivating
+    // a partner (app/admin/delivery-partners, status "Inactive") therefore
+    // revokes their order reads, rider updates and payment submissions at once —
+    // partner records cannot be hard-deleted once they carry a uid. A record with
+    // no status field is Active, the admin page's own default.
+    function isActivePartnerRecordFor(partner) {
+      return partner.uid == request.auth.uid
+        && partner.get('status', 'Active') == 'Active';
+    }
+
+    // Pay on Delivery (UPI Only) payment state machine:
+    //   Pending -> AwaitingVerification -> Paid
+    // The delivery partner's submission (below) can only ever reach
+    // AwaitingVerification, never Paid directly — entering a transaction
+    // ID is a claim to be verified, not proof of payment. Only admin can
+    // promote AwaitingVerification -> Paid (see app/admin/orders — admin's
+    // existing unconditional isAdmin() branch above already covers that
+    // write; adding a second, narrower admin-only clause here would be
+    // inert, since the broader one already permits every case the
+    // narrower one would, so the amount/duplicate-verification guarantees
+    // for that step are enforced in application code (lib/deliveryPayment.ts's
+    // verifyDeliveryPayment(), which only ever sends the verification
+    // fields) plus the audit log, not by further restricting admin here —
+    // consistent with every other admin order capability in this file.
+    //
+    // The submission write itself is deliberately separate from the
+    // status-update clause below (never bundled with marking Delivered)
+    // so a status change alone can never imply payment was received.
+    // One-shot: the order must currently be Pending (rejects resubmission
+    // once AwaitingVerification or Paid), a transaction reference is
+    // mandatory, and — critically — the delivery partner cannot supply or
+    // change any amount at all; paymentAmount was already set server-side
+    // at order-creation time and stays outside this write's allowed field
+    // set entirely. Nothing outside the submission fields can move —
+    // price, total, items, vendorId, commission, paymentAmount, customer
+    // info, and deliveryPartnerId are all untouchable from this path.
+    function isValidDeliveryPaymentSubmission() {
+      return isAssignedDeliveryPartner()
+        && resource.data.paymentMethod == 'PAY_ON_DELIVERY_UPI'
+        && resource.data.status in ['Out For Delivery', 'Delivered']
+        && resource.data.paymentStatus == 'Pending'
+        && request.resource.data.paymentStatus == 'AwaitingVerification'
+        && request.resource.data.paymentTransactionId is string
+        && request.resource.data.paymentTransactionId.size() > 0
+        && request.resource.data.paymentConfirmedBy == request.auth.uid
+        && request.resource.data.paymentConfirmedByName is string
+        && affectedKeysOnly([
+          'paymentStatus', 'paymentTransactionId', 'paymentSubmittedAt',
+          'paymentConfirmedBy', 'paymentConfirmedByName', 'updatedAt'
+        ]);
+    }
+
+    // deliveredAt is what YOMICO's 72h delivery clock is measured against, so
+    // a client must not be able to choose its value. It may only appear as
+    // part of a genuine transition to Delivered, and only as request.time —
+    // which serverTimestamp() resolves to and a hand-written Timestamp cannot
+    // match. Non-Delivered writes may clear it to null (the delivery-partner
+    // screen does this when moving an order back), and any write that leaves
+    // it alone is unaffected.
+    function isTrustedDeliveredAt() {
+      return unchanged('deliveredAt')
+        || (
+          request.resource.data.status == 'Delivered'
+          // Only on the TRANSITION into Delivered. Without this a seller
+          // could re-stamp an already-delivered order and walk its recorded
+          // completion time forward, which is exactly what the 72h delivery
+          // clock is measured against.
+          && resource.data.status != 'Delivered'
+          && request.resource.data.deliveredAt == request.time
+        )
+        || (
+          request.resource.data.status != 'Delivered'
+          && request.resource.data.deliveredAt == null
+        );
+    }
+
+    // Server-owned reward state on an order: what checkout priced in points
+    // (rewardValue), what could not be deducted (rewardShortfall) and the
+    // deferred-credit lifecycle (rewardPointsStatus / rewardPointsCredited /
+    // rewardPointsCreditedAt). Written only by the Admin SDK inside the
+    // transaction that moves the points (app/api/place-order, lib/onlineOrder,
+    // lib/rewardCreditServer); cancellation restores from them. No client —
+    // admin included — may change them.
+    function orderRewardStateUnchanged() {
+      return unchanged('rewardValue')
+        && unchanged('rewardShortfall')
+        && unchanged('rewardPointsStatus')
+        && unchanged('rewardPointsCredited')
+        && unchanged('rewardPointsCreditedAt');
+    }
+
+    // The archive marker is SERVER-ONLY: app/api/admin/orders/[id]/archive
+    // writes it (Admin SDK) together with its audit entry, so no browser —
+    // admin included — can set or clear it directly.
+    function orderArchiveStateUnchanged() {
+      return unchanged('archived')
+        && unchanged('archivedAt')
+        && unchanged('archivedBy')
+        && unchanged('archiveReason');
+    }
+
+    // An admin BROWSER never writes an order's status or deliveredAt.
+    // Confirming and cancelling go through app/api/confirm-order and
+    // app/api/cancel-order; packing, shipping and delivery through
+    // app/api/seller/advance-item and the Delivery Engine — all Admin SDK, so
+    // unaffected here. A direct write (the old Admin Orders dropdown) moved the
+    // order without its item fulfilment, delivery job, deliveredAt rules,
+    // payout timing or customer emails, and could even move it backwards.
+    // Every other admin order field (review flag, refund, shipping details,
+    // payment verification) is unchanged.
+    function adminOrderStatusUnchanged() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'deliveredAt']);
+    }
+
+    // H3: couponFundedBy ("yomico") decides whether a coupon is YOMICO's cost
+    // or the seller's (lib/vendorEarnings#computeVendorShare), so it is written
+    // only by the server order writers (Admin SDK). No browser — admin
+    // included — may set, change or remove it, or move a seller's payout.
+    function orderCouponFundingUnchanged() {
+      return unchanged('couponFundedBy');
+    }
+
+    // C1: server-owned inventory evidence on an order — what was bought
+    // (items), what could not be taken at finalize (stockShortfall /
+    // stockDeductedQty, lib/onlineOrder + lib/mobileOnlineOrder) and what a
+    // cancellation restored (inventoryRestore). app/api/cancel-order trusts
+    // them to decide how much stock to put back, so no browser — admin
+    // included — may set, change or remove them. Written only by the Admin SDK.
+    function orderInventoryEvidenceUnchanged() {
+      return unchanged('items')
+        && unchanged('stockShortfall')
+        && unchanged('stockDeductedQty')
+        && unchanged('inventoryRestore');
+    }
+
+    // Server-owned order money. finalTotal (what was charged) and
+    // paymentMethod (how) are set when the order is created and never change
+    // in a browser: cancel-order derives the refund owed and the points
+    // reversal from them, the reward credit run pays floor(finalTotal / 100)
+    // points, and lib/vendorPayable treats paymentStatus "Paid" as money
+    // collected. The one admin-browser paymentStatus change is the
+    // delivery-payment verification (lib/deliveryPayment verifyDeliveryPayment):
+    // AwaitingVerification -> Paid, stamped with the acting admin's own uid.
+    // Which delivery partner holds an order decides who passes
+    // isAssignedDeliveryPartner(). Assignment is server-side only (Delivery
+    // Engine /api/delivery/jobs/*, Admin SDK) since the legacy browser
+    // assignment was removed, so no browser — admin included — may point an
+    // order at a partner (e.g. at a partner record carrying the admin's own uid).
+    function orderDeliveryAssignmentUnchanged() {
+      return unchanged('deliveryPartnerId')
+        && unchanged('deliveryPartnerName');
+    }
+
+    function orderMoneyFieldsUnchanged() {
+      return unchanged('finalTotal')
+        && unchanged('paymentMethod')
+        && (
+          unchanged('paymentStatus')
+          || (
+            resource.data.get('paymentStatus', null) == 'AwaitingVerification'
+            && request.resource.data.get('paymentStatus', null) == 'Paid'
+            && request.resource.data.get('paymentVerifiedBy', null) == request.auth.uid
+          )
+        );
+    }
+
+    match /orders/{orderId} {
+      // isAssignedDeliveryPartner() added here as a genuine bug fix, not
+      // scope creep: app/delivery/[id]/page.tsx's loadOrder() has always
+      // called getDoc() on this exact path, but this rule never granted
+      // delivery partners read access at all — discovered via this
+      // session's own live rules test, confirmed pre-existing (this read
+      // rule was untouched by both Step 1 and Step 2 until now). Without
+      // it, the entire delivery-partner order page — not just the new
+      // payment section — silently fails to load for a real partner
+      // account, so leaving it broken would make Step 2's delivery-partner
+      // UI unreachable in production.
+      // The vendor branch excludes Pending. An order belongs to the seller
+      // only once an admin has confirmed it — before that it may still be
+      // cancelled, and the seller has no work to do on it.
+      //
+      // Enforced here rather than in the UI on purpose. Every seller query
+      // against orders must carry where('status','!=','Pending') or the
+      // rules engine rejects it outright, so a query that forgets the filter
+      // fails loudly instead of leaking. The customer, admin and
+      // delivery-partner branches are untouched.
+      //
+      // SELLERS NO LONGER READ THIS DOCUMENT. One order is shared by every
+      // seller on a multi-seller checkout and holds every seller's lines,
+      // prices and ids, whole-order money, payment references and the
+      // customer's account identity. A seller's view of an order is served
+      // by app/api/seller/orders (lib/sellerOrders/sellerOrderView.ts — an
+      // allow-listed, seller-scoped projection read with the Admin SDK).
+      allow read: if isAdmin()
+        || isOwnerUid(resource.data.userId)
+        || isAssignedDeliveryPartner();
+
+      // Order creation is now SERVER-ONLY, for both payment methods.
+      //
+      // Pay on Delivery goes through app/api/place-order and Razorpay through
+      // app/api/finalize-online-order (or app/api/razorpay/webhook when the
+      // browser disappears after capture). All three write with the Admin
+      // SDK, which bypasses these rules entirely, so denying client creation
+      // costs no legitimate flow — verified: zero addDoc/setDoc against the
+      // orders collection remains anywhere in app/.
+      //
+      // What this closes: isValidOrder() only ever checked that userId,
+      // vendorIds, items and total were present and that status was
+      // Pending. It never validated finalTotal, prices, discount,
+      // rewardValue, shippingCharge, commission or sellerEarning — so a
+      // signed-in customer could write an order document with any financial
+      // figures they liked, and the vendor-payout calculations downstream
+      // would believe them. That is the last client-authored money path in
+      // the app.
+      //
+      // Reads, cancellation, returns and every other branch below are
+      // unchanged; only creation moves server-side.
+      allow create: if false;
+
+      allow update: if (isAdmin() && orderRewardStateUnchanged() && orderArchiveStateUnchanged() && adminOrderStatusUnchanged() && orderCouponFundingUnchanged() && orderInventoryEvidenceUnchanged() && orderMoneyFieldsUnchanged() && orderDeliveryAssignmentUnchanged())
+        // No customer branch. Cancelling goes through app/api/cancel-order
+        // (web and Customer App), which restores stock/sales, reverses reward
+        // points and coupons and notifies the seller in one place. A direct
+        // Pending -> Cancelled write skipped all of that and could lock a
+        // seller's stock.
+        // No seller branch: sellers never write this shared document. Their
+        // shipping details are saved by app/api/seller/orders/[orderId]/
+        // shipping (Admin SDK) — on their own sellerOrders record, and on the
+        // order only when they are its only seller — and every fulfilment
+        // change goes through app/api/seller/advance-item.
+        || (
+          // The delivery partner physically handling this order updates
+          // status/notes/proof of delivery, but never touches anything
+          // financial or ownership-related.
+          isAssignedDeliveryPartner()
+          && affectedKeysOnly(['status', 'deliveryNotes', 'proofImage', 'deliveredAt', 'updatedAt'])
+          && isTrustedDeliveredAt()
+          // Proof of delivery is final once the order IS Delivered.
+          // `resource` is the order as it was before this write, so the
+          // save that moves an order INTO Delivered (and every re-attempt
+          // after Delivery Failed) can still attach or replace proofImage;
+          // only a later change or removal is refused. Admin is unaffected.
+          && (resource.data.status != 'Delivered' || unchanged('proofImage'))
+          && (
+            unchanged('status')
+            || isRiderStatusTransition(resource.data.status, request.resource.data.status)
+          )
+        )
+        || isValidDeliveryPaymentSubmission();
+
+      // No client deletes an order, admin included. A deleted order left
+      // seller records, coupon claims, return refunds and ledger rows pointing
+      // at nothing, with no record of who removed it. An admin retires an
+      // order through app/api/admin/orders/[id]/archive instead, which keeps
+      // the document and writes an order_archived audit entry.
+      allow delete: if false;
+    }
+
+    // ---------------------------------------------------------
+    // sellerOrders — one per-seller fulfilment record per (order, vendor).
+    //
+    // Created ONLY by app/api/confirm-order, inside the confirmation
+    // transaction, via the Admin SDK. Client creation is denied outright, so
+    // a record cannot come into existence from a customer placing an order —
+    // only from an admin confirming one.
+    //
+    // A record holds exactly one vendor's line items and one vendor's share
+    // of the money, so per-seller isolation is a property of the data, not a
+    // filter applied at read time. The read rule then makes it a boundary: a
+    // seller can only ever address their own records.
+    // ---------------------------------------------------------
+
+    // ---- per-ITEM fulfilment ----
+    //
+    // itemFulfilment is written ONLY by app/api/seller/advance-item, through
+    // the Admin SDK, which bypasses these rules. It advances one item and
+    // recalculates the parent orders.status in the same transaction, so the
+    // summary can never lag the items it summarises.
+    //
+    // The client-side validators that used to live here are gone with the
+    // client write path. The seller update rule below simply omits
+    // itemFulfilment from its allow-list, which denies any direct attempt.
+    //
+    // The forward-only chain itself is enforced by the route, using
+    // isLegalItemTransition() in lib/itemFulfilment.ts — a single definition
+    // rather than one here and one there that can drift apart.
+
+    match /sellerOrders/{recordId} {
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.vendorId == request.auth.uid);
+
+      // Server-only. The Admin SDK bypasses rules, so the confirmation
+      // transaction is unaffected by this.
+      allow create, delete: if false;
+
+      // itemFulfilment is off-limits to EVERY client, admins included. An
+      // admin browser writing it would advance an item without running the
+      // roll-up in app/api/seller/advance-item, leaving orders.status behind
+      // the items it summarises. Admins keep every other field.
+      // The settlement figures on a seller record (lib/sellerOrderRecord.ts —
+      // incl. sellerDeliveryCharge, this seller's share of the order's ONE
+      // delivery cost) are a server-written snapshot: not even an admin may
+      // rewrite them from the client.
+      allow update: if (
+          isAdmin()
+          && unchanged('itemFulfilment')
+          && unchanged('vendorSubtotal')
+          && unchanged('vendorCommission')
+          && unchanged('vendorEarning')
+          && unchanged('sellerDeliveryCharge')
+        )
+        || (
+          isSignedIn()
+          && resource.data.vendorId == request.auth.uid
+          // Ownership, the parent link, the money, the line items and the
+          // timing are all server-owned and immutable from here. items being
+          // unchanged is what keeps the itemFulfilment keys meaningful.
+          && unchanged('vendorId')
+          && unchanged('orderId')
+          && unchanged('items')
+          && unchanged('vendorSubtotal')
+          && unchanged('vendorCommission')
+          && unchanged('vendorEarning')
+          && unchanged('sellerDeliveryCharge')
+          && unchanged('confirmedAt')
+          && unchanged('deliveryDeadlineAt')
+          && unchanged('createdAt')
+          // No record-level status or deliveredAt: both are DERIVED from the
+          // item map on read, so there is nowhere for a summary to drift
+          // from the items it summarises.
+          // itemFulfilment is NOT in this list. Advancing an item now goes
+          // through app/api/seller/advance-item, which moves the item and
+          // rolls the parent orders.status up in one transaction. Letting a
+          // client write the map directly would let a seller advance a
+          // product while leaving the parent summary behind — the roll-up
+          // could simply be skipped. The Admin SDK bypasses these rules, so
+          // the route is unaffected.
+          //
+          // What a seller may still write here is their own shipping detail.
+          // shipmentWeightKg is the ACTUAL packed parcel weight (kg) for this
+          // seller's shipment — seller-owned dispatch detail, same class as
+          // courier/tracking. When present it must be a positive number (the
+          // field may be absent until the seller enters it); no other field's
+          // writability is affected.
+          && affectedKeysOnly([
+            'courierPartner', 'trackingNumber', 'dispatchDate',
+            'expectedDelivery', 'sellerNotes', 'shipmentWeightKg', 'updatedAt'
+          ])
+          && (
+            !('shipmentWeightKg' in request.resource.data)
+            || (
+              request.resource.data.shipmentWeightKg is number
+              && request.resource.data.shipmentWeightKg > 0
+            )
+          )
+        );
+    }
+
+    // ---------------------------------------------------------
+    // vendors
+    // ---------------------------------------------------------
+
+    function zeroIfPresent(d, field) {
+      return !(field in d) || d[field] == 0;
+    }
+
+    // A KYC document pointer on a new application (F-4): absent, empty (GST is
+    // optional), or the applicant's OWN Storage object path
+    // vendor-kyc/{auth.uid}/{file} — the same shape lib/sellerBusiness.ts
+    // isOwnKycDocumentPath accepts on resubmission. Never a download URL: a
+    // tokenized link works for anyone holding it and bypasses storage.rules.
+    function isOwnKycDocPointer(d, field) {
+      return !(field in d)
+        || d[field] == ''
+        || (
+          d[field] is string
+          && d[field].size() <= 300
+          && d[field].split('/').size() == 3
+          && d[field].split('/')[0] == 'vendor-kyc'
+          && d[field].split('/')[1] == request.auth.uid
+          && d[field].split('/')[2].size() > 0
+          // Exactly three segments already rules out traversal; a file name of
+          // '.' or '..' is the only dot form refused (a sanitized upload name
+          // such as "scan..pdf" is legitimate).
+          && !(d[field].split('/')[2] in ['.', '..'])
+        );
+    }
+
+    function isValidVendorApplication() {
+      let d = request.resource.data;
+      return d.uid == request.auth.uid
+        && isOwnKycDocPointer(d, 'gstDocUrl')
+        && isOwnKycDocPointer(d, 'aadhaarDocUrl')
+        && isOwnKycDocPointer(d, 'chequeDocUrl')
+        && d.status == 'Pending'
+        && d.kycStatus == 'Pending'
+        // Only the fields app/vendor-register writes. Everything a server
+        // route or an admin owns — the tax profile and its verification
+        // result, sellerNumber, the business-change stamps — was previously
+        // accepted here as sent, so an applicant could open their record with
+        // taxVerificationStatus 'VERIFIED' or a copied sellerNumber. Counters
+        // and the (always-0) commission may only start at 0.
+        && d.keys().hasOnly([
+          'uid', 'fullName', 'email', 'businessPhone', 'businessName', 'gstNumber',
+          'businessType', 'street', 'unit', 'zipCode', 'city', 'state',
+          'accountHolder', 'bankName', 'accountNumber', 'ifsc',
+          'panNumber', 'aadhaarNumber',
+          'gstDocUrl', 'aadhaarDocUrl', 'chequeDocUrl',
+          'kycStatus', 'agreed', 'storeLogo', 'storeBanner', 'status',
+          'rating', 'totalProducts', 'commissionRate', 'totalSales',
+          'totalOrders', 'totalRevenue', 'pendingPayout', 'createdAt'
+        ])
+        && zeroIfPresent(d, 'rating')
+        && zeroIfPresent(d, 'totalProducts')
+        && zeroIfPresent(d, 'commissionRate')
+        && zeroIfPresent(d, 'totalSales')
+        && zeroIfPresent(d, 'totalOrders')
+        && zeroIfPresent(d, 'totalRevenue')
+        && zeroIfPresent(d, 'pendingPayout');
+    }
+
+    // A seller's KYC state as lib/sellerKyc.ts#kycStatusOf reads it, for a
+    // vendor whose account status is not 'Approved' (i.e. Blocked).
+    function storedVendorKycStatus() {
+      let k = resource.data.get('kycStatus', resource.data.get('kycstatus', 'Pending'));
+      return k in ['Approved', 'Rejected', 'Pending'] ? k : 'Pending';
+    }
+
+    // An admin BROWSER may block and unblock a seller, but never decides KYC.
+    // Approve / reject (kycStatus, the reviewer, the rejection reason the
+    // seller sees and resubmits against) is written only by
+    // app/api/admin/kyc/decision and seller resubmission only by
+    // app/api/seller/kyc (Admin SDK, unaffected here). Status may change only
+    // to Blocked, or from Blocked back to the status that matches the seller's
+    // KYC state — so unblocking can never approve an unapproved seller. Every
+    // other admin vendor field (identity, bank, documents, commission, …) is
+    // unchanged.
+    function adminVendorKycUnchanged() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'kycStatus', 'kycstatus', 'kycReviewedAt', 'kycReviewedBy', 'kycRejectionReason',
+          'kycRejectedAt', 'kycResubmittedAt', 'kycResubmissionCount', 'kycPreviousRejectionReason'
+        ])
+        && (
+          unchanged('status')
+          || request.resource.data.status == 'Blocked'
+          || (resource.data.status == 'Blocked' && request.resource.data.status == storedVendorKycStatus())
+        );
+    }
+
+    match /vendors/{vendorDocId} {
+      allow read: if isAdmin() || isOwnerUid(resource.data.uid);
+
+      allow create: if isSignedIn() && isValidVendorApplication();
+
+      allow update: if (isAdmin() && adminVendorKycUnchanged())
+        || (
+          isOwnerUid(resource.data.uid)
+          && unchanged('uid')
+          && unchanged('status')
+          && unchanged('kycStatus')
+          // KYC document pointers are written once, at registration
+          // (app/vendor-register), and never by the owner afterwards — so a
+          // vendor cannot upload a new file and repoint their record at it.
+          // storage.rules separately makes vendor-kyc/ create-only.
+          && unchanged('gstDocUrl')
+          && unchanged('aadhaarDocUrl')
+          && unchanged('chequeDocUrl')
+          // Identity numbers and payout bank details are fixed once KYC is
+          // Approved: the admin verified them together with the documents,
+          // and payouts are paid to these bank details. Before approval
+          // (Pending or Rejected) the applicant may still correct them.
+          // kycStatus is itself frozen for the owner (above), and blocking a
+          // vendor changes only `status`, so a blocked vendor stays frozen too.
+          // Admin (the isAdmin() branch) is unaffected.
+          //
+          // The approved business identity, contact and address are frozen
+          // the same way: after approval they change only through a
+          // business-change request an admin approves
+          // (app/api/seller/business/change-request ->
+          // app/api/admin/business-change-requests, Admin SDK).
+          //
+          // One affectedKeys() test instead of a per-field unchanged() each:
+          // same meaning (a change, an addition and a removal all count), but
+          // it keeps this rule well inside the rules engine's per-request
+          // evaluation budget now that the frozen set is larger.
+          && (
+            resource.data.kycStatus != 'Approved'
+            || !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+              'gstNumber', 'panNumber', 'aadhaarNumber',
+              'accountHolder', 'bankName', 'accountNumber', 'ifsc',
+              'businessName', 'fullName', 'businessType', 'businessPhone', 'email',
+              'street', 'unit', 'zipCode', 'city', 'state'
+            ])
+          )
+          && unchanged('commissionRate')
+          && unchanged('totalSales')
+          && unchanged('totalOrders')
+          && unchanged('totalRevenue')
+          && unchanged('pendingPayout')
+          // Tax/GST profile and its verification are written ONLY by
+          // app/api/seller/tax-profile (validated) and set VERIFIED only by an
+          // admin — never by the seller editing their own vendor doc. sellerNumber
+          // is likewise server-minted.
+          && unchanged('taxProfile')
+          && unchanged('taxVerificationStatus')
+          // Verification RESULT fields are written ONLY by the admin server route
+          // (app/api/admin/seller-tax-verification) — a seller may never set their
+          // own decision timestamp, deciding admin, or rejection reason.
+          && unchanged('taxVerifiedAt')
+          && unchanged('taxVerifiedBy')
+          && unchanged('taxRejectionReason')
+          && unchanged('sellerNumber')
+          // Stamped only by the admin business-change approval route.
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'businessDetailsUpdatedAt', 'bankDetailsUpdatedAt', 'bankProofPath'
+          ])
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // vendors_public — public-safe mirror of vendors, keyed by uid.
+    // Storefront pages read this instead of the PII-bearing vendors doc.
+    // ---------------------------------------------------------
+
+    function isValidPublicVendorProfile() {
+      let d = request.resource.data;
+      return d.uid is string
+        && d.businessName is string && d.businessName.size() <= 200
+        && d.status in ['Pending', 'Approved', 'Rejected', 'Blocked'];
+    }
+
+    match /vendors_public/{uid} {
+      allow read: if true;
+
+      // Unlike the update branch below, isValidPublicVendorProfile() alone
+      // doesn't pin status to 'Pending' here (it also validates the update
+      // path, where status is legitimately already 'Approved' etc. and
+      // required unchanged) — without this extra check, any signed-in
+      // user could self-create their own vendors_public doc as
+      // 'Approved' and appear in the storefront directory (app/store)
+      // with no vendor-register application or admin review at all.
+      allow create: if isAdmin()
+        || (
+          isOwnerUid(uid)
+          && request.resource.data.uid == uid
+          && request.resource.data.status == 'Pending'
+          && isValidPublicVendorProfile()
+          // A new storefront profile starts with no reputation of its own.
+          && zeroIfPresent(request.resource.data, 'rating')
+          && zeroIfPresent(request.resource.data, 'totalOrders')
+          && zeroIfPresent(request.resource.data, 'totalSales')
+          && zeroIfPresent(request.resource.data, 'totalRevenue')
+        );
+
+      // The owner may restyle their storefront (logo, banner) only. Rating and
+      // sales counters are not the seller's to set, and the business name,
+      // owner, contact and location shown here mirror the verified vendors
+      // record — they change only when an admin approves a business-change
+      // request (Admin SDK), never from the seller's browser.
+      allow update: if isAdmin()
+        || (
+          isOwnerUid(uid)
+          && unchanged('uid')
+          && unchanged('status')
+          && isValidPublicVendorProfile()
+          && affectedKeysOnly(['storeLogo', 'storeBanner', 'updatedAt'])
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // vendorChangeRequests — a seller's request to change their business
+    // identity, contact, address or bank/payout details. Created by
+    // app/api/seller/business/change-request and decided by
+    // app/api/admin/business-change-requests, both on the Admin SDK — no
+    // client, admin included, writes one. The seller reads only their own.
+    // ---------------------------------------------------------
+    match /vendorChangeRequests/{requestId} {
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.vendorUid == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    // ---------------------------------------------------------
+    // users
+    // ---------------------------------------------------------
+
+    function isValidNewUser() {
+      let d = request.resource.data;
+      // rewardPoints is MONEY (it is both the checkout discount currency and
+      // the refund currency), so a self-created profile may not open with a
+      // balance. Absent or exactly 0 only; every later change is server-side.
+      // totalReferrals is locked to 0 for the same reason — it is the counter
+      // the referral bonus is paid against.
+      return d.uid == request.auth.uid
+        && d.role == 'customer'
+        && (!('rewardPoints' in d) || d.rewardPoints == 0)
+        && (!('totalReferrals' in d) || d.totalReferrals == 0)
+        // Referral state is SERVER-OWNED (app/api/signup-rewards). A profile
+        // may record who referred it (referredBy, only here at creation), but
+        // never its own referral code (server-issued, unique) or the "bonus
+        // already settled" stamp — a client-chosen stamp or a copied code is
+        // how the bonus was replayed and hijacked.
+        && !('signupRewardsGrantedAt' in d)
+        && !('referralCode' in d)
+        // Rewards eligibility (first qualifying purchase) is stamped only by
+        // lib/rewardCreditServer on the Admin SDK — never self-declared.
+        && !('rewardsEligibleAt' in d)
+        && !('rewardsEligibleOrderId' in d)
+        && (!('referredBy' in d) || (d.referredBy is string && d.referredBy.size() <= 32));
+    }
+
+    match /users/{userId} {
+      allow read: if isAdmin() || isOwnerUid(userId);
+
+      allow create: if isOwnerUid(userId) && isValidNewUser();
+
+      // rewardPoints is SERVER-AUTHORITATIVE. No client branch may write it.
+      //
+      // Every legitimate mutation runs through the Admin SDK, which bypasses
+      // these rules entirely:
+      //   spend at checkout  -> app/api/place-order, lib/onlineOrder
+      //   earn after delivery-> lib/rewardCreditServer (credit-reward-points)
+      //   refund to points   -> app/api/item-request/transition,
+      //                         app/api/admin/returns/[id]/status
+      //   cancellation       -> app/api/cancel-order
+      //   signup/referral    -> app/api/signup-rewards
+      // each through lib/points, which writes the balance and its ledger row
+      // in the same transaction.
+      //
+      // The two client branches that used to live here (a referral bonus and
+      // a "checkout" balance write) let a signed-in customer set their own
+      // balance to any non-negative number, and repeatedly add +100 to ANY
+      // account — and lib/orderPricing.ts trusts the stored balance to grant
+      // a checkout discount, so either one minted spendable money. Both are
+      // removed; the owner branch below still requires unchanged('rewardPoints').
+      allow update: if (
+          // Admin: status (Block/Unblock) and profile fields stay editable,
+          // but the balance and referral state are server-owned for admins
+          // too — a browser write would move points with no ledger row.
+          isAdmin()
+          && unchanged('rewardPoints')
+          && unchanged('totalReferrals')
+          && unchanged('signupRewardsGrantedAt')
+          && unchanged('referredBy')
+          && unchanged('referralCode')
+          && unchanged('rewardsEligibleAt')
+          && unchanged('rewardsEligibleOrderId')
+        )
+        || (
+          isOwnerUid(userId)
+          && unchanged('role')
+          && unchanged('status')
+          && unchanged('uid')
+          && unchanged('rewardPoints')
+          && unchanged('totalReferrals')
+          // Referral state and the account email are server-owned. Deleting
+          // signupRewardsGrantedAt (or re-pointing referredBy) re-armed
+          // app/api/signup-rewards and minted reward points on every call;
+          // a rewritten referralCode could hijack another user's referrals.
+          // email is copied into ledger rows and shown to admin, so it is the
+          // Auth account's email, not a free-text field.
+          && unchanged('signupRewardsGrantedAt')
+          && unchanged('referredBy')
+          && unchanged('referralCode')
+          && unchanged('email')
+          // Rewards eligibility is server-owned (lib/rewards/eligibility).
+          && unchanged('rewardsEligibleAt')
+          && unchanged('rewardsEligibleOrderId')
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // chats
+    // ---------------------------------------------------------
+
+    function isChatParticipant(chatData) {
+      return isSignedIn()
+        && (
+          chatData.sellerId == request.auth.uid
+          || ('customerId' in chatData && chatData.customerId == request.auth.uid)
+          || ('customerEmail' in chatData && chatData.customerEmail == request.auth.token.email)
+        );
+    }
+
+    function chatCreatorIsCustomer() {
+      let d = request.resource.data;
+      // At least one of customerId/customerEmail must be present, and EVERY
+      // one that is present must be the caller's own — a chat can't be
+      // created with neither identifier set, or with someone else's.
+      // The seller is the product's real vendor: a customer cannot open a
+      // "chat" with an arbitrary account. (Order chats are created by
+      // app/api/contact-seller with the Admin SDK.)
+      return d.sellerId is string
+        && ('customerId' in d || 'customerEmail' in d)
+        && (!('customerId' in d) || d.customerId == request.auth.uid)
+        && (!('customerEmail' in d) || d.customerEmail == request.auth.token.email)
+        && d.productId is string
+        && d.productId.size() > 0
+        && get(/databases/$(database)/documents/products/$(d.productId)).data.vendorId == d.sellerId;
+    }
+
+    // A message's sender is the caller's own role in THIS chat. The web pages
+    // write sender ('customer'/'seller'); the Customer App writes senderRole
+    // and senderId. Either way the role cannot be chosen by the browser, so
+    // neither side can post words "from" the other.
+    function isValidChatMessage(chat) {
+      let d = request.resource.data;
+      let isSeller = chat.sellerId == request.auth.uid;
+      return d.keys().hasOnly([
+          'chatId', 'sender', 'senderRole', 'senderId', 'senderName',
+          'receiverId', 'text', 'image', 'createdAt', 'read'
+        ])
+        && ('sender' in d || 'senderRole' in d)
+        && (!('sender' in d) || (isSeller && d.sender == 'seller') || (!isSeller && d.sender == 'customer'))
+        && (!('senderRole' in d) || (isSeller && d.senderRole == 'seller') || (!isSeller && d.senderRole == 'customer'))
+        && (!('senderId' in d) || d.senderId == request.auth.uid)
+        && (!('senderName' in d) || (d.senderName is string && d.senderName.size() <= 100))
+        && (!('receiverId' in d) || (d.receiverId is string && d.receiverId.size() <= 128))
+        && (!('text' in d) || (d.text is string && d.text.size() <= 2000))
+        && (!('image' in d) || (d.image is string && d.image.size() <= 2048))
+        && (!('read' in d) || d.read == false);
+    }
+
+    match /chats/{chatId} {
+      allow read: if isChatParticipant(resource.data);
+
+      allow create: if isSignedIn() && chatCreatorIsCustomer();
+
+      allow update: if isChatParticipant(resource.data)
+        && unchanged('sellerId') && unchanged('customerId') && unchanged('customerEmail')
+        && unchanged('productId')
+        && affectedKeysOnly([
+          'lastMessage', 'lastSender', 'updatedAt', 'lastMessageAt',
+          'customerUnread', 'sellerUnread'
+        ]);
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // messages (top-level; linked to chats via chatId field)
+    // ---------------------------------------------------------
+
+    match /messages/{messageId} {
+      allow read: if isChatParticipant(
+        get(/databases/$(database)/documents/chats/$(resource.data.chatId)).data
+      );
+
+      allow create: if isSignedIn()
+        && request.resource.data.chatId is string
+        && isChatParticipant(
+          get(/databases/$(database)/documents/chats/$(request.resource.data.chatId)).data
+        )
+        && isValidChatMessage(
+          get(/databases/$(database)/documents/chats/$(request.resource.data.chatId)).data
+        );
+
+      allow update: if isChatParticipant(
+          get(/databases/$(database)/documents/chats/$(resource.data.chatId)).data
+        )
+        && affectedKeysOnly(['read']);
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // notifications
+    // ---------------------------------------------------------
+
+    match /notifications/{notificationId} {
+      allow read: if isAdmin()
+        || ('userId' in resource.data && isOwnerUid(resource.data.userId));
+
+      // Notification creation is legitimately cross-user in this app — a
+      // customer's checkout writes to the seller's and admin's feeds, a
+      // seller's order update writes to the customer's — so ownership
+      // (userId == request.auth.uid) deliberately CANNOT be required here
+      // without breaking those flows. Instead the payload itself is pinned
+      // down: only known fields, only known roles/types, always unread on
+      // creation, and non-empty text. This bounds what a forged write can
+      // look like; it does not by itself stop impersonation, which needs
+      // creation moved server-side behind the Admin SDK.
+      //
+      // Field/type lists below are derived from every creation site in the
+      // app (checkout, admin orders/delivery/support, seller orders/wallet,
+      // delivery, returns, support, vendor-register, lib/returns.ts).
+      allow create: if isSignedIn()
+        && request.resource.data.keys().hasOnly([
+             'title', 'message', 'role', 'type', 'read', 'createdAt',
+             'userId', 'userEmail'
+           ])
+        && request.resource.data.keys().hasAll([
+             'title', 'message', 'role', 'type', 'read', 'createdAt'
+           ])
+        && request.resource.data.role in ['customer', 'seller', 'admin']
+        && request.resource.data.type in [
+             'order', 'delivery', 'shipping', 'refund',
+             'support', 'vendor', 'withdrawal'
+           ]
+        && request.resource.data.read == false
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 200
+        && request.resource.data.message is string
+        && request.resource.data.message.size() > 0
+        && request.resource.data.message.size() <= 1000
+        && (request.resource.data.role == 'admin' || request.resource.data.userId is string)
+        // A role:"admin" notification is the only kind with no userId, which
+        // is why the admin feed queries on role alone — and why any signed-in
+        // customer could previously drop arbitrary text into it. The three
+        // non-admin writers that legitimately needed it have moved server-side
+        // (app/api/place-order and lib/onlineOrder for orders,
+        // app/api/vendor-registered for registrations); the Admin SDK bypasses
+        // these rules, so they are unaffected. What remains here is an admin
+        // notifying other admins, which app/admin/orders and
+        // app/admin/delivery still do from the browser.
+        //
+        // customer/seller notifications stay cross-user on purpose: a
+        // customer's order must reach the seller's feed and a seller's status
+        // update must reach the customer's. Those are bounded by the field,
+        // type, length and read==false constraints above, and are only
+        // readable by the uid they name.
+        && (request.resource.data.role != 'admin' || isAdmin())
+        // A browser may only write into its OWN feed (the Customer App's
+        // "Order Placed" confirmation). Anything that lands in someone
+        // else's feed — seller updates, delivery updates, refunds — is
+        // created by a server route with the Admin SDK. Previously any
+        // signed-in user could drop an "order"/"refund" notification with any
+        // text into any customer's or seller's feed.
+        && (isAdmin() || request.resource.data.userId == request.auth.uid);
+
+      allow update: if (
+          isAdmin()
+          || ('userId' in resource.data && isOwnerUid(resource.data.userId))
+        )
+        && affectedKeysOnly(['read']);
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // addresses / tickets / returns  (owner = userEmail, except
+    // addresses which also accepts the mobile app's userId-owned
+    // documents — see isValidMobileAddress() below)
+    // ---------------------------------------------------------
+
+    // Mobile app's addresses/{addressId} documents are owned by userId
+    // (auth.currentUser.uid), not userEmail like the web app's — this
+    // is a separate, additive ownership model, not a replacement for
+    // the userEmail one above. Validates the exact fields
+    // screens/AddressScreen.tsx's saveAddress() writes.
+    function isValidMobileAddress() {
+      let d = request.resource.data;
+      return 'userId' in d
+        && d.userId == request.auth.uid
+        && isValidString('name', 100)
+        && isValidString('mobile', 15)
+        && isValidString('address', 500)
+        && isValidString('city', 100)
+        && isValidString('state', 100)
+        && isValidString('pincode', 10)
+        && d.isDefault is bool;
+    }
+
+    match /addresses/{addressId} {
+      // 'field' in data guards are required here (not optional style),
+      // same reason notifications/rewardTransactions' read rules use
+      // them above: web-owned docs have no userId field, mobile-owned
+      // docs have no userEmail field, and accessing an absent map key
+      // directly errors — which would deny the whole || chain instead
+      // of falling through to the branch that actually applies.
+      allow read, delete: if isAdmin()
+        || ('userEmail' in resource.data && isOwnerEmail(resource.data.userEmail))
+        || ('userId' in resource.data && isOwnerUid(resource.data.userId));
+
+      // Update is split out from read/delete so the ownership fields can be
+      // made immutable.
+      //
+      // Ownership here is whatever the document itself claims, so an owner
+      // who can rewrite userEmail/userId can hand their own document to
+      // another account — adding a userEmail to a mobile-owned address, say,
+      // which grants that mailbox's owner read/update/delete over it. Nobody
+      // gains access to a record they did not already own, so this is
+      // nuisance-injection rather than a data leak, but an ownership field
+      // the owner can rewrite is not really an ownership field.
+      //
+      // unchanged() covers both shapes with one guard: it treats
+      // absent-in-both as unchanged, so unchanged('userId') passes on a
+      // web address that never had one and unchanged('userEmail') passes on
+      // a mobile address that never had one. It also counts a field deletion
+      // as a change, so the guard cannot be bypassed by stripping the field
+      // with FieldValue.delete() and re-adding it.
+      //
+      // The legitimate write paths are unaffected: app/addresses/page.tsx
+      // only ever sends updateDoc({ isDefault }), and the mobile app's
+      // default-address toggle does the same.
+      //
+      // isAdmin() is deliberately NOT subject to the guard.
+      allow update: if isAdmin()
+        || (
+          (
+            ('userEmail' in resource.data && isOwnerEmail(resource.data.userEmail))
+            || ('userId' in resource.data && isOwnerUid(resource.data.userId))
+          )
+          && unchanged('userEmail')
+          && unchanged('userId')
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(ADDRESS_FIELDS())
+          && addressValuesOk()
+        );
+
+      // EVERY identifier on a new address must be the caller's own. The web
+      // branch used to check only userEmail (userId could name anyone) and the
+      // Customer App branch only userId (userEmail could name anyone), so one
+      // account could plant a default address in another's address book.
+      allow create: if isSignedIn()
+        && ('userEmail' in request.resource.data || 'userId' in request.resource.data)
+        && (!('userEmail' in request.resource.data)
+            || request.resource.data.userEmail == request.auth.token.email)
+        && (!('userId' in request.resource.data)
+            || request.resource.data.userId == request.auth.uid)
+        && request.resource.data.keys().hasOnly(ADDRESS_FIELDS())
+        && addressValuesOk();
+    }
+
+    // Every field the web address form (app/addresses/add, edit) and the
+    // Customer App (AddressScreen / EditAddressScreen) write.
+    function ADDRESS_FIELDS() {
+      return [
+        'userId', 'userEmail', 'type', 'fullName', 'phone', 'addressLine1',
+        'addressLine2', 'landmark', 'city', 'state', 'pincode', 'isDefault',
+        'name', 'mobile', 'address', 'createdAt', 'updatedAt'
+      ];
+    }
+
+    function optionalString(d, field, maxLen) {
+      return !(field in d) || (d[field] is string && d[field].size() <= maxLen);
+    }
+
+    function addressValuesOk() {
+      let d = request.resource.data;
+      return optionalString(d, 'type', 30)
+        && optionalString(d, 'fullName', 100)
+        && optionalString(d, 'name', 100)
+        && optionalString(d, 'phone', 15)
+        && optionalString(d, 'mobile', 15)
+        && optionalString(d, 'addressLine1', 300)
+        && optionalString(d, 'addressLine2', 300)
+        && optionalString(d, 'address', 500)
+        && optionalString(d, 'landmark', 200)
+        && optionalString(d, 'city', 100)
+        && optionalString(d, 'state', 100)
+        && optionalString(d, 'pincode', 10)
+        && (!('isDefault' in d) || d.isDefault is bool);
+    }
+
+    match /sellerInquiries/{inquiryId} {
+      allow read: if isAdmin();
+      allow create: if isValidString('fullName', 200)
+        && isValidString('contact', 200)
+        && isValidString('message', 2000)
+        && request.resource.data.status == 'New';
+      allow update: if isAdmin() && affectedKeysOnly(['status', 'adminNote']);
+      allow delete: if isAdmin();
+    }
+
+    match /tickets/{ticketId} {
+      // Mobile app's screens/SupportScreen.tsx writes both userEmail
+      // AND userId on create, but loadTickets() queries by userId —
+      // a field this rule never checked, so the customer's own
+      // ticket-list query was rejected outright. isOwnerUid() is
+      // additive here, same ownership model as addresses above;
+      // create/update/delete are unchanged. 'field' in data guards
+      // are required (see addresses above) since not every ticket
+      // is guaranteed to carry both fields.
+      allow read: if isAdmin()
+        || ('userEmail' in resource.data && isOwnerEmail(resource.data.userEmail))
+        || ('userId' in resource.data && isOwnerUid(resource.data.userId));
+      allow create: if isSignedIn()
+        && request.resource.data.userEmail == request.auth.token.email
+        && (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid)
+        && isValidString('subject', 200)
+        && isValidString('message', 2000);
+
+      // Unchanged, and already sufficient for the "customers cannot modify
+      // another customer's ticket" requirement: no customer can update or
+      // delete ANY ticket, their own included. adminReply/status stay
+      // admin-only, which is what keeps a customer from answering their own
+      // ticket or reopening a closed one.
+      allow update: if isAdmin() && affectedKeysOnly(['status', 'adminReply']);
+      allow delete: if isAdmin();
+    }
+
+    // ---- P0 #4: refund amount validation ----
+    //
+    // The refund flow has no API route: app/returns/page.tsx creates the
+    // record client-side, an admin types an amount into
+    // app/admin/refunds/page.tsx, and lib/returns.ts credits that number
+    // verbatim as reward points. Nothing anywhere reads the order, so the
+    // amount was unbounded on BOTH sides — a customer could create a record
+    // carrying any refundAmount (and any status), and an admin's typed
+    // figure had no ceiling at all.
+
+    // orderId arrives straight from a ?orderId= query string and was only
+    // ever checked to be a string, so a return could be filed against an
+    // order the caller never placed — or one that does not exist. Binding
+    // the record to a real order owned by the caller is also what makes the
+    // ceiling below meaningful: without it there is no order to cap against.
+    function ownsReturnOrder(orderId) {
+      return exists(/databases/$(database)/documents/orders/$(orderId))
+        && get(/databases/$(database)/documents/orders/$(orderId)).data.userId == request.auth.uid;
+    }
+
+    // Trusted ceiling for an admin-entered refund.
+    //
+    // finalTotal is the post-coupon, post-reward figure /api/cancel-order
+    // already treats as authoritative. Orders predating it may not carry the
+    // field, so fall back to total, which isValidOrder() has always required
+    // on create. Both use .data.get(field, default) rather than a bare field
+    // access: a missing field would otherwise raise and deny, and the final
+    // default of 0 means a malformed order caps the refund at zero instead
+    // of failing open.
+    //
+    // Note this is a bound, not a guarantee — finalTotal is still
+    // client-authored at checkout today. It becomes fully trustworthy once
+    // orders are server-authored (P1).
+    function refundCeiling(orderId) {
+      let d = get(/databases/$(database)/documents/orders/$(orderId)).data;
+      return d.get('finalTotal', d.get('total', 0));
+    }
+
+    function isValidRefundAmount(orderId) {
+      return request.resource.data.refundAmount is number
+        && request.resource.data.refundAmount >= 0
+        && request.resource.data.refundAmount <= refundCeiling(orderId);
+    }
+
+    match /returns/{returnId} {
+      allow read: if isAdmin() || isOwnerEmail(resource.data.userEmail);
+      // Return creation is now SERVER-ONLY.
+      //
+      // app/returns/page.tsx used to addDoc() this document straight from the
+      // browser, and the rule below it was the only thing standing between a
+      // hand-crafted SDK write and a return record — it pinned refundAmount to
+      // 0, status to 'Pending' and verified order ownership. What it could NOT
+      // express is everything else that actually governs eligibility:
+      //
+      //   - the order must be Delivered (a rule cannot read the order's status
+      //     without a get() on every write, and there was none)
+      //   - the request must be inside the 7-day return window
+      //   - only one return may exist per order
+      //
+      // All three are enforced in app/api/request-return, which re-reads the
+      // order and does the duplicate check and the write in one Admin SDK
+      // transaction. The Admin SDK bypasses these rules entirely, so denying
+      // client creation costs that route nothing — verified: zero addDoc/setDoc
+      // against the returns collection remains anywhere in app/.
+      //
+      // Reads, the admin update branch and admin delete below are unchanged;
+      // only creation moves server-side.
+      allow create: if false;
+      // The cap is only evaluated when the amount actually changes, so every
+      // other admin action (status, pickup details, transaction id) still
+      // works even if the underlying order was since deleted — only raising
+      // the amount requires the order to be readable. orderId must hold
+      // still in that same write, otherwise the ceiling would be checked
+      // against one order while a different one is stored.
+      allow update: if isAdmin()
+        // A return's status and its one-time points-credit flag are
+        // server-owned: app/api/admin/returns/[id]/status credits points on
+        // "Refunded" and sets pointsCredited in one transaction. A direct
+        // status write could strip the "Refunded" evidence of a legacy credit
+        // and let it be paid again; clearing pointsCredited would re-arm it.
+        // Pickup details and the (bounded) refundAmount stay admin-editable.
+        && unchanged('status')
+        && unchanged('pointsCredited')
+        && unchanged('pointsCreditedAt')
+        && unchanged('pointsCreditedLegacy')
+        && (
+          unchanged('refundAmount')
+          || (unchanged('orderId') && isValidRefundAmount(resource.data.orderId))
+        );
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // itemRequests — per-item Return / Replace requests.
+    //
+    // A NEW collection alongside the legacy order-level `returns` (which is
+    // left untouched and keeps working). Every mutation is SERVER-ONLY: the
+    // customer creates a request through app/api/item-request, and the admin /
+    // seller advance it and run refund crediting / replacement fulfilment
+    // through its transition route, all on the Admin SDK — where the refund
+    // amount, the item->order->seller binding, per-item eligibility and the
+    // state machine can actually be enforced. Because create/update/delete are
+    // all denied to clients, no refund amount or status can ever be written
+    // from a browser, so there is nothing client-authored to bound here.
+    //
+    // Reads: the owning customer, the vendor whose item it concerns (a seller
+    // therefore sees ONLY their own items — a list must filter by vendorId and
+    // an unfiltered query is refused), and admin. One seller can never read
+    // another seller's request.
+    // ---------------------------------------------------------
+    match /itemRequests/{requestId} {
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.userId == request.auth.uid)
+        || (isSignedIn() && resource.data.vendorId == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    // ---------------------------------------------------------
+    // counters — atomic sequence sources for human-readable numbers
+    // (order/invoice/seller/product/shipment/return/replacement/refund/
+    // payment/payout). Written ONLY by server routes via lib/humanIds inside
+    // the creating entity's transaction. Fully server-only: the Admin SDK
+    // bypasses these rules, and no client may read or move a counter.
+    // ---------------------------------------------------------
+    match /counters/{counterId} {
+      allow read, write: if false;
+    }
+
+    match /withdrawals/{withdrawalId} {
+      allow read: if isAdmin() || isOwnerEmail(resource.data.vendorEmail);
+      // vendorEmail was the ONLY field bound to the caller. vendorId and
+      // status were written by app/seller/wallet but never checked here, so
+      // a hand-crafted SDK write could set vendorId to ANOTHER vendor's uid
+      // and status straight to 'Paid'. app/admin/payouts keys its
+      // already-paid tally on vendorId, so such a document silently zeroes
+      // the victim's pending payout — and stays invisible to them, because
+      // their wallet page lists withdrawals by vendorEmail, which is the
+      // attacker's. Pinning both fields closes that off.
+      //
+      // Withdrawal creation is now SERVER-ONLY, for the reason the previous
+      // note here spelled out: these rules could bound WHO the request
+      // belonged to and WHAT state it started in, but never HOW MUCH. The
+      // real balance is a sum over every delivered-and-paid order minus two
+      // payout ledgers, and rules cannot query or sum collections — so the
+      // "is this within your balance?" test lived only in the browser, where
+      // a seller writing through the SDK simply skipped it.
+      //
+      // app/api/request-withdrawal now recomputes the payable amount with the
+      // Admin SDK (lib/vendorPayable.ts, the same calculation the admin
+      // settlement screen performs with its own copy) and refuses anything
+      // larger, so the amount
+      // that reaches this collection is server-decided. Reads are unchanged;
+      // updates and deletes are server-only too (below).
+      allow create: if false;
+      // Every update and delete is SERVER-ONLY too (B2). The previous rule let
+      // an admin browser write anything to a non-Paid withdrawal — status
+      // straight to 'Paid' (skipping app/api/settle-withdrawal's payable check
+      // and its audit record), a different amount / vendorId / vendorEmail,
+      // forged paidAt / paidBy, or Rejected -> Pending, which re-reserves an
+      // amount that was never re-validated against the balance. Rules cannot
+      // recompute the payable, so none of that can be bounded here.
+      //
+      // The legitimate transitions now go through Admin SDK routes:
+      //   app/api/review-withdrawal  Pending <-> Approved, Pending/Approved ->
+      //                              Rejected (Rejected and Paid are final)
+      //   app/api/settle-withdrawal  Pending/Approved -> Paid, re-verifying
+      //                              identity, amount and payable in one
+      //                              transaction with its audit_logs entry
+      // Deleting would silently drop a reservation or a payment, so it is
+      // refused as well. Reads are unchanged.
+      allow update, delete: if false;
+    }
+
+    // ---------------------------------------------------------
+    // coupons
+    // ---------------------------------------------------------
+
+    match /coupons/{couponId} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+
+    function isCancelledCouponReversal() {
+      // Cancelling an order should free up the coupon it used, the same way
+      // cancellation restores stock — the redemption may only be
+      // deleted by its own owner, and only once the order it's tied to has
+      // already legitimately transitioned to Cancelled (itself gated by the
+      // orders update rule's own Pending -> Cancelled restriction).
+      return isOwnerUid(resource.data.userId)
+        && 'orderId' in resource.data
+        && resource.data.orderId is string
+        && get(/databases/$(database)/documents/orders/$(resource.data.orderId)).data.status == 'Cancelled';
+    }
+
+    match /couponRedemptions/{redemptionId} {
+      // Checkout must be able to ask "have I already claimed this coupon?"
+      // BEFORE the claim exists (app/checkout/page.tsx's reserveStock reads
+      // couponRedemptions/{uid}_{CODE} inside its transaction). For a
+      // document that does not exist `resource` is null, so the
+      // isOwnerUid(resource.data.userId) clause alone can only ever be
+      // satisfied once the claim is already there — which denied every
+      // first-time coupon checkout.
+      //
+      // Claims use a deterministic id (uid + '_' + UPPERCASE code), so
+      // ownership is derivable from the PATH, which exists whether or not
+      // the document does. A Firebase uid contains no underscore, so the
+      // first segment is exactly the owner even when the coupon code
+      // contains one. Reading someone else's id is still denied, and this
+      // deliberately avoids a blanket `resource == null` allowance, which
+      // would let anyone probe {otherUid}_{CODE} and learn from
+      // allow-vs-deny whether that customer had redeemed that coupon.
+      //
+      // The original clause is kept last for redemptions created before the
+      // deterministic id existed — those have random ids and can only be
+      // authorised by their stored userId.
+      allow read: if isAdmin()
+        || (isSignedIn() && redemptionId.split('_')[0] == request.auth.uid)
+        || isOwnerUid(resource.data.userId);
+      // Server-only. Every legitimate claim is written by the order routes
+      // and finalizers with the Admin SDK (app/api/place-order,
+      // app/api/mobile/place-order, lib/onlineOrder.ts, lib/mobileOnlineOrder.ts),
+      // which bypasses these rules. A client create let any signed-in user
+      // pre-create couponRedemptions/{otherUid}_{CODE} with their own userId
+      // and so block another customer's coupon.
+      allow create: if false;
+      allow update: if isAdmin();
+      allow delete: if isAdmin() || isCancelledCouponReversal();
+    }
+
+    // ---------------------------------------------------------
+    // rewardTransactions
+    // ---------------------------------------------------------
+
+    match /rewardTransactions/{transactionId} {
+      allow read: if isAdmin()
+        || ('userEmail' in resource.data && isOwnerEmail(resource.data.userEmail))
+        || ('userId' in resource.data && isOwnerUid(resource.data.userId));
+
+      // The signup referral-bonus carve-out that used to sit here let any
+      // signed-in user write a 'Referral Bonus' ledger row against ANOTHER
+      // user's uid. Signup rewards are now credited by app/api/signup-rewards
+      // with the Admin SDK, which writes both ledger rows itself and bypasses
+      // these rules, so no client needs to write another user's history.
+      // Every ledger row is written by a server route (orders, cancellations,
+      // refunds, reward credit, signup rewards) through lib/points, in the same
+      // transaction as the balance it records. The ledger is IMMUTABLE and
+      // SERVER-ONLY: no client — admin included — may create, edit or delete a
+      // row (an admin row would record points that never moved). A customer
+      // could previously create rows for themselves with any points and type.
+      allow create, update, delete: if false;
+    }
+
+    // ---------------------------------------------------------
+    // stockNotifications
+    // ---------------------------------------------------------
+
+    match /stockNotifications/{notificationId} {
+      // Created by app/api/stock-notifications (vendorId from the product) and
+      // served to sellers as COUNTS by app/api/seller/stock-notifications,
+      // which also sends the in-app "back in stock" notice and clears the
+      // requests. Sellers no longer read these documents: they carried the
+      // waiting customers' emails.
+      allow read: if isAdmin()
+        || ('userEmail' in resource.data && isOwnerEmail(resource.data.userEmail))
+        || ('userId' in resource.data && isOwnerUid(resource.data.userId));
+
+      allow create: if false;
+
+      allow delete: if isAdmin();
+      allow update: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // productQuestions / productReviews  (public Q&A/reviews)
+    // ---------------------------------------------------------
+
+    match /productQuestions/{questionId} {
+      allow read: if true;
+      // The Customer App still writes questions directly (web goes through
+      // app/api/products/[id]/questions). A new question carries no answer —
+      // the product page shows any answer as the "Seller Reply" — and its
+      // vendorId must be the product's real vendor, so nobody can route a
+      // question to themselves and "answer" it on another seller's product.
+      allow create: if isSignedIn()
+        && request.resource.data.keys().hasOnly([
+             'productId', 'productName', 'vendorId', 'vendorName', 'userId',
+             'customerName', 'customerEmail', 'question', 'answer', 'status', 'createdAt'
+           ])
+        && request.resource.data.productId is string
+        && request.resource.data.productId.size() > 0
+        && request.resource.data.vendorId
+             == get(/databases/$(database)/documents/products/$(request.resource.data.productId)).data.vendorId
+        && isValidString('question', 1000)
+        && request.resource.data.status == 'Pending'
+        && (!('answer' in request.resource.data) || request.resource.data.answer == '')
+        && (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid)
+        && (!('customerEmail' in request.resource.data)
+            || request.resource.data.customerEmail == request.auth.token.email)
+        && optionalString(request.resource.data, 'customerName', 100)
+        && optionalString(request.resource.data, 'productName', 300)
+        && optionalString(request.resource.data, 'vendorName', 200);
+      // vendorId is now written at creation (denormalized from the
+      // product), so the owning vendor can answer directly. Older docs
+      // created before this fix have no vendorId and fall through to
+      // admin-only, same as before.
+      // Seller answers go through app/api/seller/questions/[id]/answer, which
+      // checks the PRODUCT's owner (a question's own vendorId could have been
+      // chosen by whoever asked it before creation was locked down).
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    match /productReviews/{reviewId} {
+      // Public reads now go through app/api/products/[id]/reviews (name,
+      // rating, text, date, verified-purchase flag only). The raw documents
+      // carry the reviewer's email and were readable by anyone. A reviewer can
+      // still read their own; admin moderation is unchanged.
+      allow read: if isAdmin()
+        || ('userEmail' in resource.data && isOwnerEmail(resource.data.userEmail))
+        || ('userId' in resource.data && isOwnerUid(resource.data.userId));
+      // Created only by app/api/reviews: a verified, delivered purchase, one
+      // review per customer per product, server timestamp.
+      allow create: if false;
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // reviews  (mobile app's own product-review collection — a
+    // separate collection from productReviews above, keyed by
+    // orderId+productId+userId, written by
+    // screens/OrderDetailsScreen.tsx's submitReview() and read by
+    // screens/ProductDetailsScreen.tsx's loadReviews())
+    // ---------------------------------------------------------
+
+    // Confirms orderId actually belongs to the caller, the same
+    // get()-based ownership pattern returns/{returnId}'s
+    // ownsReturnOrder() already uses above — this is what stops a
+    // customer from creating a review that claims a rating/photos
+    // against an order that isn't theirs, on top of the userId==uid
+    // check already covering their own identity.
+    function ownsReviewOrder(orderId) {
+      return exists(/databases/$(database)/documents/orders/$(orderId))
+        && get(/databases/$(database)/documents/orders/$(orderId)).data.userId == request.auth.uid;
+    }
+
+    function isValidMobileReview() {
+      let d = request.resource.data;
+      return d.userId == request.auth.uid
+        && d.productId is string && d.productId.size() > 0
+        && d.orderId is string && d.orderId.size() > 0
+        && ownsReviewOrder(d.orderId)
+        // Only once the order has actually been delivered.
+        && get(/databases/$(database)/documents/orders/$(d.orderId)).data.status == 'Delivered'
+        && d.rating is number && d.rating >= 1 && d.rating <= 5
+        && isValidString('review', 2000)
+        && d.photos is list
+        && d.photos.size() <= 10;
+    }
+
+    match /reviews/{reviewId} {
+      // Public read, matching productReviews above — review content is
+      // meant to be shown on the product page regardless of whether
+      // the viewer is signed in.
+      allow read: if true;
+
+      allow create: if isSignedIn() && isValidMobileReview();
+
+      // No owner-edit/delete path exists in the mobile app today
+      // (submitReview() only ever creates); mirrors productReviews'
+      // own posture rather than inventing one.
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // Admin-only collections (no legitimate client write path exists
+    // outside the admin console today)
+    // ---------------------------------------------------------
+
+    match /adminUsers/{docId} {
+      allow read, write: if isAdmin();
+    }
+
+    // The admin grant itself. Readable by admins (the /admin/users screen
+    // reads it through the server API anyway); NO client may create, change
+    // or delete it — not even an admin — so a role can only be granted or
+    // revoked by app/api/admin/staff, which checks the caller is the owner.
+    match /adminRoles/{uid} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /vendor_payouts/{docId} {
+      // A vendor needs to see admin-settled payouts against their own
+      // account so their wallet balance reflects money already paid this
+      // way, not just money paid via their own withdrawal requests.
+      allow read: if isAdmin() || isOwnerUid(resource.data.vendorId);
+      // SERVER-ONLY. A payout is money that has left YOMICO: it is recorded
+      // only by app/api/admin/record-payout (Admin SDK, which bypasses these
+      // rules), which recomputes the seller's payable with lib/vendorPayable
+      // and writes the payout in one idempotent transaction. No client —
+      // admins included — may create one (the browser used to decide the
+      // amount), edit one or delete one: changing or removing a payout drops
+      // it out of the committed total and makes the same money payable twice.
+      allow create, update, delete: if false;
+    }
+
+    match /settings/{docId} {
+      // Singleton config doc (settings/global) — freeShippingThreshold /
+      // standardShippingCharge. Public read: the storefront (TopStrip,
+      // cart) displays these to signed-out visitors too. Admin-only write.
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /audit_logs/{docId} {
+      // Append-only trail of admin money/trust actions (KYC, vendor
+      // status, order status override, payouts) plus delivery-partner
+      // payment confirmations. No update/delete for anyone, including
+      // admin — an editable log isn't an audit trail.
+      //
+      // The delivery-partner branch is intentionally narrow: it only
+      // lets a signed-in caller self-attest their own uid on an entry of
+      // exactly this one action type. It is not the enforcement
+      // mechanism (the orders write itself is what's strictly gated by
+      // isValidDeliveryPaymentSubmission() above) — a forged entry here
+      // can't mark any order Paid on its own, so this stays a lightweight
+      // supplementary record rather than needing a full re-verification
+      // of the delivery-partner/order assignment.
+      allow read: if isAdmin();
+      allow create: if isAdmin()
+        || (
+          isSignedIn()
+          && request.resource.data.actorUid == request.auth.uid
+          && request.resource.data.action == 'delivery_payment_confirmed'
+        );
+      allow update, delete: if false;
+    }
+
+    match /deliveryPartners/{docId} {
+      // A delivery partner needs to read their own doc to log in (looked
+      // up by email, authorized by the returned doc's own uid matching
+      // the caller) and so admin/delivery/isAssignedDeliveryPartner()'s
+      // get() lookup succeeds when it's the partner themselves reading.
+      allow read: if isAdmin() || isOwnerUid(resource.data.uid);
+
+      // uid is the partner's login identity (isAssignedDeliveryPartner()
+      // compares it with the caller). app/admin/delivery-partners creates it
+      // from a NEW Auth account, so a browser write may never make it the
+      // acting admin's own uid, and once set it is never re-pointed. A legacy
+      // partner with no uid may have one added once (the page's "create login"
+      // edit). Malformed values are refused.
+      function isAcceptablePartnerUid(value) {
+        return value is string && value.size() > 0 && value != request.auth.uid;
+      }
+      allow create: if isAdmin()
+        && isAcceptablePartnerUid(request.resource.data.get('uid', null));
+      allow update: if isAdmin()
+        && (
+          unchanged('uid')
+          || (
+            !('uid' in resource.data)
+            && isAcceptablePartnerUid(request.resource.data.get('uid', null))
+          )
+        );
+      // A uid-bearing partner is never hard-deleted from a browser: deleting
+      // and re-creating the same document id would re-point every order that
+      // still carries that deliveryPartnerId to whatever uid the new record
+      // holds. Deactivate instead (status "Inactive"), which keeps the uid and
+      // revokes access (isActivePartnerRecordFor). Only a legacy record that
+      // never had a login (no uid field) can be removed.
+      allow delete: if isAdmin() && !('uid' in resource.data);
+    }
+
+    // =========================================================
+    // Delivery Engine (Phase 1 foundation) — ADDITIVE.
+    // The legacy deliveryPartners block above is left intact so the existing
+    // /admin/delivery(-partners) and /delivery workflows keep working unchanged
+    // during migration. All writes here are server-only (Admin SDK via
+    // /api/delivery/*), which is how role + ownership are enforced without
+    // custom claims. No money fields exist on these documents; customer payment
+    // is never routed to a delivery company.
+    // =========================================================
+
+    match /deliveryCompanies/{companyId} {
+      // Admin, or the company's own owner. Not public: the "delivered by"
+      // label customers/sellers see comes from denormalised order.deliveryCompanyName.
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+      allow write: if false; // server-only (approval / provisioning)
+    }
+
+    match /deliveryPersons/{personId} {
+      // Admin, or the person themselves (own doc, for their app). A company
+      // reads its people via /api/delivery/company/persons, not directly.
+      allow read: if isAdmin() || isOwnerUid(resource.data.uid);
+      allow write: if false; // server-only (company-scoped API writes)
+    }
+
+    // ---------------------------------------------------------
+    // deliveryApplications — Phase 1 freelancer (YOMICO) registration.
+    //
+    // The applicant self-creates their own Firebase Auth account, uploads KYC
+    // to delivery-kyc/{uid}/... and submits ONE application. Approval is a
+    // SEPARATE admin action that provisions the deliveryPersons record via the
+    // server API — it is NOT this collection. The document id IS the applicant
+    // uid, which makes "one application per applicant" structural: a second
+    // create collides, and the applicant-update branch below forbids flipping
+    // their own review state. Holds document PATHS only — never public URLs,
+    // never an Aadhaar number, never a password/token.
+    // ---------------------------------------------------------
+    function isValidFreelancerApplication() {
+      let d = request.resource.data;
+      return d.uid == request.auth.uid
+        && d.status == 'Pending'
+        // Document references are Storage OBJECT PATHS, not URLs.
+        && d.aadhaarDocPath is string && d.aadhaarDocPath.size() > 0 && d.aadhaarDocPath.size() <= 500
+        && d.chequeDocPath is string && d.chequeDocPath.size() > 0 && d.chequeDocPath.size() <= 500
+        // Review fields are admin-only; an applicant can never forge them.
+        && !('reviewedBy' in d)
+        && !('reviewedAt' in d)
+        && !('rejectionReason' in d);
+    }
+
+    match /deliveryApplications/{appId} {
+      // Applicant reads only their own; admin reads all.
+      allow read: if isAdmin() || isOwnerUid(resource.data.uid);
+
+      // One application per applicant: the doc id must equal the caller's uid.
+      allow create: if isSignedIn()
+        && appId == request.auth.uid
+        && isValidFreelancerApplication();
+
+      // Admin may set review fields. The applicant may only edit their own
+      // application while it is Pending and may NOT change uid, status, the
+      // document paths, the review fields, or createdAt — so they cannot
+      // approve themselves, tamper with submitted documents, or rewrite history.
+      allow update: if isAdmin()
+        || (
+          isOwnerUid(resource.data.uid)
+          && resource.data.status == 'Pending'
+          && unchanged('uid')
+          && unchanged('status')
+          && unchanged('aadhaarDocPath')
+          && unchanged('chequeDocPath')
+          && unchanged('reviewedBy')
+          && unchanged('reviewedAt')
+          && unchanged('rejectionReason')
+          && unchanged('createdAt')
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // deliveryCompanyApplications — Phase 2 delivery-company registration.
+    //
+    // The authorised person self-creates ONE Firebase Auth account, uploads the
+    // bank proof (cancelled cheque) to delivery-kyc/{uid}/... and submits ONE
+    // application. Approval is a SEPARATE admin server action that creates the
+    // operational deliveryCompanies record (status Active) and ties ownerUid to
+    // this applicant uid via the existing owner-provisioning guardrails — it is
+    // NOT this collection. Doc id IS the applicant uid, so one application per
+    // applicant is structural. Holds the document PATH only — never a public
+    // URL, never a password/token. Bank/GST/address details live here for
+    // review only and are never copied into deliveryCompanies.
+    // ---------------------------------------------------------
+    function isValidCompanyApplication() {
+      let d = request.resource.data;
+      return d.uid == request.auth.uid
+        && d.status == 'Pending'
+        // Bank-proof reference is a Storage OBJECT PATH, not a URL.
+        && d.chequeDocPath is string && d.chequeDocPath.size() > 0 && d.chequeDocPath.size() <= 500
+        // Review / provisioning fields are admin-only; never forgeable by a client.
+        && !('reviewedBy' in d)
+        && !('reviewedAt' in d)
+        && !('rejectionReason' in d)
+        && !('createdCompanyId' in d);
+    }
+
+    match /deliveryCompanyApplications/{appId} {
+      // Applicant reads only their own; admin reads all.
+      allow read: if isAdmin() || isOwnerUid(resource.data.uid);
+
+      // One application per applicant: the doc id must equal the caller's uid.
+      allow create: if isSignedIn()
+        && appId == request.auth.uid
+        && isValidCompanyApplication();
+
+      // Admin may set review/provisioning fields. The applicant may only edit
+      // their own application while Pending and may NOT change uid, status, the
+      // document path, the review fields, the created-company link, or createdAt
+      // — so they cannot approve themselves, swap the bank proof, or rewrite
+      // history.
+      allow update: if isAdmin()
+        || (
+          isOwnerUid(resource.data.uid)
+          && resource.data.status == 'Pending'
+          && unchanged('uid')
+          && unchanged('status')
+          && unchanged('chequeDocPath')
+          && unchanged('reviewedBy')
+          && unchanged('reviewedAt')
+          && unchanged('createdCompanyId')
+          && unchanged('createdAt')
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    match /deliveryJobs/{jobId} {
+      // Later phase; fully server-mediated so no order PII is exposed through a
+      // client-readable job document.
+      allow read, write: if false;
+    }
+
+    match /deliveryHubs/{hubId} {
+      // COMPANY_HUB journey — physical company hubs. Fully server-mediated: admin
+      // manages and company-side access happens through server APIs that scope by
+      // companyId. No direct client read/write, so one company can never reach
+      // another company's hubs through the client SDK.
+      allow read, write: if false;
+    }
+
+    match /deliveryPaymentEvents/{eventId} {
+      // Append-only COD-collection audit, written server-side. Admin-read.
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+// ---------------------------------------------------------
+    // Mobile app cart
+    // ---------------------------------------------------------
+
+    match /cart/{docId} {
+      allow read: if isSignedIn()
+        && resource.data.userId == request.auth.uid;
+
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid;
+
+      allow update: if isSignedIn()
+        && resource.data.userId == request.auth.uid
+        && request.resource.data.userId == request.auth.uid;
+
+      allow delete: if isSignedIn()
+        && resource.data.userId == request.auth.uid;
+    }
+    // ---------------------------------------------------------
+    // Mobile app wishlist
+    // ---------------------------------------------------------
+
+    match /wishlist/{docId} {
+      allow read: if isSignedIn()
+        && resource.data.userId == request.auth.uid;
+
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid;
+
+      allow update: if isSignedIn()
+        && resource.data.userId == request.auth.uid
+        && request.resource.data.userId == request.auth.uid;
+
+      allow delete: if isSignedIn()
+        && resource.data.userId == request.auth.uid;
+    }
+    // ---------------------------------------------------------
+    // Mobile app recentlyViewed
+    //
+    // Browsing history — strictly private, per-user. Same shape as /cart
+    // and /wishlist above: uid ownership on every operation, no public
+    // read, and deliberately NO admin branch. An admin has no product
+    // reason to read an individual customer's browsing history, and the
+    // two sibling collections grant none either.
+    // ---------------------------------------------------------
+
+    match /recentlyViewed/{docId} {
+      allow read: if isSignedIn()
+        && resource.data.userId == request.auth.uid;
+
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid;
+
+      // userId pinned on both sides so an update can neither target another
+      // customer's document nor reassign ownership of one's own.
+      allow update: if isSignedIn()
+        && resource.data.userId == request.auth.uid
+        && request.resource.data.userId == request.auth.uid;
+
+      allow delete: if isSignedIn()
+        && resource.data.userId == request.auth.uid;
+    }
+    // ---------------------------------------------------------
+    // Everything else: default deny
+    // ---------------------------------------------------------
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

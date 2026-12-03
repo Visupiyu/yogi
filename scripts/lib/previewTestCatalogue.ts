@@ -202,16 +202,13 @@ export function vendorPublicDoc(seller: SyntheticSeller, now: Timestamp): Docume
   return {
     uid: seller.uid,
     businessName: seller.businessName,
-    fullName: seller.fullName,
-    businessType: "Test",
+    // Public storefront fields only (lib/sellerPublicProfile.ts, H1): no
+    // owner name, business type or counters in the world-readable profile.
     city: "Test City",
     state: "Test State",
     storeLogo: "",
     storeBanner: "",
     rating: 0,
-    totalOrders: 0,
-    totalSales: 0,
-    totalRevenue: 0,
     status: "Approved",
     createdAt: now,
     testData: true,

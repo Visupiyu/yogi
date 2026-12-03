@@ -151,7 +151,9 @@ for (const [field, value] of [
   await check(`P2  seller CANNOT set storefront ${field}`, () => assertFails(updateDoc(pub(), { [field]: value })));
 }
 await check("P3  new storefront profile: Pending with zero reputation allowed; with rating 5 DENIED", async () => {
-  const base = { uid: "newPub", businessName: "New", status: "Pending", rating: 0, totalOrders: 0, totalSales: 0, totalRevenue: 0 };
+  // H1: sales / revenue counters are no longer public-profile fields (the
+  // allow-list refusal of them is covered by scripts/test/vendor-public-profile).
+  const base = { uid: "newPub", businessName: "New", status: "Pending", rating: 0 };
   await assertFails(setDoc(doc(as("newPub2"), "vendors_public", "newPub2"), { ...base, uid: "newPub2", rating: 5 }));
   await assertSucceeds(setDoc(doc(as("newPub"), "vendors_public", "newPub"), base));
 });

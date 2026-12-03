@@ -66,16 +66,14 @@ export function sectionRequiresDocument(section: ChangeSection): boolean {
 }
 
 /**
- * The vendors fields the storefront mirror (vendors_public) carries — the same
- * set app/vendor-register and app/seller/settings have always mirrored. An
- * approved change to one of these is copied there too.
+ * The vendors fields the storefront mirror (vendors_public) carries. An
+ * approved change to one of these is copied there too. The mirror is
+ * WORLD-READABLE, so only fields the public storefront shows are listed
+ * (lib/sellerPublicProfile.ts): the owner's name, email, phone and the
+ * business type are never copied there.
  */
 export const PUBLIC_MIRROR_FIELDS: readonly BusinessField[] = [
   "businessName",
-  "fullName",
-  "businessType",
-  "businessPhone",
-  "email",
   "city",
   "state",
 ];

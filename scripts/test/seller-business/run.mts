@@ -331,11 +331,13 @@ try {
   const r1b = (await db.collection("vendorChangeRequests").doc(`${A}_${k1}`).get()).data() || {};
   const approveAgain = await decide(ADMIN, { requestId: `${A}_${k1}`, action: "APPROVE" });
   const audits10 = (await db.collection("audit_logs").where("action", "==", "vendor_business_change_approved").get()).size;
-  record("10 admin approve: vendor gets exactly the changed fields (+ businessDetailsUpdatedAt), storefront mirror updated, request APPROVED with decider, audit entry; approving again -> 409",
+  // H1: the public mirror receives only public storefront fields — the new
+  // business name is mirrored, the business type is NOT (it stays private).
+  record("10 admin approve: vendor gets exactly the changed fields (+ businessDetailsUpdatedAt), storefront mirror updated with PUBLIC fields only (businessName, not businessType), request APPROVED with decider, audit entry; approving again -> 409",
     approve.status === 200 && va.businessName === "Asha Traders LLP" && va.businessType === "LLP" && va.fullName === "Asha Patel" &&
     va.status === "Approved" && va.kycStatus === "Approved" && va.accountNumber === "123456789012" &&
     !!va.businessDetailsUpdatedAt && !va.bankDetailsUpdatedAt &&
-    pubA.businessName === "Asha Traders LLP" && pubA.businessType === "LLP" && pubA.status === "Approved" &&
+    pubA.businessName === "Asha Traders LLP" && pubA.businessType !== "LLP" && pubA.status === "Approved" &&
     r1b.status === "APPROVED" && r1b.decidedBy === ADMIN_UID && approveAgain.status === 409 && audits10 === 1,
     `${approve.status} name=${va.businessName} public=${pubA.businessName}`);
 
