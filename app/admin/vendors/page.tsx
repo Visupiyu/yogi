@@ -7,6 +7,7 @@ import { db } from "@/lib/firebase";
 import { toast } from "sonner";
 import { logAdminAction } from "@/lib/auditLog";
 import { kycStatusOf } from "@/lib/sellerKyc";
+import { publicProfileFromVendor } from "@/lib/sellerPublicProfile";
 
 type Vendor = {
   id: string;
@@ -109,26 +110,19 @@ export default function AdminVendorsPage() {
       for (const vendorDoc of snapshot.docs) {
         const data: any = vendorDoc.data();
         if (!data.uid) continue;
+        // Public fields only (lib/sellerPublicProfile.ts): the profile is
+        // world-readable, so the owner's name, email, phone and the sales /
+        // revenue counters stay in the private vendors record. A merge write
+        // does not remove fields an older profile may still hold — see the
+        // H1 cleanup plan.
         await setDoc(
           doc(db, "vendors_public", data.uid),
-          {
+          publicProfileFromVendor(data, {
             uid: data.uid,
-            businessName: data.businessName || "",
-            fullName: data.fullName || "",
-            email: data.email || "",
-            businessPhone: data.businessPhone || "",
-            businessType: data.businessType || "",
-            city: data.city || "",
-            state: data.state || "",
-            storeLogo: data.storeLogo || "",
-            storeBanner: data.storeBanner || "",
-            rating: data.rating || 0,
-            totalOrders: data.totalOrders || 0,
-            totalSales: data.totalSales || 0,
-            totalRevenue: data.totalRevenue || 0,
             status: data.status || "Pending",
+            rating: data.rating || 0,
             createdAt: data.createdAt || null,
-          },
+          }),
           { merge: true }
         );
         count++;

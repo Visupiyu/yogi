@@ -62,6 +62,8 @@ export const suites = [
   { name: "rewards-eligibility", file: "scripts/test/rewards-eligibility/run.mts", ...fs("firestore"), harness: true },
   { name: "seller-analytics", file: "scripts/test/seller-analytics/run.mts", ...fs("firestore"), harness: true },
   { name: "seller-business-rules", file: "scripts/test/seller-business/rules.test.mts", ...fs("firestore") },
+  // H1 privacy: public seller profiles hold only public storefront fields.
+  { name: "vendor-public-profile-rules", file: "scripts/test/vendor-public-profile/rules.test.mts", ...fs("firestore") },
   { name: "seller-business", file: "scripts/test/seller-business/run.mts", ...fs("firestore,storage"), harness: true },
   { name: "seller-order-view-rules", file: "scripts/test/seller-order-view/rules.test.mts", ...fs("firestore") },
   { name: "seller-order-view", file: "scripts/test/seller-order-view/run.mts", ...fs("firestore"), harness: true },
@@ -90,12 +92,16 @@ export const suites = [
   { name: "seller-statement", file: "scripts/test/seller-statement/run.mts", ...fs("firestore"), harness: true },
   { name: "storage-rules", file: "scripts/test/storage/rules.test.mts", ...fs("firestore,storage", "demo-yomico-storage") },
   { name: "storefront", file: "scripts/test/storefront/run.mts", ...fs("firestore"), harness: true },
+  // H1 / M-1: the /store directory is server-rendered from allow-listed fields of Approved stores only.
+  { name: "store-directory", file: "scripts/test/store-directory/run.mts", ...fs("firestore"), harness: true },
   { name: "vendor-payout-rules", file: "scripts/test/vendor-payout/rules.test.mts", ...fs("firestore") },
   { name: "vendor-payout", file: "scripts/test/vendor-payout/run.mts", ...fs("firestore"), harness: true },
   { name: "withdrawals-rules", file: "scripts/test/withdrawals/rules.test.mts", ...fs("firestore") },
   { name: "withdrawals", file: "scripts/test/withdrawals/run.mts", ...fs("firestore"), harness: true },
   { name: "security-audit", file: "scripts/test/security-audit/run.mts", ...fs("firestore") },
   { name: "ops-suppress-profile", file: "scripts/test/ops-suppress-profile/run.mts", ...fs("firestore") },
+  // H1 cleanup: remove seller personal fields from existing public profiles.
+  { name: "ops-public-profile-cleanup", file: "scripts/test/ops-public-profile-cleanup/run.mts", ...fs("firestore") },
   { name: "moderation-notice", file: "scripts/test/moderation-notice/run.mts", ...fs("firestore") },
 ];
 
@@ -115,6 +121,11 @@ export const excluded = [
     name: "ops/suppress-orphan-public-profile",
     file: "scripts/ops/suppress-orphan-public-profile.ts",
     reason: "Operator tool, not a test: suppresses ONE orphan vendors_public profile (emulator-only in this build; production disabled). Never run in CI; tested by ops-suppress-profile.",
+  },
+  {
+    name: "ops/clean-public-profile-personal-fields",
+    file: "scripts/ops/clean-public-profile-personal-fields.ts",
+    reason: "Operator tool, not a test: removes fullName / email / businessPhone from existing vendors_public profiles (emulator-only in this build; production disabled). Never run in CI; tested by ops-public-profile-cleanup.",
   },
 ];
 

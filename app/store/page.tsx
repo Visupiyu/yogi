@@ -1,38 +1,33 @@
-"use client";
-
-import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
-import { collection, getDocs } from "firebase/firestore";
-import { db } from "@/lib/firebase";
-import LoadErrorState from "@/components/LoadErrorState";
+import { getAdminDb } from "@/lib/firebaseAdmin";
+import {
+  loadStoreDirectory,
+  logStoreDirectoryFailure,
+  storeDirectoryCountLabel,
+  type StoreDirectoryEntry,
+} from "@/lib/storefront/storeDirectory";
 
-export default function StoresPage() {
-  const [stores, setStores] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+// Public stores directory, rendered on the SERVER (H1 / M-1). The browser
+// receives only the rendered list of Approved stores built from allow-listed
+// fields (lib/storefront/storeDirectory.ts) — never raw vendors_public
+// documents, and nothing about Pending, Rejected, Blocked or suppressed sellers.
+//
+// Rendered per request: the list must reflect current approvals, and it must
+// never be prerendered at build time (that would query Firestore during
+// `next build`).
+export const dynamic = "force-dynamic";
 
-  const [loadError, setLoadError] = useState<string | null>(null);
-
-  const loadStores = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
-    try {
-      const snap = await getDocs(collection(db, "vendors_public"));
-      const data = snap.docs
-        .map((doc) => ({ id: doc.id, ...doc.data() }))
-        .filter((vendor: any) => vendor.status === "Approved");
-
-      setStores(data);
-    } catch (error) {
-      console.error(error);
-      setLoadError("We couldn't load stores right now. Please check your connection and try again.");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    loadStores();
-  }, [loadStores]);
+export default async function StoresPage() {
+  let stores: StoreDirectoryEntry[] = [];
+  let hasMore = false;
+  let loadError: string | null = null;
+  try {
+    ({ stores, hasMore } = await loadStoreDirectory(getAdminDb()));
+  } catch (error) {
+    // Server log: a safe code only. No details to the browser; it gets a retry link.
+    logStoreDirectoryFailure(error);
+    loadError = "We couldn't load stores right now. Please try again.";
+  }
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-green-50 via-white to-blue-50">
@@ -45,24 +40,27 @@ export default function StoresPage() {
 
         {!loadError && (
           <p className="text-center text-green-600 font-semibold mb-10">
-            {stores.length} Stores Available
+            {storeDirectoryCountLabel({ stores, hasMore })} Stores Available
           </p>
         )}
 
         {loadError && (
-          <LoadErrorState message={loadError} onRetry={loadStores} className="max-w-xl mx-auto mb-10" />
+          <div className="max-w-xl mx-auto mb-10 text-center" role="alert">
+            <p className="text-gray-700 mb-3">{loadError}</p>
+            <Link href="/store" className="inline-block rounded-xl border px-4 py-2 font-semibold">
+              Try again
+            </Link>
+          </div>
         )}
 
-        {loading && <p className="text-center">Loading stores...</p>}
-
-        {!loading && !loadError && stores.length === 0 && (
+        {!loadError && stores.length === 0 && (
           <p className="text-center text-gray-500">No stores found.</p>
         )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
-          {stores.map((store: any) => (
+          {stores.map((store) => (
             <div
-              key={store.id}
+              key={store.uid}
               className="bg-white p-5 sm:p-8 rounded-2xl shadow hover:shadow-xl transition"
             >
               <div className="flex items-center gap-4 mb-4">
@@ -77,8 +75,6 @@ export default function StoresPage() {
                   <p className="text-sm text-gray-500">Verified Seller</p>
                 </div>
               </div>
-
-              <p className="text-gray-600 mb-2">Owner: {store.fullName}</p>
 
               <p className="text-gray-600 mb-2">
                 {store.city}, {store.state}

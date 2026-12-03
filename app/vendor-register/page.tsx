@@ -27,6 +27,7 @@ import {
 
 import { auth, db, storage } from "@/lib/firebase";
 import { vendorKycPath } from "@/lib/storagePaths";
+import { publicProfileFromVendor } from "@/lib/sellerPublicProfile";
 import { sendVerificationEmail } from "@/lib/sendVerificationEmail";
 
 const citiesByState = {
@@ -484,25 +485,13 @@ export default function VendorRegisterPage() {
 
       // Public-safe mirror for storefront pages — vendors/ holds banking &
       // KYC PII and is locked to owner/admin only, so store/seller pages
-      // read from this doc instead.
-      await setDoc(doc(db, "vendors_public", uid), {
-        uid,
-        businessName: formData.businessName,
-        fullName: formData.fullName,
-        email: formData.email.trim().toLowerCase(),
-        businessPhone: formData.businessPhone,
-        businessType: formData.businessType,
-        city: formData.city,
-        state: formData.state,
-        storeLogo: "",
-        storeBanner: "",
-        rating: 0,
-        totalOrders: 0,
-        totalSales: 0,
-        totalRevenue: 0,
-        status: "Pending",
-        createdAt: serverTimestamp(),
-      });
+      // read from this doc instead. It is WORLD-READABLE, so it carries only
+      // the public storefront fields (lib/sellerPublicProfile.ts) — the
+      // owner's name, email and phone stay in the private vendors record above.
+      await setDoc(
+        doc(db, "vendors_public", uid),
+        publicProfileFromVendor(formData, { uid, status: "Pending", rating: 0, createdAt: serverTimestamp() })
+      );
 
       // Moved server-side: writing this from the browser required
       // firestore.rules to let any signed-in client create role:"admin"
