@@ -1,3 +1,4 @@
+import { appVersionGate } from "@/lib/customerAppVersion";
 import { effectiveReturnDays } from "@/lib/returnEligibility";
 import Razorpay from "razorpay";
 import { assertRazorpayTestKeyInPreview } from "@/lib/razorpayEnv";
@@ -93,6 +94,9 @@ function normalizeProduct(data: FirebaseFirestore.DocumentData) {
 // from the request; any client discount amount is ignored.
 
 export async function POST(request: Request) {
+  // Outdated Customer App builds are told to update (lib/customerAppVersion).
+  const outdated = appVersionGate(request, { mobileOnly: true });
+  if (outdated) return outdated;
   try {
     const requester = await verifyRequestUser(request);
 

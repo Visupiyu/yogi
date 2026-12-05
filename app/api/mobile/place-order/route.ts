@@ -1,3 +1,4 @@
+import { appVersionGate } from "@/lib/customerAppVersion";
 import { sendOrderStatusEmail } from "@/lib/orderStatusEmail";
 import { effectiveReturnDays } from "@/lib/returnEligibility";
 import { getAdminDb } from "@/lib/firebaseAdmin";
@@ -158,6 +159,9 @@ type PlaceOutcome =
   | { kind: "created"; orderId: string; total: number };
 
 export async function POST(request: Request) {
+  // Outdated Customer App builds are told to update (lib/customerAppVersion).
+  const outdated = appVersionGate(request, { mobileOnly: true });
+  if (outdated) return outdated;
   try {
     const requester = await verifyRequestUser(request);
 
