@@ -1,3 +1,4 @@
+import { appVersionGate } from "@/lib/customerAppVersion";
 import { Timestamp } from "firebase-admin/firestore";
 import { verifyRequestUser } from "@/lib/serverAuth";
 import { getAdminDb } from "@/lib/firebaseAdmin";
@@ -38,6 +39,9 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
 }
 
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
+  // Outdated Customer App builds are told to update (lib/customerAppVersion).
+  const outdated = appVersionGate(request, { mobileOnly: false });
+  if (outdated) return outdated;
   try {
     const requester = await verifyRequestUser(request);
     if (!requester) return Response.json({ error: "Please sign in." }, { status: 401 });
@@ -70,17 +74,27 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     const vendorId = typeof product?.vendorId === "string" ? product.vendorId : "";
     if (!product || !vendorId) return Response.json({ error: "Product not found." }, { status: 404 });
 
-    const ref = await db.collection("productQuestions").add({
+    // productQuestions is publicly readable: the public document carries no
+    // asker uid, seller uid or e-mail (lib/publicData/publicFieldPolicy.ts).
+    // Who asked, and the product's seller at the time, are kept in the
+    // admin-only productQuestionsPrivate/{id} companion. Seller access is
+    // decided from the PRODUCT's owner (app/api/seller/questions), never from
+    // a field on the question.
+    const ref = db.collection("productQuestions").doc();
+    const now = Timestamp.now();
+    const batch = db.batch();
+    batch.create(ref, {
       productId,
       productName: typeof product.title === "string" ? product.title : typeof product.name === "string" ? product.name : "",
-      vendorId,
-      userId: requester.uid,
+      vendorName: typeof product.vendorName === "string" ? product.vendorName : "",
       customerName: profile.displayName,
       question,
       answer: "",
       status: "Pending",
-      createdAt: Timestamp.now(),
+      createdAt: now,
     });
+    batch.create(db.collection("productQuestionsPrivate").doc(ref.id), { userId: requester.uid, vendorId, productId, createdAt: now });
+    await batch.commit();
     return Response.json({ success: true, id: ref.id });
   } catch (error) {
     console.error("question create failed:", error);
