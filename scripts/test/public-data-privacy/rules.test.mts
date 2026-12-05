@@ -226,6 +226,66 @@ await check("R13 productPrivate written without a vendorId is readable by admin 
   });
 }
 
+// ---------- Single-allow regression checks: no older permissive rule survives
+// (Firestore ORs every matching allow, so a later "if false" would not revoke one) ----------
+{
+  const customer = env.authenticatedContext("cust_1", { email: "cust_1@example.com", email_verified: true });
+
+  await check("P1 admin browser cannot CHANGE an existing costPrice / moderatedBy on the public product", async () => {
+    await env.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), "products", "p_priv"), { title: "Lamp", vendorId: "seller_1", sellingPrice: 100, stock: 5, approved: true, active: true, costPrice: 40, moderatedBy: "owner_uid" });
+    });
+    const f = admin.firestore();
+    await assertFails(updateDoc(doc(f, "products", "p_priv"), { costPrice: 41 }));
+    await assertFails(updateDoc(doc(f, "products", "p_priv"), { moderatedBy: "someone_else" }));
+    await assertFails(setDoc(doc(f, "products", "p_priv"), { title: "Lamp", vendorId: "seller_1", sellingPrice: 100, stock: 5, costPrice: 1, moderatedBy: "x" }));
+  });
+
+  await check("P2 a legitimate seller listing update on their own product still succeeds; another seller's does not", async () => {
+    await env.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), "products", "p_own"), { title: "Mug", vendorId: "seller_1", sellingPrice: 199, stock: 10, approved: false, active: true, approvalStatus: "pending" });
+    });
+    await assertSucceeds(updateDoc(doc(seller.firestore(), "products", "p_own"), { title: "Mug v2", warranty: "1 year", updatedAt: 1 }));
+    await assertFails(updateDoc(doc(otherSeller.firestore(), "products", "p_own"), { title: "Hijacked" }));
+  });
+
+  await check("P3 productQuestions: customer, seller and admin browsers cannot create, update or delete", async () => {
+    await env.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), "productQuestions", "q_reg"), { productId: "p1", customerName: "Ann", question: "Size?", answer: "", status: "Pending" });
+    });
+    for (const ctx of [customer, seller, admin]) {
+      const f = ctx.firestore();
+      await assertFails(setDoc(doc(f, "productQuestions", "q_new_reg"), { productId: "p1", customerName: "Ann", question: "?", answer: "", status: "Pending" }));
+      await assertFails(updateDoc(doc(f, "productQuestions", "q_reg"), { answer: "Large", status: "Answered" }));
+      await assertFails(deleteDoc(doc(f, "productQuestions", "q_reg")));
+    }
+    await assertSucceeds(getDoc(doc(anon.firestore(), "productQuestions", "q_reg")));
+  });
+
+  await check("P4 reviews: customer, seller and admin browsers cannot create, update or delete; anyone can still read", async () => {
+    await env.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), "reviews", "r_reg"), { productId: "p1", rating: 4, review: "good", customerName: "Ann", photos: [] });
+    });
+    for (const ctx of [customer, seller, admin]) {
+      const f = ctx.firestore();
+      await assertFails(setDoc(doc(f, "reviews", "r_new_reg"), { productId: "p1", orderId: "o1", userId: "cust_1", rating: 5, review: "ok", photos: [], customerName: "C" }));
+      await assertFails(updateDoc(doc(f, "reviews", "r_reg"), { rating: 1 }));
+      await assertFails(deleteDoc(doc(f, "reviews", "r_reg")));
+    }
+    for (const ctx of [anon, customer]) await assertSucceeds(getDoc(doc(ctx.firestore(), "reviews", "r_reg")));
+  });
+
+  await check("P5 settings: admin cannot write commission fields or updatedBy (set, merge or update); permitted fields still save", async () => {
+    const f = admin.firestore();
+    await assertFails(updateDoc(doc(f, "settings", "global"), { commissionRate: 0.3 }));
+    await assertFails(updateDoc(doc(f, "settings", "global"), { commissionEnabled: false }));
+    await assertFails(updateDoc(doc(f, "settings", "global"), { updatedBy: "owner_uid" }));
+    await assertFails(setDoc(doc(f, "settings", "global"), { freeShippingThreshold: 599, commissionRate: 0.3 }));
+    await assertSucceeds(updateDoc(doc(f, "settings", "global"), { freeShippingThreshold: 799, standardShippingCharge: 59, updatedAt: 2 }));
+    for (const ctx of [seller, customer]) await assertFails(updateDoc(doc(ctx.firestore(), "settings", "global"), { freeShippingThreshold: 1 }));
+  });
+}
+
 await env.cleanup();
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

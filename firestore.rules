@@ -1812,10 +1812,11 @@ service cloud.firestore {
       allow create: if false;
 
       // No owner-edit/delete path exists in the mobile app today
-      // (submitReview() only ever creates); mirrors productReviews'
-      // own posture rather than inventing one.
+      // (submitReview() only ever creates), and no admin screen deletes a
+      // review from the browser: NO browser writes for anyone, admins
+      // included. Removing a review is a server/Admin SDK operation.
       allow update: if false;
-      allow delete: if isAdmin();
+      allow delete: if false;
     }
 
     // ---------------------------------------------------------
