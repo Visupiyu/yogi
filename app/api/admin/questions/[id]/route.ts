@@ -3,6 +3,7 @@ import { verifyRequestUser } from "@/lib/serverAuth";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { isWithinRateLimit } from "@/lib/rateLimit";
 import { isValidDocId } from "@/lib/customerAccount/customerGuards";
+import { ADMIN_QUESTION_ACTIONS } from "@/lib/reviews/adminQuestionActions";
 
 // ---------------------------------------------------------------------------
 // POST /api/admin/questions/[id] { action: "clear-answer" } — admin moderation
@@ -23,7 +24,6 @@ import { isValidDocId } from "@/lib/customerAccount/customerGuards";
 
 const RATE_LIMIT_MAX = 60;
 const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
-export const ADMIN_QUESTION_ACTIONS = ["clear-answer"] as const;
 
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {

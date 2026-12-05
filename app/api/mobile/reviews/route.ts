@@ -6,6 +6,7 @@ import { getAdminBucket, getAdminDb } from "@/lib/firebaseAdmin";
 import { isWithinRateLimit } from "@/lib/rateLimit";
 import { isValidDocId, loadCustomerProfile } from "@/lib/customerAccount/customerGuards";
 import { REVIEWS_PRIVATE, reviewKey } from "@/lib/reviews/reviewKey";
+import { MAX_REVIEW_CHARS, MAX_REVIEW_PHOTOS, ownPhotoPath } from "@/lib/reviews/mobileReviewRules";
 
 // ---------------------------------------------------------------------------
 // /api/mobile/reviews — the Customer App's product reviews (reviews/{id}).
@@ -29,9 +30,6 @@ import { REVIEWS_PRIVATE, reviewKey } from "@/lib/reviews/reviewKey";
 
 const RATE_LIMIT_MAX = 10;
 const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
-export const MAX_REVIEW_CHARS = 2000;
-export const MAX_REVIEW_PHOTOS = 10;
-const PHOTO_NAME = /^[A-Za-z0-9._-]{1,100}\.jpg$/;
 
 type Data = Record<string, unknown>;
 
@@ -50,14 +48,6 @@ const text = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slic
  */
 function legacyReviewQuery(db: FirebaseFirestore.Firestore, uid: string, orderId: string, productId: string) {
   return db.collection("reviews").where("userId", "==", uid).where("orderId", "==", orderId).where("productId", "==", productId).limit(1);
-}
-
-/** The photo upload paths a caller may attach: only their own reviews/{uid}/<name>.jpg. */
-export function ownPhotoPath(uid: string, path: unknown): string | null {
-  if (typeof path !== "string") return null;
-  const prefix = `reviews/${uid}/`;
-  if (!path.startsWith(prefix)) return null;
-  return PHOTO_NAME.test(path.slice(prefix.length)) ? path : null;
 }
 
 function downloadUrl(bucket: string, path: string, token: string): string {
