@@ -102,6 +102,11 @@ export const suites = [
   { name: "ops-suppress-profile", file: "scripts/test/ops-suppress-profile/run.mts", ...fs("firestore") },
   // H1 cleanup: remove seller personal fields from existing public profiles.
   { name: "ops-public-profile-cleanup", file: "scripts/test/ops-public-profile-cleanup/run.mts", ...fs("firestore") },
+  // Public-data privacy: private fields out of the five publicly readable collections.
+  { name: "ops-public-collection-cleanup", file: "scripts/test/ops-public-collection-cleanup/run.mts", ...fs("firestore") },
+  { name: "public-data-privacy-rules", file: "scripts/test/public-data-privacy/rules.test.mts", ...fs("firestore") },
+  { name: "seller-questions", file: "scripts/test/seller-questions/run.mts", ...fs("firestore"), harness: true },
+  { name: "mobile-reviews", file: "scripts/test/mobile-reviews/run.mts", ...fs("firestore,storage"), harness: true },
   { name: "moderation-notice", file: "scripts/test/moderation-notice/run.mts", ...fs("firestore") },
 ];
 
@@ -126,6 +131,11 @@ export const excluded = [
     name: "ops/clean-public-profile-personal-fields",
     file: "scripts/ops/clean-public-profile-personal-fields.ts",
     reason: "Operator tool, not a test: removes fullName / email / businessPhone from existing vendors_public profiles (emulator-only in this build; production disabled). Never run in CI; tested by ops-public-profile-cleanup.",
+  },
+  {
+    name: "ops/clean-public-collection-private-fields",
+    file: "scripts/ops/clean-public-collection-private-fields.ts",
+    reason: "Operator tool, not a test: removes private fields from productQuestions / reviews / settings / vendors_public / products (dry run by default; emulator-only in this build; production disabled). Never run in CI; tested by ops-public-collection-cleanup.",
   },
 ];
 
