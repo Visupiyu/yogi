@@ -47,9 +47,23 @@ export default function EditProductPage() {
 
       const snap = await getDoc(ref);
 
+      // The seller's cost price is kept in productPrivate/{id} (readable by
+      // the product's own seller and admins only), not on the public product.
+      // A missing or unreadable companion leaves costPrice out, so the form's
+      // untouched default is never sent as an edit (lib/products/sellerProductEdit).
+      let costPrice: unknown;
+      if (snap.exists()) {
+        try {
+          const priv = await getDoc(doc(db, "productPrivate", snap.id));
+          costPrice = priv.exists() ? priv.get("costPrice") : undefined;
+        } catch {
+          costPrice = undefined;
+        }
+      }
+
       setProduct(
         snap.exists()
-          ? ({ ...snap.data(), id: snap.id } as Product)
+          ? ({ ...snap.data(), ...(typeof costPrice === "number" ? { costPrice } : {}), id: snap.id } as Product)
           : null
       );
 
