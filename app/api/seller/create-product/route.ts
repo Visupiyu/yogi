@@ -167,11 +167,18 @@ export async function POST(request: Request) {
     }
 
     const ref = db.collection("products").doc();
+    // The seller's cost price is private: products are readable by anyone, so
+    // it is kept in the productPrivate/{id} companion (the seller + admins only)
+    // (lib/publicData/publicFieldPolicy.ts). Validated above like before.
+    const { costPrice, ...publicProductFields } = productFields;
 
     const productNumber = await db.runTransaction(async (tx) => {
       const number = await mintSequential(tx, db, "product");
+      if (costPrice !== undefined) {
+        tx.set(db.collection("productPrivate").doc(ref.id), { costPrice, vendorId: requester.uid, updatedAt: Timestamp.now() });
+      }
       tx.set(ref, {
-        ...productFields,
+        ...publicProductFields,
         discount,
         // Every new product starts pending admin review and hidden:
         // approvalStatus "pending", approved/active/featured false. Only

@@ -181,7 +181,11 @@ try {
     auditKeySets.push(Object.keys(audits[0]?.details || {}).sort().join(","));
     const fieldsOk = r.status === 200 && r.body.from === "live" && r.body.status === "rejected" &&
       after.approvalStatus === "rejected" && after.active === false && after.approved === false &&
-      after.rejectionReason === REASON && after.moderatedBy === ADMIN_UID && typeof after.moderatedAt?.toMillis === "function" &&
+      // The moderating admin's uid is private: kept in the admin-only
+      // productModerationPrivate companion, never on the public product.
+      after.rejectionReason === REASON && !("moderatedBy" in after) &&
+      (await db.collection("productModerationPrivate").doc(id).get()).get("moderatedBy") === ADMIN_UID &&
+      typeof after.moderatedAt?.toMillis === "function" &&
       JSON.stringify(after.vendorId) === JSON.stringify(vendorId);
     const auditOk = audits.length === 1 && audits[0].action === "product_reject" && audits[0].actorUid === ADMIN_UID &&
       audits[0].details?.from === "live" && audits[0].details?.to === "rejected" && audits[0].details?.reason === REASON;
@@ -192,7 +196,7 @@ try {
   record(`reject via the real route for ${cases.length} seller standings: resubmit guidance ONLY for the approved seller; neutral wording (with reason) for no record / Pending / Blocked / Rejected / refused mirror / Blocked duplicate / legacy-only / lookup failure`,
     caseBad.length === 0, caseBad.join(" | ") || "all as expected");
   record("rejection behaviour unchanged across all standings: identical product field changes and identical audit_logs details schema",
-    productKeySets.every((k) => k === "active,approvalStatus,moderatedAt,moderatedBy,rejectionReason") &&
+    productKeySets.every((k) => k === "active,approvalStatus,moderatedAt,rejectionReason") &&
       auditKeySets.every((k) => k === "from,reason,to,vendorId"),
     `product=${[...new Set(productKeySets)].join(" | ")} audit=${[...new Set(auditKeySets)].join(" | ")}`);
   // ^ `approved` was already false on these legacy-shaped products, so it does not appear as changed.

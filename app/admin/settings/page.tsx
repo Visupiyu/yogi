@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { doc, getDoc, setDoc, serverTimestamp } from "firebase/firestore";
-import { db, auth } from "@/lib/firebase";
+import { doc, getDoc, setDoc, serverTimestamp, deleteField } from "firebase/firestore";
+import { db } from "@/lib/firebase";
 import { toast } from "sonner";
 import {
   FREE_SHIPPING_THRESHOLD as DEFAULT_FREE_SHIPPING_THRESHOLD,
@@ -10,6 +10,7 @@ import {
 } from "@/lib/shipping";
 import { DEFAULT_DELIVERY_COST } from "@/lib/deliveryRules";
 import { logAdminAction } from "@/lib/auditLog";
+import { isValidUpiVpa } from "@/lib/upiVpa";
 
 export default function AdminSettingsPage() {
   const [loading, setLoading] = useState(true);
@@ -78,6 +79,10 @@ export default function AdminSettingsPage() {
       toast.error("Enter a UPI VPA before enabling Pay on Delivery collection.");
       return;
     }
+    if (upiEnabled && !isValidUpiVpa(upiVpa.trim())) {
+      toast.error("Enter a valid UPI VPA (for example name@bank).");
+      return;
+    }
 
 
     setSaving(true);
@@ -89,10 +94,14 @@ export default function AdminSettingsPage() {
           standardShippingCharge,
           deliveryCost,
           upiEnabled,
-          upiVpa: upiVpa.trim(),
+          // Public document: the VPA is published only while UPI collection
+          // is ON; switching it OFF removes it (lib/upiVpa, firestore.rules).
+          upiVpa: upiEnabled ? upiVpa.trim() : deleteField(),
           upiPayeeName: upiPayeeName.trim() || "YOMICO",
           updatedAt: serverTimestamp(),
-          updatedBy: auth.currentUser?.email || "",
+          // settings/global is publicly readable: the saving admin is recorded
+          // in the audit log below, never on the document (an e-mail address).
+          updatedBy: deleteField(),
         },
         { merge: true }
       );

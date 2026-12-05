@@ -1,7 +1,7 @@
 import { verifyRequestUser } from "@/lib/serverAuth";
 import { isWithinRateLimit } from "@/lib/rateLimit";
 import { getAdminDb } from "@/lib/firebaseAdmin";
-import { Timestamp, type Firestore, type Transaction } from "firebase-admin/firestore";
+import { FieldValue, Timestamp, type Firestore, type Transaction } from "firebase-admin/firestore";
 import { planModeration, type ModerationAction } from "@/lib/products/moderation";
 import { productModerationStatus } from "@/lib/products/visibility";
 import { findUnapprovedSellers } from "@/lib/sellerApproval";
@@ -136,11 +136,16 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
       const canResubmit = action === "reject" ? await sellerCanResubmit(db, tx, product.vendorId) : false;
       const now = Timestamp.now();
 
+      // The moderating admin's uid is internal: products are publicly
+      // readable, so it is kept in the admin-only productModerationPrivate/{id}
+      // companion (and in the audit entry below), not on the product. A
+      // legacy copy on the product is removed in the same write.
       tx.update(ref, {
         ...plan.changes,
         moderatedAt: now,
-        moderatedBy: requester.uid,
+        ...("moderatedBy" in (product as Record<string, unknown>) ? { moderatedBy: FieldValue.delete() } : {}),
       });
+      tx.set(db.collection("productModerationPrivate").doc(productId), { moderatedBy: requester.uid, moderatedAt: now }, { merge: true });
 
       const title =
         typeof product.title === "string" && product.title
