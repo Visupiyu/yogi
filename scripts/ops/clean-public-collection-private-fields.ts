@@ -34,9 +34,15 @@
  *   - Bounded: --page-size (<= 200) and --max-docs per collection (<= 20000).
  *   - --apply first runs a complete preflight over every selected collection;
  *     ANY refusal (unexpected field, unexpected settings document, ambiguous
- *     ownership, conflicting companion value, malformed value) stops the run
- *     before a single write. A dry run reports the SAME verdict: a refused
- *     document or a scan cut off at --max-docs is never reported as success.
+ *     ownership, conflicting companion value, a question companion whose
+ *     productId / createdAt does not match its question or that has no
+ *     productId at all (companion-missing-product), malformed value) stops
+ *     the run before a single write. A dry run reports the SAME verdict: a
+ *     refused document or a scan cut off at --max-docs is never reported as
+ *     success.
+ *   - A question companion naming a seller other than the product's current
+ *     seller is NOT a refusal: it is left untouched and counted in
+ *     `sellerMismatch` (dry run, apply and audit totals) for a human to review.
  *   - Idempotent: a re-run finds nothing to do. A partial failure stops the
  *     run; re-running continues safely.
  *   - Output and the audit entry hold COUNTS and FIELD NAMES only — no
@@ -89,9 +95,16 @@ const isNonEmptyString = (v: unknown): v is string => typeof v === "string" && v
  */
 export type Move = { companion: string; companionId: string; fields: Record<string, unknown>; union?: Record<string, string> };
 
+/**
+ * sellerMismatch (productQuestions only): the question's existing
+ * productQuestionsPrivate companion names a seller other than the product's
+ * CURRENT seller (e.g. after an ownership transfer). Non-blocking and
+ * reported: the companion is left exactly as it is (no re-pin, no index
+ * fields), and only public fields whose values it already holds are removed.
+ */
 export type Plan =
-  | { kind: "clean" }
-  | { kind: "change"; remove: string[]; moves: Move[] }
+  | { kind: "clean"; sellerMismatch?: boolean }
+  | { kind: "change"; remove: string[]; moves: Move[]; sellerMismatch?: boolean }
   | { kind: "refuse"; reason: string };
 
 // Fields a productQuestions document may legitimately hold (public + legacy private).
@@ -229,6 +242,12 @@ export type CollectionReport = {
   refusedReasons: Record<string, number>;
   fieldCounts: Record<string, number>;
   truncated: boolean;
+  /**
+   * productQuestions: questions whose existing companion names a seller other
+   * than the product's current seller. Left untouched (NOT migrated or
+   * re-indexed); reported in dry run and apply. Counts only.
+   */
+  sellerMismatch: number;
 };
 
 export type RunResult = {
@@ -240,7 +259,7 @@ export type RunResult = {
 };
 
 function emptyReport(): CollectionReport {
-  return { scanned: 0, clean: 0, wouldChange: 0, changed: 0, refused: 0, refusedReasons: {}, fieldCounts: {}, truncated: false };
+  return { scanned: 0, clean: 0, wouldChange: 0, changed: 0, refused: 0, refusedReasons: {}, fieldCounts: {}, truncated: false, sellerMismatch: 0 };
 }
 
 export type RunOptions = {
@@ -286,6 +305,21 @@ async function* pages(db: Firestore, collection: CleanCollection, pageSize: numb
  * PRODUCT's current vendorId (questions from before vendorId was stored).
  * Adds companion fields only — nothing on the public question changes beyond
  * the planned removal. A question whose product has no seller stays unindexed.
+ *
+ * An EXISTING companion is checked first, whether or not it already looks
+ * indexed, and is never overwritten: a companion with NO productId refuses
+ * (companion-missing-product; never filled in); a productId or createdAt that
+ * differs from the question's refuses (companion-conflict); a missing
+ * createdAt is the normal not-yet-indexed state. A vendorId that is not the
+ * product's CURRENT seller (e.g. after an ownership transfer — the seller
+ * list already treats the product as authoritative) is NON-BLOCKING and
+ * reported (sellerMismatch): the companion is left exactly as it is — no
+ * re-pin, no createdAt, no movedAt — and the public private fields are still
+ * removed, but only when no value would be lost: every public userId /
+ * vendorId must already be held, identically, by the companion (a different
+ * value refuses as companion-conflict; a missing one refuses as
+ * seller-mismatch-unpreserved, since the companion may not be modified).
+ * A product that no longer exists cannot be checked for its seller.
  */
 async function withQuestionIndex(db: Firestore, read: (r: DocumentReference) => Promise<Data | undefined>, id: string, data: Data, plan: Plan): Promise<Plan> {
   if (plan.kind === "refuse") return plan;
@@ -294,11 +328,39 @@ async function withQuestionIndex(db: Firestore, read: (r: DocumentReference) => 
   const moves = plan.kind === "change" ? [...plan.moves] : [];
   const i = moves.findIndex((m) => m.companion === "productQuestionsPrivate");
   const planned = i >= 0 ? moves[i].fields : {};
+  const createdAt = has(data, "createdAt") ? data.createdAt : null;
+  // The product's current seller: needed to check an existing companion, or
+  // to index a question that carries no seller of its own.
+  const productOwner = companion !== undefined || !isNonEmptyString(planned.vendorId)
+    ? await (async () => { const p = await read(db.collection("products").doc(data.productId as string)); return isNonEmptyString(p?.vendorId) ? p!.vendorId : null; })()
+    : null;
+  if (companion !== undefined) {
+    // Every current writer (app/api/products/[id]/questions, .../answer)
+    // stores productId, so an existing companion WITHOUT one is old or
+    // hand-edited data the tool cannot vouch for: refused (blocking), never
+    // filled in — checked before every other companion rule, so neither the
+    // index path nor the seller-mismatch exception can adopt it.
+    if (!has(companion, "productId")) return { kind: "refuse", reason: "companion-missing-product" };
+    if (!sameValue(companion.productId, data.productId)) return { kind: "refuse", reason: "companion-conflict" };
+    if (has(companion, "createdAt") && !sameValue(companion.createdAt, createdAt)) return { kind: "refuse", reason: "companion-conflict" };
+    if (productOwner && has(companion, "vendorId") && companion.vendorId !== productOwner) {
+      // Values the planned MOVE would copy from the public question: they may
+      // only be removed if the (untouchable) companion already holds them.
+      for (const f of ["userId", "vendorId"]) {
+        if (!has(planned, f)) continue;
+        if (!has(companion, f)) return { kind: "refuse", reason: "seller-mismatch-unpreserved" };
+        if (!sameValue(companion[f], planned[f])) return { kind: "refuse", reason: "companion-conflict" };
+      }
+      const otherMoves = moves.filter((m) => m.companion !== "productQuestionsPrivate");
+      return plan.kind === "change"
+        ? { kind: "change", remove: plan.remove, moves: otherMoves, sellerMismatch: true }
+        : { kind: "clean", sellerMismatch: true };
+    }
+  }
   const vendorId = isNonEmptyString(planned.vendorId) ? planned.vendorId
     : isNonEmptyString(companion?.vendorId) ? companion!.vendorId
-    : await (async () => { const p = await read(db.collection("products").doc(data.productId as string)); return isNonEmptyString(p?.vendorId) ? p!.vendorId : null; })();
+    : productOwner;
   if (!vendorId) return plan;
-  const createdAt = has(data, "createdAt") ? data.createdAt : null;
   const indexed = companion && isNonEmptyString(companion.vendorId) && has(companion, "createdAt") && i < 0;
   if (indexed) return plan;
   const fields = { ...planned, vendorId, productId: data.productId, createdAt };
@@ -324,7 +386,7 @@ export async function runCleanup(db: Firestore, opts: RunOptions, ops: FieldOps,
   const plainRead = async (r: DocumentReference) => { const s = await r.get(); return s.exists ? (s.data() as Data) : undefined; };
 
   // ---- Pass 1: preflight (reads only), every selected collection. ----
-  const planned: { collection: CleanCollection; ref: DocumentReference; remove: string[] }[] = [];
+  const planned: { collection: CleanCollection; ref: DocumentReference; remove: string[]; sellerMismatch: boolean }[] = [];
   const companionClaims = new Map<string, string>();
   for (const collection of opts.collections) {
     const rep = emptyReport();
@@ -346,13 +408,14 @@ export async function runCleanup(db: Firestore, opts: RunOptions, ops: FieldOps,
             companionClaims.set(k, JSON.stringify(m.fields));
           }
         }
+        if (plan.kind !== "refuse" && plan.sellerMismatch) rep.sellerMismatch++;
         if (plan.kind === "clean") rep.clean++;
         else if (plan.kind === "refuse") { rep.refused++; rep.refusedReasons[plan.reason] = (rep.refusedReasons[plan.reason] || 0) + 1; }
         else {
           rep.wouldChange++;
           for (const f of plan.remove) rep.fieldCounts[f] = (rep.fieldCounts[f] || 0) + 1;
           if (plan.remove.length === 0) rep.fieldCounts["(seller-index-only)"] = (rep.fieldCounts["(seller-index-only)"] || 0) + 1;
-          planned.push({ collection, ref: doc.ref, remove: plan.remove });
+          planned.push({ collection, ref: doc.ref, remove: plan.remove, sellerMismatch: plan.sellerMismatch === true });
         }
       }
     }
@@ -386,6 +449,9 @@ export async function runCleanup(db: Firestore, opts: RunOptions, ops: FieldOps,
         if (plan.kind === "clean") return "already-clean" as const;
         if (plan.kind === "refuse") return "refused" as const;
         if (!sameRemoval(plan.remove, item.remove)) return "changed-during-run" as const;
+        // The seller-mismatch verdict (re-validated here) must match the
+        // preflight's: the reported count always describes what was written.
+        if ((plan.sellerMismatch === true) !== item.sellerMismatch) return "changed-during-run" as const;
         const now = ops.serverTimestamp();
         for (const m of plan.moves) {
           const unions = Object.fromEntries(Object.entries(m.union || {}).map(([k, v]) => [k, ops.arrayUnion(v)]));
@@ -415,7 +481,7 @@ export async function runCleanup(db: Firestore, opts: RunOptions, ops: FieldOps,
   }
 
   // One audit entry per apply run: counts and field names only.
-  const totals = Object.fromEntries(Object.entries(result.collections).map(([c, r]) => [c, { changed: r!.changed, fieldCounts: r!.fieldCounts }]));
+  const totals = Object.fromEntries(Object.entries(result.collections).map(([c, r]) => [c, { changed: r!.changed, fieldCounts: r!.fieldCounts, sellerMismatch: r!.sellerMismatch }]));
   try {
     await db.collection("audit_logs").add({
       action: AUDIT_ACTION, operation: OPERATION, operator: opts.operator,

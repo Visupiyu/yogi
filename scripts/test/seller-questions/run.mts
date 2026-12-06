@@ -240,15 +240,28 @@ async function listAll(uid: string, limit: number) {
 // ---------------- cleanup tool: the seller index ----------------
 {
   const beforeIds = (await listAll(S, 50)).flatMap((p) => p.body.questions.map((q: any) => q.id));
-  const run = await Tool.runCleanup(db, { collections: ["productQuestions"], apply: true, operator: "seller-questions-test", pageSize: 200, maxDocs: 5000 },
-    { deleteField: () => FieldValue.delete(), serverTimestamp: () => FieldValue.serverTimestamp(), arrayUnion: (...v: unknown[]) => FieldValue.arrayUnion(...v) });
+  // movedq: its product moved from S to T, its index entry still names S. Give
+  // its public document a legacy e-mail so the cleanup has something to remove.
+  await db.collection("productQuestions").doc("movedq").update({ customerEmail: "moved.asker@example.com" });
+  const movedCompanionBefore = JSON.stringify((await db.collection("productQuestionsPrivate").doc("movedq").get()).data());
+  const cleanupOps = { deleteField: () => FieldValue.delete(), serverTimestamp: () => FieldValue.serverTimestamp(), arrayUnion: (...v: unknown[]) => FieldValue.arrayUnion(...v) };
+  const dry = await Tool.runCleanup(db, { collections: ["productQuestions"], apply: false, operator: "seller-questions-test", pageSize: 200, maxDocs: 5000 }, cleanupOps);
+  const run = await Tool.runCleanup(db, { collections: ["productQuestions"], apply: true, operator: "seller-questions-test", pageSize: 200, maxDocs: 5000 }, cleanupOps);
+  const movedq = (await db.collection("productQuestions").doc("movedq").get()).data() as any;
+  const movedCompanionAfter = JSON.stringify((await db.collection("productQuestionsPrivate").doc("movedq").get()).data());
+  record("P9b a question whose product moved to another seller (index still names the old seller) does NOT block the cleanup: dry run and apply report sellerMismatch 1; its index entry is left exactly as it was (not re-pinned); its public e-mail is removed; it stays out of both sellers' lists",
+    dry.ok && dry.collections.productQuestions?.sellerMismatch === 1 && dry.collections.productQuestions?.refused === 0 &&
+      run.ok && run.collections.productQuestions?.sellerMismatch === 1 && movedCompanionAfter === movedCompanionBefore &&
+      !("customerEmail" in movedq) && movedq.customerName === "Customer 5000",
+    JSON.stringify({ dry: [dry.ok, dry.collections.productQuestions?.sellerMismatch], apply: [run.ok, run.collections.productQuestions?.sellerMismatch], same: movedCompanionAfter === movedCompanionBefore }));
   const afterIds = (await listAll(S, 50)).flatMap((p) => p.body.questions.map((q: any) => q.id));
   const want = order([...expected, { id: "orphanA", ms: BASE - 5000 }, { id: "orphanB", ms: BASE - 6000 }]).map((e) => e.id);
   const orphanB = (await db.collection("productQuestions").doc("orphanB").get()).data() as any;
   const legacy00 = (await db.collection("productQuestions").doc("legacy00").get()).data() as any;
   record("P9 after the cleanup tool: legacy questions are served from the index (public vendorId removed), questions with no seller of their own are indexed under the PRODUCT's seller and now listed; the full list is still complete, unique and newest-first",
     run.ok && !("vendorId" in legacy00) && legacy00.customerName === "Customer 1000" && orphanB.customerName === "Customer 6001" && !("customerEmail" in orphanB) &&
-      JSON.stringify(afterIds) === JSON.stringify(want) && beforeIds.length + 2 === afterIds.length,
+      JSON.stringify(afterIds) === JSON.stringify(want) && beforeIds.length + 2 === afterIds.length && !afterIds.includes("movedq") &&
+      !(await listAll(T, 50)).flatMap((p) => p.body.questions.map((q: any) => q.id)).includes("movedq"),
     `ok=${run.ok} before=${beforeIds.length} after=${afterIds.length} same=${JSON.stringify(afterIds) === JSON.stringify(want)} ${JSON.stringify(run.collections.productQuestions?.refusedReasons)}`);
 }
 

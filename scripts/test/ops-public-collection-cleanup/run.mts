@@ -285,6 +285,176 @@ async function seed() {
     !upiBad.ok && upiBad.collections.settings?.refusedReasons["malformed-value"] === 1 && (await snapshot()) === beforeBad);
 }
 
+// ---------------- productQuestionsPrivate: an existing companion must match the question ----------------
+{
+  const ASKED = new Date("2026-03-01");
+  const QBASE = { productId: "p1", productName: "Bottle", customerName: "Ann", question: "Steel?", answer: "", status: "Pending", createdAt: ASKED };
+  async function seedQ(companion: Record<string, unknown>, question: Record<string, unknown> = {}) {
+    await clearAll();
+    await db.collection("products").doc("p1").set({ title: "Bottle", vendorId: "seller_1" });
+    await db.collection("products").doc("p2").set({ title: "Pen", vendorId: "seller_2" });
+    await db.collection("productQuestions").doc("q1").set({ ...QBASE, ...question });
+    await db.collection("productQuestionsPrivate").doc("q1").set(companion);
+  }
+  // Dry run AND apply both refuse with `reason`; nothing anywhere changes.
+  async function refusedBoth(reason: string) {
+    const before = await snapshot();
+    const dry = await T.runCleanup(db, opts({ collections: ["productQuestions"] }), ops);
+    const app = await T.runCleanup(db, opts({ collections: ["productQuestions"], apply: true }), ops);
+    const ok = [dry, app].every((r) => !r.ok && r.status === "refused-preflight" && r.stopCode === "preflight-refusal" &&
+      r.collections.productQuestions?.refusedReasons[reason] === 1) && (await snapshot()) === before;
+    return { ok, detail: JSON.stringify({ dry: dry.collections.productQuestions?.refusedReasons, apply: app.collections.productQuestions?.refusedReasons }) };
+  }
+
+  await seedQ({ vendorId: "seller_1", productId: "p2", createdAt: ASKED });
+  let r = await refusedBoth("companion-conflict");
+  record("G1 an already-indexed companion with a DIFFERENT productId is refused (companion-conflict), dry run and apply; nothing written", r.ok, r.detail);
+
+  // Seller mismatch is NON-BLOCKING: reported (sellerMismatch) in dry run and
+  // apply; the companion stays exactly as it is; public private fields go.
+  async function mismatchRun() {
+    const compBefore = JSON.stringify(await get("productQuestionsPrivate", "q1"));
+    const pubBefore = await get("productQuestions", "q1");
+    const othersBefore = await snapshot(ALL.filter((c) => !["productQuestions", "productQuestionsPrivate", "audit_logs"].includes(c)));
+    const dry = await T.runCleanup(db, opts({ collections: ["productQuestions"] }), ops);
+    const app = await T.runCleanup(db, opts({ collections: ["productQuestions"], apply: true }), ops);
+    const pubAfter = await get("productQuestions", "q1");
+    const audit = (await db.collection("audit_logs").get()).docs.map((d) => d.data());
+    return {
+      dry, app, pubBefore, pubAfter, audit,
+      compUnchanged: JSON.stringify(await get("productQuestionsPrivate", "q1")) === compBefore,
+      othersUnchanged: (await snapshot(ALL.filter((c) => !["productQuestions", "productQuestionsPrivate", "audit_logs"].includes(c)))) === othersBefore,
+      publicKept: Object.keys(pubBefore).filter((k) => !["customerEmail", "userId", "vendorId"].includes(k)).every((k) => JSON.stringify(pubBefore[k]) === JSON.stringify(pubAfter[k])),
+      detail: JSON.stringify({ dry: dry.collections.productQuestions, apply: app.collections.productQuestions, totals: audit[0]?.totals?.productQuestions }),
+    };
+  }
+
+  await seedQ({ vendorId: "seller_2", productId: "p1", createdAt: ASKED, userId: "cust_ann" }, { customerEmail: SECRET_EMAIL, userId: "cust_ann", vendorId: "seller_2" });
+  let m = await mismatchRun();
+  record("G2 an indexed companion naming a seller other than the product's CURRENT seller is NON-BLOCKING: dry run ok with sellerMismatch 1 (wouldChange 1); apply ok with sellerMismatch 1 (changed 1) and audit totals sellerMismatch 1; companion byte-identical (not re-pinned, no movedAt); public customerEmail / userId / vendorId removed, every other public field unchanged",
+    m.dry.ok && m.dry.status === "complete" && m.dry.collections.productQuestions?.sellerMismatch === 1 && m.dry.collections.productQuestions?.wouldChange === 1 &&
+      m.dry.collections.productQuestions?.refused === 0 && m.dry.collections.productQuestions?.fieldCounts["(seller-index-only)"] === undefined &&
+      m.app.ok && m.app.status === "complete" && m.app.collections.productQuestions?.sellerMismatch === 1 && m.app.collections.productQuestions?.changed === 1 &&
+      m.audit.length === 1 && m.audit[0].totals?.productQuestions?.sellerMismatch === 1 &&
+      m.compUnchanged && m.othersUnchanged && m.publicKept &&
+      !("customerEmail" in m.pubAfter) && !("userId" in m.pubAfter) && !("vendorId" in m.pubAfter),
+    m.detail);
+
+  await seedQ({ vendorId: "seller_1", productId: "p1", createdAt: new Date("2020-01-01") });
+  r = await refusedBoth("companion-conflict");
+  record("G3 an already-indexed companion with a DIFFERENT createdAt is refused (companion-conflict); nothing written", r.ok, r.detail);
+
+  await seedQ({ vendorId: "seller_1", productId: "p2", createdAt: ASKED }, { customerEmail: SECRET_EMAIL });
+  r = await refusedBoth("companion-conflict");
+  record("G4 a mismatched companion refuses the WHOLE document: the public customerEmail is not removed either",
+    r.ok && (await get("productQuestions", "q1")).customerEmail === SECRET_EMAIL, r.detail);
+
+  await seedQ({ vendorId: "seller_2", productId: "p1", userId: "cust_ann" }, { customerEmail: SECRET_EMAIL });
+  m = await mismatchRun();
+  const g5 = await get("productQuestionsPrivate", "q1");
+  record("G5 a NOT-yet-indexed companion (no createdAt) naming another seller: non-blocking and reported (dry run and apply sellerMismatch 1); NOT indexed — no createdAt / movedAt / productId change, companion byte-identical; the public customerEmail is still removed",
+    m.dry.ok && m.dry.collections.productQuestions?.sellerMismatch === 1 && m.app.ok && m.app.collections.productQuestions?.sellerMismatch === 1 &&
+      m.app.collections.productQuestions?.changed === 1 && m.compUnchanged && !("createdAt" in g5) && !("movedAt" in g5) && g5.vendorId === "seller_2" &&
+      !("customerEmail" in m.pubAfter) && m.publicKept && m.othersUnchanged,
+    m.detail);
+
+  await seedQ({ vendorId: "seller_2", productId: "p1", createdAt: ASKED }, { userId: "cust_ann", vendorId: "seller_2" });
+  r = await refusedBoth("seller-mismatch-unpreserved");
+  record("G8 seller mismatch where the public question holds a userId the (untouchable) companion lacks: refused (seller-mismatch-unpreserved) — never removed without being preserved; nothing written",
+    r.ok && (await get("productQuestions", "q1")).userId === "cust_ann", r.detail);
+
+  await seedQ({ vendorId: "seller_2", productId: "p1", createdAt: ASKED, userId: "cust_ann" }, { customerEmail: SECRET_EMAIL });
+  const compG9 = JSON.stringify(await get("productQuestionsPrivate", "q1"));
+  const g9 = await T.runCleanup(db, opts({ collections: ["productQuestions"], apply: true }), ops, {
+    // The product moves back to the companion's seller between preflight and write.
+    afterPreflight: async () => { await db.collection("products").doc("p1").update({ vendorId: "seller_2" }); },
+  });
+  record("G9 the seller check is repeated INSIDE the apply transaction: a verdict that changed since preflight stops the run (changed-during-run); the question and companion are untouched",
+    !g9.ok && g9.status === "stopped" && g9.stopCode === "changed-during-run" && (await get("productQuestions", "q1")).customerEmail === SECRET_EMAIL &&
+      JSON.stringify(await get("productQuestionsPrivate", "q1")) === compG9,
+    `${g9.status}/${g9.stopCode}`);
+
+  await seedQ({ vendorId: "seller_2", productId: "p1", createdAt: ASKED });
+  m = await mismatchRun();
+  record("G10 seller mismatch on an already-clean public question: dry run and apply ok, clean 1, sellerMismatch 1, nothing written",
+    m.dry.ok && m.dry.collections.productQuestions?.clean === 1 && m.dry.collections.productQuestions?.sellerMismatch === 1 &&
+      m.app.ok && m.app.collections.productQuestions?.changed === 0 && m.app.collections.productQuestions?.sellerMismatch === 1 &&
+      m.compUnchanged && JSON.stringify(m.pubBefore) === JSON.stringify(m.pubAfter),
+    m.detail);
+
+  // An existing companion WITHOUT productId is refused (blocking) before every
+  // other companion rule — including the seller-mismatch exception — and is
+  // never filled in. Each shape: dry run AND apply, whole database unchanged.
+  const G11_PUBLIC = { customerEmail: SECRET_EMAIL, userId: "cust_ann" };
+  const g11Cases: [string, Record<string, unknown>, Record<string, unknown>][] = [
+    ["a indexed", { vendorId: "seller_1", userId: "cust_ann", createdAt: ASKED }, G11_PUBLIC],
+    ["b not-yet-indexed", { vendorId: "seller_1", userId: "cust_ann" }, G11_PUBLIC],
+    ["c seller-mismatch", { vendorId: "seller_2", userId: "cust_ann", createdAt: ASKED }, G11_PUBLIC],
+    ["d product-gone", { vendorId: "seller_9", createdAt: ASKED }, { ...G11_PUBLIC, productId: "p_gone" }],
+    ["e userId-only", { userId: "cust_ann" }, G11_PUBLIC],
+  ];
+  const g11Fail: string[] = [];
+  for (const [name, companion, question] of g11Cases) {
+    await seedQ(companion, question);
+    const compBefore = JSON.stringify(await get("productQuestionsPrivate", "q1"));
+    const before = await snapshot();
+    const dry = await T.runCleanup(db, opts({ collections: ["productQuestions"] }), ops);
+    const app = await T.runCleanup(db, opts({ collections: ["productQuestions"], apply: true }), ops);
+    const pub = await get("productQuestions", "q1");
+    const comp = await get("productQuestionsPrivate", "q1");
+    const ok = [dry, app].every((x) => !x.ok && x.status === "refused-preflight" && x.stopCode === "preflight-refusal" &&
+        x.collections.productQuestions?.refused === 1 &&
+        JSON.stringify(x.collections.productQuestions?.refusedReasons) === JSON.stringify({ "companion-missing-product": 1 }) &&
+        x.collections.productQuestions?.sellerMismatch === 0) &&
+      (await snapshot()) === before && JSON.stringify(comp) === compBefore &&
+      !("productId" in comp) && !("movedAt" in comp) && !("movedBy" in comp) &&
+      pub.customerEmail === SECRET_EMAIL && pub.userId === "cust_ann" &&
+      (await db.collection("audit_logs").get()).empty;
+    if (!ok) g11Fail.push(`${name}: ${JSON.stringify({ dry: [dry.status, dry.stopCode, dry.collections.productQuestions], apply: [app.status, app.stopCode, app.collections.productQuestions] })}`);
+  }
+  record("G11 an existing companion with NO productId is refused (companion-missing-product, refused-preflight / preflight-refusal, sellerMismatch 0) in dry run and apply for all five shapes — (a) indexed, (b) not yet indexed, (c) seller mismatch, (d) product no longer exists, (e) userId only; productId never filled in, public customerEmail / userId kept, companion byte-identical, no audit entry, whole database unchanged",
+    g11Fail.length === 0, g11Fail.join(" | "));
+
+  await seedQ({ vendorId: "seller_1", productId: "p1", createdAt: ASKED, userId: "cust_ann" }, G11_PUBLIC);
+  const pubG12 = JSON.stringify(await get("productQuestions", "q1"));
+  let compG12AfterRace = "";
+  const g12 = await T.runCleanup(db, opts({ collections: ["productQuestions"], apply: true }), ops, {
+    // The companion loses its productId between preflight and the write.
+    afterPreflight: async () => {
+      await db.collection("productQuestionsPrivate").doc("q1").update({ productId: FieldValue.delete() });
+      compG12AfterRace = JSON.stringify(await get("productQuestionsPrivate", "q1"));
+    },
+  });
+  const compG12 = await get("productQuestionsPrivate", "q1");
+  record("G12 companion-missing-product is re-checked INSIDE the apply transaction: a productId removed after preflight stops the run (stopped / refused); the public question is untouched and the companion is not modified (productId not restored, no movedAt / movedBy)",
+    !g12.ok && g12.status === "stopped" && g12.stopCode === "refused" &&
+      JSON.stringify(await get("productQuestions", "q1")) === pubG12 &&
+      compG12AfterRace !== "" && JSON.stringify(compG12) === compG12AfterRace &&
+      compG12.vendorId === "seller_1" && compG12.userId === "cust_ann" && "createdAt" in compG12 &&
+      !("productId" in compG12) && !("movedAt" in compG12) && !("movedBy" in compG12) &&
+      (await db.collection("audit_logs").get()).docs.every((d) => !(d.data().totals?.productQuestions?.changed > 0)),
+    `${g12.status}/${g12.stopCode} ${JSON.stringify(g12.collections.productQuestions)}`);
+
+  await seedQ({ vendorId: "seller_1", productId: "p1", createdAt: ASKED, userId: "cust_ann" });
+  const before6 = await snapshot();
+  const dry6 = await T.runCleanup(db, opts({ collections: ["productQuestions"] }), ops);
+  const app6 = await T.runCleanup(db, opts({ collections: ["productQuestions"], apply: true }), ops);
+  const unchanged6 = (await snapshot(ALL.filter((c) => c !== "audit_logs"))) === JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(before6)).filter(([c]) => c !== "audit_logs")));
+  record("G6 a consistent, fully indexed companion is clean: dry run and apply ok, nothing rewritten (no movedAt)",
+    dry6.ok && app6.ok && dry6.collections.productQuestions?.clean === 1 && app6.collections.productQuestions?.changed === 0 &&
+      unchanged6 && !("movedAt" in (await get("productQuestionsPrivate", "q1"))),
+    JSON.stringify({ dry: dry6.collections.productQuestions, apply: app6.collections.productQuestions?.changed }));
+
+  await seedQ({ vendorId: "seller_1", productId: "p1", userId: "cust_ann" });
+  const q7Before = JSON.stringify(await get("productQuestions", "q1"));
+  const app7 = await T.runCleanup(db, opts({ collections: ["productQuestions"], apply: true }), ops);
+  const c7 = await get("productQuestionsPrivate", "q1");
+  record("G7 a consistent companion missing only createdAt is indexed: createdAt added, existing vendorId / productId / userId unchanged, public question untouched",
+    app7.ok && app7.collections.productQuestions?.changed === 1 && c7.vendorId === "seller_1" && c7.productId === "p1" && c7.userId === "cust_ann" &&
+      c7.createdAt?.toMillis?.() === ASKED.getTime() && JSON.stringify(await get("productQuestions", "q1")) === q7Before,
+    JSON.stringify({ ok: app7.ok, reasons: app7.collections.productQuestions?.refusedReasons, keys: Object.keys(c7 || {}).sort() }));
+}
+
 // ---------------- duplicate historical reviews: reconciled, every review preserved ----------------
 {
   const PRIV = ["customerEmail", "userEmail", "userId", "orderId", "vendorId"];
