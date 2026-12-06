@@ -1,5 +1,6 @@
 import { firebaseConfig } from "@/lib/firebase";
 import { resolveIsAdmin } from "@/lib/adminAccess";
+import { authEmulatorHost } from "@/lib/firebaseAdminEmulatorConfig";
 
 export type VerifiedUser = {
   uid: string;
@@ -42,10 +43,11 @@ export async function verifyRequestUser(
     // variable for the local Auth emulator and is never set in a deployed
     // environment. When present, the token is looked up on the emulator's
     // Identity Toolkit REST endpoint; otherwise Google's, exactly as before.
-    const authEmulatorHost = process.env.FIREBASE_AUTH_EMULATOR_HOST;
-    const identityToolkitBase = authEmulatorHost
-      ? `http://${authEmulatorHost}/identitytoolkit.googleapis.com`
-      : "https://identitytoolkit.googleapis.com";
+   const emulatorHost = authEmulatorHost();
+
+const identityToolkitBase = emulatorHost
+  ? `http://${emulatorHost}/identitytoolkit.googleapis.com`
+  : "https://identitytoolkit.googleapis.com";
 
     const response = await fetch(
       `${identityToolkitBase}/v1/accounts:lookup?key=${firebaseConfig.apiKey}`,

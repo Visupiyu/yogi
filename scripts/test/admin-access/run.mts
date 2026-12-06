@@ -33,7 +33,7 @@ const PROJECT_ID = "demo-yomico-test";
 }
 process.env.GCLOUD_PROJECT = PROJECT_ID;
 process.env.FIREBASE_AUTH_EMULATOR_HOST = "127.0.0.1:59999"; // intercepted below, never contacted
-
+process.env.YOMICO_TEST_FAKE_AUTH_HOST = "true";
 const OWNER = "adminyogimart@gmail.com";
 // Auth accounts known to the fake, by email (for the owner's grant lookup).
 const accounts: Record<string, { localId: string; email: string; emailVerified: boolean; disabled?: boolean }> = {

@@ -2,12 +2,18 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { signOut } from "firebase/auth";
 import { auth } from "@/lib/firebase";
 import { useVendor } from "@/hooks/useVendor";
 import Image from "next/image";
 import { kycStatusOf } from "@/lib/sellerKyc";
+import {
+  applySellerGateRedirect,
+  decideSellerDashboardAccess,
+  isSellerPublicStorefrontPath,
+} from "@/lib/sellerDashboardGate";
+import { installSellerEmailNotVerifiedHandler } from "@/lib/sellerEmailVerificationClient";
 
 const navItems = [
   { href: "/seller", label: "Dashboard", icon: "📊" },
@@ -63,12 +69,6 @@ const SELLER_ROUTE_SEGMENTS = new Set([
   "wallet",
 ]);
 
-const BLOCKED_MESSAGES = {
-  Pending: "Vendor Approval Pending",
-  Rejected: "Vendor Account Rejected",
-  Blocked: "Your vendor account has been blocked. Please contact support.",
-};
-
 export default function SellerLayout({ children }) {
   const pathname = usePathname() || "";
   const router = useRouter();
@@ -81,44 +81,54 @@ export default function SellerLayout({ children }) {
     setMobileNavOpen(false);
   }, [pathname]);
 
-  const segments = pathname.split("/").filter(Boolean); // ["seller", ...]
-  const firstSegment = segments[1];
-  const isPublicStorefront =
-    firstSegment !== undefined && !SELLER_ROUTE_SEGMENTS.has(firstSegment);
+  // Public storefront (/seller/{vendorUid}): no vendor gate at all.
+  const isPublicStorefront = isSellerPublicStorefrontPath(pathname, SELLER_ROUTE_SEGMENTS);
 
   const { user, vendor, status, loading, error } = useVendor();
+  const emailVerified = user ? user.emailVerified === true : null;
+
+  // One decision (lib/sellerDashboardGate.ts) drives both the redirect and
+  // what is rendered. The email-verification check runs before the vendor
+  // record, KYC and approval checks; those checks are unchanged.
+  const gate = useMemo(
+    () =>
+      decideSellerDashboardAccess({
+        loading,
+        user: user ? { emailVerified: emailVerified === true } : null,
+        vendor,
+        status,
+        error,
+        kycStatus: vendor ? kycStatusOf(vendor) : null,
+      }),
+    [loading, user, emailVerified, vendor, status, error]
+  );
 
   useEffect(() => {
     if (isPublicStorefront) return;
-    if (loading) return;
+    if (gate.action !== "redirect") return;
 
-    if (!user) {
-      router.replace("/vendor-login");
-      return;
-    }
+    // Clears the local session and signs out (awaited) BEFORE redirecting,
+    // so /vendor-login cannot bounce a still-signed-in visitor back here.
+    void applySellerGateRedirect(gate, {
+      removeVendor: () => localStorage.removeItem("vendor"),
+      signOut: () => signOut(auth),
+      notify: (message) => alert(message),
+      replace: (to) => router.replace(to),
+    });
+  }, [isPublicStorefront, gate, router]);
 
-    if (error === "no-vendor" || !vendor) {
-      signOut(auth);
-      localStorage.removeItem("vendor");
-      router.replace("/vendor-login");
-      return;
-    }
-
-    // Pending or Rejected KYC (not blocked): the KYC status page, where a
-    // rejected seller can see the reason and resubmit — still signed in.
-    if (status !== "Blocked" && kycStatusOf(vendor) !== "Approved") {
-      localStorage.removeItem("vendor");
-      router.replace("/seller-kyc");
-      return;
-    }
-
-    if (status && status !== "Approved") {
-      signOut(auth);
-      localStorage.removeItem("vendor");
-      alert(BLOCKED_MESSAGES[status] || "Vendor account is not active.");
-      router.replace("/vendor-login");
-    }
-  }, [isPublicStorefront, loading, user, vendor, status, error, router]);
+  // The server also refuses seller API calls from an unverified email
+  // (403 EMAIL_NOT_VERIFIED, lib/sellerEmailVerification.ts). If any
+  // dashboard request gets that answer, sign out the same safe way.
+  useEffect(() => {
+    if (isPublicStorefront) return;
+    return installSellerEmailNotVerifiedHandler(window, {
+      removeVendor: () => localStorage.removeItem("vendor"),
+      signOut: () => signOut(auth),
+      notify: (message) => alert(message),
+      replace: (to) => router.replace(to),
+    });
+  }, [isPublicStorefront, router]);
 
   // Public storefront pages render standalone — no vendor gate, no
   // dashboard chrome.
@@ -127,9 +137,10 @@ export default function SellerLayout({ children }) {
   }
 
   // Gate all real seller-dashboard content until the session is verified
-  // as an approved vendor — re-checked live on every load, so a vendor
-  // blocked mid-session is kicked out immediately, not just at login.
-  if (loading || !user || !vendor || status !== "Approved") {
+  // as an approved vendor with a verified email — re-checked live on every
+  // load, so a vendor blocked mid-session is kicked out immediately, not
+  // just at login.
+  if (gate.action !== "allow") {
     return (
       <div className="min-h-screen flex items-center justify-center text-gray-500">
         Checking seller access…

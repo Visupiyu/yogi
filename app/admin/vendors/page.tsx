@@ -3,8 +3,13 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { collection, getDocs, updateDoc, doc, setDoc } from "firebase/firestore";
-import { db } from "@/lib/firebase";
+import { auth, db } from "@/lib/firebase";
 import { toast } from "sonner";
+import {
+  MAX_STATUS_UIDS,
+  adminResendMessage,
+  type SellerEmailState,
+} from "@/lib/adminSellerVerification";
 import { logAdminAction } from "@/lib/auditLog";
 import { kycStatusOf } from "@/lib/sellerKyc";
 import { publicProfileFromVendor } from "@/lib/sellerPublicProfile";
@@ -28,10 +33,94 @@ export default function AdminVendorsPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [backfilling, setBackfilling] = useState(false);
+  // Firebase Auth email-verification state per seller uid (server-checked,
+  // no addresses), the uid whose resend is in flight, and the last resend
+  // outcome per uid.
+  const [emailStates, setEmailStates] = useState<Record<string, SellerEmailState>>({});
+  const [emailStatesError, setEmailStatesError] = useState(false);
+  const [resendingUid, setResendingUid] = useState<string | null>(null);
+  const [resendResults, setResendResults] = useState<Record<string, { ok: boolean; text: string }>>({});
 
   useEffect(() => {
     loadVendors();
   }, []);
+
+  const adminToken = async () => {
+    const token = await auth.currentUser?.getIdToken();
+    if (!token) throw new Error("not signed in");
+    return token;
+  };
+
+  const loadEmailStates = async (uids: string[]) => {
+    const unique = [...new Set(uids.filter(Boolean))];
+    if (unique.length === 0) return;
+    try {
+      const token = await adminToken();
+      const merged: Record<string, SellerEmailState> = {};
+      for (let i = 0; i < unique.length; i += MAX_STATUS_UIDS) {
+        const res = await fetch("/api/admin/sellers/verification-status", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ uids: unique.slice(i, i + MAX_STATUS_UIDS) }),
+        });
+        if (!res.ok) throw new Error(`status ${res.status}`);
+        const data = (await res.json()) as { statuses?: Record<string, SellerEmailState> };
+        Object.assign(merged, data.statuses ?? {});
+      }
+      setEmailStates(merged);
+      setEmailStatesError(false);
+    } catch (error) {
+      console.error("Email verification status failed:", error instanceof Error ? error.message : "error");
+      setEmailStatesError(true);
+    }
+  };
+
+  const resendVerification = async (vendor: Vendor) => {
+    if (!vendor.uid || resendingUid) return;
+    setResendingUid(vendor.uid);
+    try {
+      const token = await adminToken();
+      const res = await fetch(
+        `/api/admin/sellers/${encodeURIComponent(vendor.uid)}/verification-email`,
+        { method: "POST", headers: { Authorization: `Bearer ${token}` } }
+      );
+      const data = (await res.json().catch(() => ({}))) as { code?: string; retryAfterSec?: number };
+      const code = data.code ?? "INTERNAL_ERROR";
+      const ok = code === "SENT" || code === "ALREADY_VERIFIED";
+      const text = adminResendMessage(code, data.retryAfterSec);
+      setResendResults((prev) => ({ ...prev, [vendor.uid]: { ok, text } }));
+      if (code === "ALREADY_VERIFIED") {
+        setEmailStates((prev) => ({ ...prev, [vendor.uid]: "VERIFIED" }));
+      }
+      if (ok) toast.success(text);
+      else toast.error(text);
+    } catch {
+      const text = adminResendMessage("INTERNAL_ERROR");
+      setResendResults((prev) => ({ ...prev, [vendor.uid]: { ok: false, text } }));
+      toast.error(text);
+    } finally {
+      setResendingUid(null);
+    }
+  };
+
+  const emailBadge = (state: SellerEmailState | undefined) => {
+    switch (state) {
+      case "VERIFIED":
+        return { text: "Email verified", cls: "bg-green-100 text-green-700" };
+      case "UNVERIFIED":
+        return { text: "Email not verified", cls: "bg-orange-100 text-orange-700" };
+      case "NO_ACCOUNT":
+        return { text: "No sign-in account", cls: "bg-gray-200 text-gray-700" };
+      case "NO_EMAIL":
+        return { text: "No email on account", cls: "bg-gray-200 text-gray-700" };
+      case "DISABLED":
+        return { text: "Account disabled", cls: "bg-gray-200 text-gray-700" };
+      default:
+        return emailStatesError
+          ? { text: "Email status unavailable", cls: "bg-gray-100 text-gray-500" }
+          : { text: "Checking email…", cls: "bg-gray-100 text-gray-500" };
+    }
+  };
 
   const loadVendors = async () => {
     try {
@@ -54,6 +143,8 @@ export default function AdminVendorsPage() {
         });
       });
       setVendors(items);
+      // Not awaited: the table renders at once; badges fill in after.
+      void loadEmailStates(items.map((v) => v.uid));
     } catch (error) {
       console.error(error);
       toast.error("Couldn't load this page's data. Please check your connection and refresh to try again.");
@@ -277,6 +368,13 @@ export default function AdminVendorsPage() {
                         <div className="text-xs text-gray-500 mt-1">
                           KYC: {vendor.kycStatus}
                         </div>
+                        {vendor.uid && (
+                          <span
+                            className={`inline-block mt-1 px-2 py-0.5 rounded-full text-xs font-semibold ${emailBadge(emailStates[vendor.uid]).cls}`}
+                          >
+                            {emailBadge(emailStates[vendor.uid]).text}
+                          </span>
+                        )}
                       </td>
                       <td>
                         <div className="flex flex-wrap gap-2">
@@ -299,7 +397,27 @@ export default function AdminVendorsPage() {
                           >
                             {vendor.status === "Blocked" ? "Unblock" : "Block"}
                           </button>
+                          {/* Only for sellers the server reports as not yet
+                              verified; never shown for verified accounts. */}
+                          {vendor.uid && emailStates[vendor.uid] === "UNVERIFIED" && (
+                            <button
+                              onClick={() => resendVerification(vendor)}
+                              disabled={resendingUid !== null}
+                              className="bg-orange-600 hover:bg-orange-700 disabled:opacity-50 transition text-white px-3 py-1 rounded-lg"
+                            >
+                              {resendingUid === vendor.uid
+                                ? "Sending..."
+                                : "Resend Verification Email"}
+                            </button>
+                          )}
                         </div>
+                        {vendor.uid && resendResults[vendor.uid] && (
+                          <p
+                            className={`text-xs mt-2 max-w-xs ${resendResults[vendor.uid].ok ? "text-green-700" : "text-red-700"}`}
+                          >
+                            {resendResults[vendor.uid].text}
+                          </p>
+                        )}
 
                         <div className="flex gap-3 mt-3 text-sm">
                           <Link

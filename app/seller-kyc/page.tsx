@@ -8,6 +8,7 @@ import { ref, uploadBytes } from "firebase/storage";
 import { auth, storage } from "@/lib/firebase";
 import { vendorKycPath } from "@/lib/storagePaths";
 import { KYC_FIELDS, type KycDocument, type KycField } from "@/lib/sellerKyc";
+import { installSellerEmailNotVerifiedHandler } from "@/lib/sellerEmailVerificationClient";
 
 // /seller-kyc — the seller's KYC status. Outside /seller on purpose: the
 // seller dashboard is only for Approved sellers (app/seller/layout.js), and
@@ -62,6 +63,19 @@ export default function SellerKycPage() {
   const [submitted, setSubmitted] = useState(false);
 
   useEffect(() => onAuthStateChanged(auth, (u) => { setUser(u); setAuthReady(true); }), []);
+
+  // /api/seller/kyc answers 403 EMAIL_NOT_VERIFIED for an unverified email
+  // (lib/sellerEmailVerification.ts): sign out safely, never auto-resend.
+  useEffect(
+    () =>
+      installSellerEmailNotVerifiedHandler(window, {
+        removeVendor: () => localStorage.removeItem("vendor"),
+        signOut: () => signOut(auth),
+        notify: (message) => alert(message),
+        replace: (to) => router.replace(to),
+      }),
+    [router]
+  );
 
   const load = useCallback(async (u: User) => {
     setLoadError(null);

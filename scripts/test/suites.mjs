@@ -20,6 +20,11 @@ const fs = (emulators, project = "demo-yomico-test") => ({ emulators, project })
 
 export const suites = [
   { name: "config", file: "scripts/test/config/preview-isolation.test.mts", emulators: "" },
+  { name: "firebase-admin-emulator-config", file: "scripts/test/config/firebase-admin-emulator-config.test.mts", emulators: "" },
+  { name: "admin-login-gate", file: "scripts/test/admin-login-gate/run.test.mts", emulators: "" },
+  { name: "seller-dashboard-gate", file: "scripts/test/seller-dashboard-gate/run.test.mts", emulators: "" },
+  { name: "seller-email-guard-helper", file: "scripts/test/seller-email-guard/helper.test.mts", emulators: "" },
+  { name: "seller-email-guard-routes", file: "scripts/test/seller-email-guard/routes.mts", ...fs("firestore"), harness: true },
   { name: "observability", file: "scripts/test/observability/run.test.mts", emulators: "" },
   { name: "product-approval-surfaces", file: "scripts/test/product-approval/surfaces.test.mts", ...fs("firestore") },
   { name: "product-specifications", file: "scripts/test/product-specifications/run.test.mts", emulators: "" },
@@ -28,6 +33,9 @@ export const suites = [
 
   { name: "admin-access-rules", file: "scripts/test/admin-access/rules.test.mts", ...fs("firestore,storage") },
   { name: "admin-access", file: "scripts/test/admin-access/run.mts", ...fs("firestore"), harness: true },
+  { name: "verification-email", file: "scripts/test/verification-email/run.mts", ...fs("firestore"), harness: true },
+  { name: "admin-seller-verification", file: "scripts/test/admin-seller-verification/run.mts", ...fs("firestore"), harness: true },
+  { name: "seller-verification-flow", file: "scripts/test/seller-verification-flow/run.mts", ...fs("firestore,auth"), harness: true },
   { name: "cod-duplicate", file: "scripts/test/cod-duplicate/run.mts", ...fs("firestore"), harness: true },
   { name: "contact-form", file: "scripts/test/contact-form/run.mts", ...fs("firestore") },
   { name: "coupons-rules", file: "scripts/test/coupons/rules.test.mts", ...fs("firestore", "demo-yomico-coupon-rules") },

@@ -1,7 +1,18 @@
-import { Resend } from "resend";
-import { EMAIL_FROM, SITE_URL as CANONICAL_SITE_URL } from "@/lib/siteConfig";
 import { verifyRequestUser } from "@/lib/serverAuth";
-import { getAdminApp, getAdminDb, getAdminProjectId } from "@/lib/firebaseAdmin";
+import { type VerificationEmailCode } from "@/lib/verificationEmailPolicy";
+import {
+  FROM,
+  SUBJECT,
+  admitAttempt,
+  buildHtml,
+  generateVerificationLink,
+  getResend,
+  isLocalAuthEmulatorMode,
+  lookupDisplayName,
+  recordProviderThrottle,
+  safeIdentifier,
+  type LinkStage,
+} from "@/lib/verificationEmailServer";
 
 // ---------------------------------------------------------------------------
 // Branded email-verification sender.
@@ -19,6 +30,16 @@ import { getAdminApp, getAdminDb, getAdminProjectId } from "@/lib/firebaseAdmin"
 // route cannot be used to mail an arbitrary address or inject arbitrary
 // content, and it is not an open relay.
 //
+// SEND POLICY (lib/verificationEmailPolicy.ts): every attempt is admitted in
+// one transaction on rateLimits/verify-email_{uid} BEFORE Firebase or Resend
+// is contacted — a 60s cooldown, the 5-per-15-minutes cap, and a provider
+// backoff set when Firebase answers TOO_MANY_ATTEMPTS_TRY_LATER. A refused
+// request reaches neither provider. Every response carries a stable `code`
+// (and `retryAfterSec` on a 429); provider error text never reaches the
+// client or the logs — only Firebase's leading error identifier and Resend's
+// error name / status code are logged, with the uid, never the address, link,
+// OOB code or any token.
+//
 // NOTE ON THE ADMIN SDK:
 // firebase-admin/auth (which exposes generateEmailVerificationLink) is
 // deliberately NOT imported — see the comment block in lib/firebaseAdmin.ts:
@@ -33,293 +54,81 @@ import { getAdminApp, getAdminDb, getAdminProjectId } from "@/lib/firebaseAdmin"
 // getAdminProjectId() (the service account's own project_id) rather than the
 // client-config firebaseConfig.projectId, so the request always targets the
 // project the Bearer token was actually minted for.
+//
+// LOCAL TEST ONLY: with the Auth emulator host configured (authEmulatorHost(),
+// which refuses on any Vercel deployment) the request goes to that host with
+// the emulator's "owner" bearer instead of a minted access token — the same
+// branch lib/authUserLookup.ts uses. Never active in a deployed environment.
+//
+// NO REAL EMAIL IN EMULATOR MODE: whenever the app is wired to the local Auth
+// emulator (isLocalAuthEmulatorMode()), the link is an emulator link for a
+// local test account, so Resend is NEVER called — the request ends with
+// NOT_CONFIGURED right before the send. There is deliberately no local mail
+// sink or override.
 // ---------------------------------------------------------------------------
 
-const apiKey = process.env.RESEND_API_KEY;
-const resend = apiKey ? new Resend(apiKey) : null;
+// ---------------------------------------------------------------------------
+// Responses and logging
+// ---------------------------------------------------------------------------
 
-const FROM = EMAIL_FROM;
-const SUBJECT = "Verify your YOMICO account";
-
-// Where the customer lands after Firebase accepts the verification. No env var
-// for the site URL exists in this project, so this matches the canonical
-// domain already declared in app/layout.tsx's metadataBase, while still
-// honouring NEXT_PUBLIC_SITE_URL if one is added later. Never a localhost URL.
-const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || CANONICAL_SITE_URL;
-
-// Same rateLimits collection / window-count document shape as
-// app/api/create-order/route.ts, namespaced so it has its own budget. Stops
-// this route being used to repeatedly mail one inbox.
-const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
-const RATE_LIMIT_MAX = 5;
-
-async function isWithinRateLimit(uid: string): Promise<boolean> {
-  const ref = getAdminDb().collection("rateLimits").doc(`verify-email_${uid}`);
-  const now = Date.now();
-
-  return getAdminDb().runTransaction(async (tx) => {
-    const snap = await tx.get(ref);
-    const data = snap.exists
-      ? (snap.data() as { windowStart: number; count: number })
-      : null;
-
-    if (!data || now - data.windowStart > RATE_LIMIT_WINDOW_MS) {
-      tx.set(ref, { windowStart: now, count: 1 });
-      return true;
-    }
-
-    if (data.count >= RATE_LIMIT_MAX) return false;
-
-    tx.update(ref, { count: data.count + 1 });
-    return true;
-  });
-}
-
-// The name is rendered into HTML, and it originates from a signup form, so it
-// must never be interpolated raw.
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-// Read the greeting name from trusted Firestore data, never from the request.
-// Customers get a users/{uid} doc at signup; sellers register before their
-// vendor document exists, so both lookups may legitimately miss — in which
-// case the email simply greets without a name.
-async function lookupDisplayName(uid: string): Promise<string | null> {
-  const db = getAdminDb();
-
-  try {
-    const userSnap = await db.collection("users").doc(uid).get();
-    const name = userSnap.exists ? userSnap.data()?.name : null;
-    if (typeof name === "string" && name.trim()) return name.trim();
-  } catch (error) {
-    console.error("send-verification-email: users lookup failed:", error);
-  }
-
-  try {
-    const vendorSnap = await db
-      .collection("vendors")
-      .where("uid", "==", uid)
-      .limit(1)
-      .get();
-    if (!vendorSnap.empty) {
-      const vendor = vendorSnap.docs[0].data();
-      for (const field of [vendor?.fullName, vendor?.businessName]) {
-        if (typeof field === "string" && field.trim()) return field.trim();
-      }
-    }
-  } catch (error) {
-    console.error("send-verification-email: vendors lookup failed:", error);
-  }
-
-  return null;
-}
-
-// Structured outcome so the caller can log/surface exactly why link
-// generation refused, instead of collapsing every failure into "null".
-type LinkFailure = {
-  stage: "project-id" | "credential" | "token" | "request" | "response";
-  httpStatus: number | null;
-  code: string | null;
-  message: string | null;
-  endpoint: string | null;
+// Safe, provider-free text for each code. The client maps codes to its own
+// wording (lib/sendVerificationEmail.ts); this is only a readable fallback.
+const PUBLIC_MESSAGE: Record<VerificationEmailCode, string> = {
+  SENT: "Verification email sent.",
+  ALREADY_VERIFIED: "Your email is already verified.",
+  NOT_CONFIGURED: "Email service is not configured.",
+  UNAUTHENTICATED: "Please sign in first.",
+  NO_EMAIL: "No email address on this account.",
+  RATE_LIMITED: "Too many verification emails requested. Please try again later.",
+  COOLDOWN: "A verification email was requested very recently. Please wait a moment.",
+  PROVIDER_THROTTLED: "Verification emails are temporarily limited for this account. Please try again later.",
+  LINK_FAILED: "Couldn't create the verification link.",
+  SEND_FAILED: "Couldn't send the verification email.",
+  INTERNAL_ERROR: "Couldn't send the verification email.",
 };
 
-type LinkResult =
-  | { ok: true; link: string }
-  | ({ ok: false } & LinkFailure);
-
-// Mints the verification link without sending Firebase's own email.
-// returnOobLink:true is what makes Identity Toolkit hand the link back to us
-// instead of mailing it, so the customer only ever receives the Resend copy.
-async function generateVerificationLink(email: string): Promise<LinkResult> {
-  let projectId: string;
-  try {
-    // The service account's OWN project_id — see getAdminProjectId() in
-    // lib/firebaseAdmin.ts. Never the client-config firebaseConfig.projectId.
-    projectId = getAdminProjectId();
-  } catch (error) {
-    return {
-      ok: false,
-      stage: "project-id",
-      httpStatus: null,
-      code: null,
-      message: error instanceof Error ? error.message : String(error),
-      endpoint: null,
-    };
-  }
-
-  // No API key in this URL — the call is authorised by the Bearer token, so
-  // the endpoint is safe to log verbatim.
-  const endpoint = `https://identitytoolkit.googleapis.com/v1/projects/${projectId}/accounts:sendOobCode`;
-
-  const credential = getAdminApp().options.credential;
-
-  if (!credential) {
-    return {
-      ok: false,
-      stage: "credential",
-      httpStatus: null,
-      code: null,
-      message:
-        "Admin app has no credential — FIREBASE_SERVICE_ACCOUNT_KEY may be missing or unparseable.",
-      endpoint,
-    };
-  }
-
-  let accessToken: string | undefined;
-  try {
-    // Never logged, never returned — only its presence is ever reported.
-    const token = await credential.getAccessToken();
-    accessToken = token?.access_token;
-  } catch (error) {
-    return {
-      ok: false,
-      stage: "token",
-      httpStatus: null,
-      code: null,
-      message: `Could not mint an access token from the service account: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-      endpoint,
-    };
-  }
-
-  if (!accessToken) {
-    return {
-      ok: false,
-      stage: "token",
-      httpStatus: null,
-      code: null,
-      message: "Service account returned an empty access token.",
-      endpoint,
-    };
-  }
-
-  const response = await fetch(endpoint, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      requestType: "VERIFY_EMAIL",
-      email,
-      returnOobLink: true,
-      continueUrl: SITE_URL,
-    }),
-  });
-
-  if (!response.ok) {
-    const rawBody = await response.text();
-    let code: string | null = null;
-    let message: string | null = null;
-
-    // Identity Toolkit returns { error: { code, message, status, errors[] } }.
-    try {
-      const parsed = JSON.parse(rawBody) as {
-        error?: { message?: unknown; status?: unknown };
-      };
-      const m = parsed.error?.message;
-      const s = parsed.error?.status;
-      message = typeof m === "string" ? m : null;
-      code = typeof s === "string" ? s : null;
-    } catch {
-      message = rawBody.slice(0, 500);
-    }
-
-    return {
-      ok: false,
-      stage: "request",
-      httpStatus: response.status,
-      code,
-      message,
-      endpoint,
-    };
-  }
-
-  const data = (await response.json()) as { oobLink?: unknown };
-
-  if (typeof data.oobLink !== "string" || !data.oobLink) {
-    return {
-      ok: false,
-      stage: "response",
-      httpStatus: response.status,
-      code: null,
-      message: "Identity Toolkit returned 200 but no oobLink field.",
-      endpoint,
-    };
-  }
-
-  return { ok: true, link: data.oobLink };
+function respond(code: VerificationEmailCode, status: number, extra: { retryAfterSec?: number } = {}) {
+  const ok = code === "SENT" || code === "ALREADY_VERIFIED";
+  const body: Record<string, unknown> = { success: ok, code };
+  if (code === "ALREADY_VERIFIED") body.alreadyVerified = true;
+  if (!ok) body.error = PUBLIC_MESSAGE[code];
+  if (typeof extra.retryAfterSec === "number") body.retryAfterSec = extra.retryAfterSec;
+  const headers: Record<string, string> = {};
+  if (typeof extra.retryAfterSec === "number") headers["Retry-After"] = String(extra.retryAfterSec);
+  return Response.json(body, { status, headers });
 }
 
-function buildHtml(name: string | null, link: string): string {
-  const greeting = name ? `Hello ${escapeHtml(name)},` : "Hello,";
+// The ONLY fields ever logged. No email address, link, OOB code, token, or
+// provider free text can reach a log line through this.
+type LogFields = {
+  uid?: string;
+  code: VerificationEmailCode;
+  httpStatus?: number;
+  stage?: LinkStage;
+  providerHttpStatus?: number | null;
+  firebaseError?: string | null;
+  resendErrorName?: string | null;
+  resendStatusCode?: number | null;
+  resendId?: string | null;
+  retryAfterSec?: number;
+  reason?: "local-auth-emulator";
+};
 
-  return `
-  <div style="margin:0;padding:0;background:#f4f5f7;">
-    <div style="max-width:560px;margin:0 auto;padding:32px 20px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#111827;">
-      <div style="background:linear-gradient(90deg,#16a34a,#2563eb);border-radius:20px;padding:28px 24px;text-align:center;">
-        <div style="font-size:28px;font-weight:700;letter-spacing:1px;color:#ffffff;">YOMICO</div>
-        <div style="margin-top:6px;font-size:13px;color:#e5f5ea;">Your trusted marketplace</div>
-      </div>
-
-      <div style="background:#ffffff;border-radius:20px;padding:32px 28px;margin-top:16px;">
-        <p style="margin:0 0 16px;font-size:17px;font-weight:600;">${greeting}</p>
-
-        <p style="margin:0 0 16px;font-size:15px;line-height:1.6;color:#374151;">
-          Welcome to YOMICO. We're glad to have you with us.
-        </p>
-
-        <p style="margin:0 0 26px;font-size:15px;line-height:1.6;color:#374151;">
-          To finish setting up your account, please confirm this email address
-          belongs to you. It keeps your account secure and lets us send you
-          order updates.
-        </p>
-
-        <div style="text-align:center;margin:0 0 26px;">
-          <a href="${link}"
-             style="display:inline-block;background:#16a34a;color:#ffffff;text-decoration:none;font-size:16px;font-weight:700;padding:15px 38px;border-radius:12px;">
-            Verify My Email
-          </a>
-        </div>
-
-        <p style="margin:0 0 8px;font-size:13px;line-height:1.6;color:#6b7280;">
-          If the button doesn't work, copy and paste this link into your browser:
-        </p>
-        <p style="margin:0 0 22px;font-size:12px;line-height:1.5;color:#2563eb;word-break:break-all;">
-          ${link}
-        </p>
-
-        <p style="margin:0;padding-top:18px;border-top:1px solid #e5e7eb;font-size:13px;line-height:1.6;color:#6b7280;">
-          If you didn't create a YOMICO account, you can safely ignore this
-          email — no account will be activated without confirming.
-        </p>
-      </div>
-
-      <div style="text-align:center;padding:22px 10px 0;font-size:12px;line-height:1.6;color:#9ca3af;">
-        <div style="font-weight:600;color:#6b7280;">YOMICO</div>
-        <div>This is an automated message, please don't reply to it.</div>
-        <div style="margin-top:6px;">© ${new Date().getFullYear()} YOMICO. All rights reserved.</div>
-      </div>
-    </div>
-  </div>`;
+function logOutcome(level: "info" | "warn" | "error", fields: LogFields) {
+  console[level]("send-verification-email", { ...fields, at: new Date().toISOString() });
 }
+
+// ---------------------------------------------------------------------------
+// Handler
+// ---------------------------------------------------------------------------
 
 export async function POST(request: Request) {
+  let uid: string | undefined;
   try {
+    const resend = getResend();
     if (!resend) {
-      console.error("send-verification-email: RESEND_API_KEY is missing");
-      return Response.json(
-        { success: false, error: "Email service is not configured." },
-        { status: 500 }
-      );
+      logOutcome("error", { code: "NOT_CONFIGURED", httpStatus: 500 });
+      return respond("NOT_CONFIGURED", 500);
     }
 
     // Identity comes only from the ID token. The recipient address is
@@ -327,120 +136,105 @@ export async function POST(request: Request) {
     const requester = await verifyRequestUser(request);
 
     if (!requester) {
-      return Response.json(
-        { success: false, error: "Please sign in first." },
-        { status: 401 }
-      );
+      return respond("UNAUTHENTICATED", 401);
     }
+    uid = requester.uid;
 
     if (!requester.email) {
-      return Response.json(
-        { success: false, error: "No email address on this account." },
-        { status: 400 }
-      );
+      logOutcome("warn", { uid, code: "NO_EMAIL", httpStatus: 400 });
+      return respond("NO_EMAIL", 400);
     }
 
     // Already done — treat as success so callers stay simple, but send nothing.
     if (requester.emailVerified) {
-      return Response.json({ success: true, alreadyVerified: true });
+      return respond("ALREADY_VERIFIED", 200);
     }
 
-    if (!(await isWithinRateLimit(requester.uid))) {
-      return Response.json(
-        {
-          success: false,
-          error:
-            "Too many verification emails requested. Please wait a few minutes and try again.",
-        },
-        { status: 429 }
-      );
+    // Admission BEFORE any provider is contacted.
+    const admission = await admitAttempt(uid);
+    if (!admission.admitted) {
+      logOutcome("warn", { uid, code: admission.code, httpStatus: 429, retryAfterSec: admission.retryAfterSec });
+      return respond(admission.code, 429, { retryAfterSec: admission.retryAfterSec });
     }
-
-    // In development only, surface the real failure reason so the cause is
-    // visible without digging through the server console. Production keeps
-    // the opaque message either way.
-    const isDev = process.env.NODE_ENV !== "production";
 
     const linkResult = await generateVerificationLink(requester.email);
 
     if (!linkResult.ok) {
-      // Always log the full diagnostic server-side. Contains no secrets: the
-      // access token and service-account key are never included, the project
-      // ID isn't a secret (it's already public in the client Firebase
-      // config), and the endpoint carries no API key (it is
-      // Bearer-authorised).
-      console.error("send-verification-email: link generation failed", {
-        stage: linkResult.stage,
-        httpStatus: linkResult.httpStatus,
-        firebaseCode: linkResult.code,
-        firebaseMessage: linkResult.message,
-        endpoint: linkResult.endpoint,
-        continueUrl: SITE_URL,
-      });
+      if (linkResult.throttled) {
+        const retryAfterSec = await recordProviderThrottle(uid);
+        logOutcome("warn", {
+          uid,
+          code: "PROVIDER_THROTTLED",
+          httpStatus: 429,
+          stage: linkResult.stage,
+          providerHttpStatus: linkResult.providerHttpStatus,
+          firebaseError: linkResult.firebaseError,
+          retryAfterSec,
+        });
+        return respond("PROVIDER_THROTTLED", 429, { retryAfterSec });
+      }
 
-      return Response.json(
-        {
-          success: false,
-          error: isDev
-            ? `[${linkResult.stage}${
-                linkResult.httpStatus ? " " + linkResult.httpStatus : ""
-              }] ${linkResult.message ?? "Couldn't create the verification link."}`
-            : "Couldn't create the verification link.",
-          ...(isDev
-            ? {
-                debug: {
-                  stage: linkResult.stage,
-                  httpStatus: linkResult.httpStatus,
-                  firebaseCode: linkResult.code,
-                  firebaseMessage: linkResult.message,
-                  endpoint: linkResult.endpoint,
-                  continueUrl: SITE_URL,
-                },
-              }
-            : {}),
-        },
-        { status: 502 }
-      );
+      logOutcome("error", {
+        uid,
+        code: "LINK_FAILED",
+        httpStatus: 502,
+        stage: linkResult.stage,
+        providerHttpStatus: linkResult.providerHttpStatus,
+        firebaseError: linkResult.firebaseError,
+      });
+      return respond("LINK_FAILED", 502);
     }
 
-    const link = linkResult.link;
-    const name = await lookupDisplayName(requester.uid);
+    // H1: the Resend boundary. In local Auth-emulator mode the link belongs to
+    // the emulator and the account is a local test account — real mail from
+    // the production sender must never go out. The link is discarded here.
+    if (isLocalAuthEmulatorMode()) {
+      logOutcome("warn", { uid, code: "NOT_CONFIGURED", httpStatus: 500, reason: "local-auth-emulator" });
+      return respond("NOT_CONFIGURED", 500);
+    }
 
-    const { error: resendError } = await resend.emails.send({
+    const name = await lookupDisplayName(uid);
+
+    const { data, error: resendError } = await resend.emails.send({
       from: FROM,
       to: requester.email,
       subject: SUBJECT,
-      html: buildHtml(name, link),
+      html: buildHtml(name, linkResult.link),
     });
 
     if (resendError) {
       // Resend resolves with an { error } object rather than throwing, so
-      // this must be checked explicitly — no secrets in this error shape.
-      console.error("send-verification-email: Resend send failed", {
-        name: resendError.name,
-        statusCode: resendError.statusCode,
+      // this must be checked explicitly. Only its name and status code are
+      // logged — its message is free text that may echo the recipient.
+      logOutcome("error", {
+        uid,
+        code: "SEND_FAILED",
+        httpStatus: 502,
+        resendErrorName: safeIdentifier(resendError.name, /^[a-z_]{1,64}$/),
+        resendStatusCode: typeof resendError.statusCode === "number" ? resendError.statusCode : null,
       });
-
-      return Response.json(
-        {
-          success: false,
-          error: isDev
-            ? `[${resendError.name}${
-                resendError.statusCode ? " " + resendError.statusCode : ""
-              }] ${resendError.message}`
-            : "Couldn't send the verification email.",
-        },
-        { status: 502 }
-      );
+      return respond("SEND_FAILED", 502);
     }
 
-    return Response.json({ success: true });
+    // Accepted by Resend — NOT proof of delivery. The Resend message id lets
+    // a support case be matched to its delivery events in the Resend
+    // dashboard without logging the address.
+    logOutcome("info", {
+      uid,
+      code: "SENT",
+      httpStatus: 200,
+      resendId: safeIdentifier((data as { id?: unknown } | null)?.id, /^[A-Za-z0-9-]{1,100}$/),
+    });
+    return respond("SENT", 200);
   } catch (error) {
     // Never surface the provider error, the link, or admin details.
-    console.error("send-verification-email: unexpected failure:", error);
-    return Response.json(
-      { success: false, error: "Couldn't send the verification email." },
-      { status: 500 }
-    );
+    console.error("send-verification-email", {
+      uid,
+      code: "INTERNAL_ERROR",
+      httpStatus: 500,
+      errorName: error instanceof Error ? error.name : "unknown",
+      at: new Date().toISOString(),
+    });
+    return respond("INTERNAL_ERROR", 500);
   }
 }

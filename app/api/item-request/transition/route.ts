@@ -1,4 +1,5 @@
 import { verifyRequestUser } from "@/lib/serverAuth";
+import { EMAIL_NOT_VERIFIED_CODE, isSellerEmailVerified, SELLER_EMAIL_NOT_VERIFIED_MESSAGE } from "@/lib/sellerEmailVerification";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { isWithinRateLimit } from "@/lib/rateLimit";
 import { FieldValue, Timestamp } from "firebase-admin/firestore";
@@ -60,7 +61,7 @@ type TransitionOutcome =
       creditedAmount: number; // >0 only when a refund was just credited
       userEmail: string | null;
     }
-  | { kind: "error"; status: number; error: string };
+  | { kind: "error"; status: number; error: string; code?: string };
 
 export async function POST(request: Request) {
   try {
@@ -203,6 +204,11 @@ export async function POST(request: Request) {
       // Only an admin-Approved seller may progress a return or replacement —
       // read from the vendor record by the verified uid, never the request.
       if (!isAdmin) {
+        // Seller branch only: a seller needs a server-verified email
+        // (lib/sellerEmailVerification.ts). Admins are unaffected.
+        if (!isSellerEmailVerified(requester)) {
+          return { kind: "error", status: 403, error: SELLER_EMAIL_NOT_VERIFIED_MESSAGE, code: EMAIL_NOT_VERIFIED_CODE };
+        }
         const vendorSnap = await tx.get(
           db.collection("vendors").where("uid", "==", requester.uid).limit(1)
         );
@@ -509,7 +515,10 @@ export async function POST(request: Request) {
     });
 
     if (outcome.kind === "error") {
-      return Response.json({ error: outcome.error }, { status: outcome.status });
+      return Response.json(
+        outcome.code ? { error: outcome.error, code: outcome.code } : { error: outcome.error },
+        { status: outcome.status }
+      );
     }
 
     // ---- post-commit, best-effort ----

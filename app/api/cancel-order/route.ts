@@ -1,5 +1,6 @@
 import { sendOrderStatusEmail } from "@/lib/orderStatusEmail";
 import { verifyRequestUser, type VerifiedUser } from "@/lib/serverAuth";
+import { EMAIL_NOT_VERIFIED_CODE, isSellerEmailVerified, SELLER_EMAIL_NOT_VERIFIED_MESSAGE } from "@/lib/sellerEmailVerification";
 import { shouldReverseEarnedPoints } from "@/lib/rewardCredit";
 import {
   flooredSalesDecrement,
@@ -137,7 +138,7 @@ const COLLECTED_JOB_STATUSES = new Set(["InProgress", "Delivered", "DeliveryFail
 
 type AuthzResult =
   | { ok: true; role: "customer" | "vendor" | "admin" }
-  | { ok: false; status: number; error: string };
+  | { ok: false; status: number; error: string; code?: string };
 
 // Mirrors the orders update rule's own branches, server-side. The customer
 // boundary stays deliberately narrower than the vendor's, exactly as today:
@@ -158,6 +159,11 @@ function authorize(order: OrderRecord, requester: VerifiedUser): AuthzResult {
   }
 
   if (vendorIds.includes(requester.uid)) {
+    // Seller branch only: a seller needs a server-verified email
+    // (lib/sellerEmailVerification.ts). Customers and admins are unaffected.
+    if (!isSellerEmailVerified(requester)) {
+      return { ok: false, status: 403, error: SELLER_EMAIL_NOT_VERIFIED_MESSAGE, code: EMAIL_NOT_VERIFIED_CODE };
+    }
     if (!CANCELLABLE_STATUSES.includes(status)) {
       return {
         ok: false,
@@ -202,7 +208,7 @@ type InventoryRestoreEntry =
 // be retried by Firestore, so every attempt must produce its own complete
 // result instead of mutating shared state a retry could leave stale.
 type CancelOutcome =
-  | { kind: "error"; status: number; error: string }
+  | { kind: "error"; status: number; error: string; code?: string }
   | { kind: "already" }
   | {
       kind: "cancelled";
@@ -272,7 +278,7 @@ export async function POST(request: Request) {
 
         const authz = authorize(order, requester);
         if (!authz.ok) {
-          return { kind: "error", status: authz.status, error: authz.error };
+          return { kind: "error", status: authz.status, error: authz.error, ...(authz.code ? { code: authz.code } : {}) };
         }
 
         // ---- seller & per-item guards (reads only) ----
@@ -865,7 +871,10 @@ export async function POST(request: Request) {
     );
 
     if (outcome.kind === "error") {
-      return Response.json({ error: outcome.error }, { status: outcome.status });
+      return Response.json(
+        outcome.code ? { error: outcome.error, code: outcome.code } : { error: outcome.error },
+        { status: outcome.status }
+      );
     }
 
     if (outcome.kind === "already") {
