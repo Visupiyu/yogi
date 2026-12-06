@@ -125,6 +125,37 @@ async function seed() {
     !/example\.com|cust_|seller_|q_legacy|q_mobile|Ann|Owner Name|9000000000|shop@upi|PCT1|admin_uid/.test(text));
 }
 
+// ---------------- dry run: incomplete or refused scans never report success ----------------
+{
+  await seed();
+  for (let i = 0; i < 5; i++) await db.collection("reviews").doc(`rx${i}`).set({ productId: "p1", rating: 3, customerEmail: SECRET_EMAIL });
+  const before = await snapshot();
+  const res = await T.runCleanup(db, opts({ collections: ["reviews"], maxDocs: 3 }), ops);
+  record("D4 a dry run that stops at --max-docs is NOT a success (refused-preflight / max-docs-reached); nothing written",
+    !res.ok && res.mode === "dry-run" && res.status === "refused-preflight" && res.stopCode === "max-docs-reached" &&
+      res.collections.reviews?.truncated === true && res.collections.reviews?.scanned === 3 && (await snapshot()) === before,
+    JSON.stringify({ ok: res.ok, status: res.status, stopCode: res.stopCode }));
+
+  // Exactly --max-docs documents: the scan is complete, in both modes.
+  await seed(); // reviews: r1, r2
+  for (let i = 0; i < 3; i++) await db.collection("reviews").doc(`rx${i}`).set({ productId: "p1", rating: 3, customerEmail: SECRET_EMAIL });
+  const dryExact = await T.runCleanup(db, opts({ collections: ["reviews"], maxDocs: 5 }), ops);
+  const applyExact = await T.runCleanup(db, opts({ collections: ["reviews"], maxDocs: 5, apply: true }), ops);
+  record("D5 exactly --max-docs documents: not truncated; dry run ok/complete and apply ok/complete (5 changed)",
+    dryExact.ok && dryExact.status === "complete" && dryExact.collections.reviews?.truncated === false && dryExact.collections.reviews?.scanned === 5 &&
+      applyExact.ok && applyExact.status === "complete" && applyExact.collections.reviews?.truncated === false && applyExact.collections.reviews?.changed === 5,
+    JSON.stringify({ dry: [dryExact.ok, dryExact.status, dryExact.stopCode], apply: [applyExact.ok, applyExact.status, applyExact.stopCode] }));
+
+  await seed();
+  await db.collection("reviews").doc("noProduct").set({ rating: 3, customerEmail: SECRET_EMAIL });
+  const before3 = await snapshot();
+  const refused = await T.runCleanup(db, opts({ collections: ["reviews"] }), ops);
+  record("D6 a dry run with a refused document reports refused-preflight / preflight-refusal (never 'complete' with no stopCode); nothing written",
+    !refused.ok && refused.mode === "dry-run" && refused.status === "refused-preflight" && refused.stopCode === "preflight-refusal" &&
+      refused.collections.reviews?.refusedReasons["missing-product"] === 1 && (await snapshot()) === before3,
+    JSON.stringify({ ok: refused.ok, status: refused.status, stopCode: refused.stopCode }));
+}
+
 // ---------------- apply ----------------
 {
   await seed();

@@ -35,7 +35,8 @@
  *   - --apply first runs a complete preflight over every selected collection;
  *     ANY refusal (unexpected field, unexpected settings document, ambiguous
  *     ownership, conflicting companion value, malformed value) stops the run
- *     before a single write.
+ *     before a single write. A dry run reports the SAME verdict: a refused
+ *     document or a scan cut off at --max-docs is never reported as success.
  *   - Idempotent: a re-run finds nothing to do. A partial failure stops the
  *     run; re-running continues safely.
  *   - Output and the audit entry hold COUNTS and FIELD NAMES only — no
@@ -358,16 +359,16 @@ export async function runCleanup(db: Firestore, opts: RunOptions, ops: FieldOps,
   }
   const anyRefused = Object.values(result.collections).some((r) => r!.refused > 0);
   const anyTruncated = Object.values(result.collections).some((r) => r!.truncated);
-  if (!opts.apply) {
-    result.ok = !anyRefused;
-    return result;
-  }
+  // The same preflight verdict in BOTH modes: a dry run that refused a
+  // document or stopped at --max-docs did not inspect (or cannot clean) every
+  // document, so it must not report success.
   if (anyRefused || anyTruncated) {
     result.ok = false;
     result.status = "refused-preflight";
     result.stopCode = anyRefused ? "preflight-refusal" : "max-docs-reached";
     return result; // NOTHING written
   }
+  if (!opts.apply) return result; // complete, clean dry run
 
   // ---- Pass 2: apply, one transaction per document, re-validated. ----
   if (hooks.afterPreflight) await hooks.afterPreflight();
