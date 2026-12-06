@@ -7,7 +7,11 @@ import {
 } from "firebase/auth";
 import { useRouter } from "next/navigation";
 import { auth } from "@/lib/firebase";
-import { sendVerificationEmail } from "@/lib/sendVerificationEmail";
+import {
+  ADMIN_VERIFY_PENDING_MESSAGE,
+  gateUnverifiedAdmin,
+  signOutSafely,
+} from "@/lib/adminLoginGate";
 import Image from "next/image";
 import Link from "next/link";
 import { ADMIN_EMAIL } from "@/lib/adminConfig";
@@ -35,22 +39,14 @@ const userEmail = (result.user.email || "").toLowerCase();
 if (!result.user.emailVerified) {
   // Granted admins must already be verified (the grant requires it), so only
   // the owner account can reach this branch as a would-be admin; anyone else
-  // gets the same answer as any non-admin.
-  if (userEmail !== ADMIN_EMAIL) {
-    await signOut(auth);
-    alert("Not Admin Account");
-    return;
-  }
-  // Same branded server-side email as signup — sent while still signed in,
-  // since the endpoint authenticates with this user's ID token.
-  await sendVerificationEmail(result.user);
-  await signOut(auth);
-  alert(
-    "This admin account's email isn't verified yet, which the security rules now require for admin access. " +
-      "We just sent a verification link to " +
-      userEmail +
-      " — open it, then log in again here."
-  );
+  // gets the same answer as any non-admin. Always signed out, and no
+  // verification email is sent automatically (lib/adminLoginGate.ts).
+  const { outcome } = await gateUnverifiedAdmin({
+    email: userEmail,
+    ownerEmail: ADMIN_EMAIL,
+    signOut: () => signOut(auth),
+  });
+  alert(outcome === "VERIFY_PENDING" ? ADMIN_VERIFY_PENDING_MESSAGE : "Not Admin Account");
   return;
 }
 
@@ -89,7 +85,9 @@ alert("Admin Login Successful");
 router.push("/admin");
 
     } catch (error: any) {
-      if (error.code === "auth/invalid-credential") {
+      // A failure after sign-in must not leave a half-checked session behind.
+      await signOutSafely(() => signOut(auth));
+      if (error?.code === "auth/invalid-credential") {
         alert("Invalid email or password");
       } else {
         alert("Login failed. Please check your credentials and try again.");

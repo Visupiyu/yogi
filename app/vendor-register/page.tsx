@@ -28,7 +28,12 @@ import {
 import { auth, db, storage } from "@/lib/firebase";
 import { vendorKycPath } from "@/lib/storagePaths";
 import { publicProfileFromVendor } from "@/lib/sellerPublicProfile";
-import { sendVerificationEmail } from "@/lib/sendVerificationEmail";
+import { requestVerificationEmail } from "@/lib/sendVerificationEmail";
+
+// How long registration waits, at the very end, for the verification-email
+// request started right after account creation. It runs during the KYC
+// uploads, so normally it has finished long before this point.
+const VERIFICATION_SEND_TIMEOUT_MS = 20_000;
 
 const citiesByState = {
   Gujarat: ["Ahmedabad", "Surat", "Vadodara", "Rajkot"],
@@ -348,6 +353,11 @@ export default function VendorRegisterPage() {
       return;
     }
 
+    // Set once the Firebase Auth account exists, so a later failure (a KYC
+    // upload or a record write) is reported as an INCOMPLETE registration
+    // instead of a generic error, and the half-created session is closed.
+    let accountCreated = false;
+
     try {
       setLoading(true);
 
@@ -357,21 +367,9 @@ export default function VendorRegisterPage() {
           formData.email.trim().toLowerCase(),
           formData.password.trim()
         );
+      accountCreated = true;
 
       const uid = userCredential.user.uid;
-
-      // Branded YOMICO verification email via the server (Resend) instead of
-      // Firebase's default, so sellers get the same mail customers do and
-      // only one email is ever sent.
-      //
-      // Best-effort — seller login enforces this later (blocking, since
-      // it's a business account), but don't let a flaky email send abort
-      // the whole registration. Kept in this position deliberately: the
-      // vendor document doesn't exist yet at this point (KYC uploads run
-      // below), so the server simply greets without a name.
-      sendVerificationEmail(userCredential.user).catch((err) =>
-        console.error("Failed to send seller verification email:", err)
-      );
 
       const gstDocUrl = await uploadKyc(
         uid,
@@ -493,6 +491,23 @@ export default function VendorRegisterPage() {
         publicProfileFromVendor(formData, { uid, status: "Pending", rating: 0, createdAt: serverTimestamp() })
       );
 
+      // Branded YOMICO verification email via the server (Resend) instead of
+      // Firebase's default, so sellers get the same mail customers do and
+      // only one email is ever sent.
+      //
+      // Started only AFTER the KYC uploads and both seller records have been
+      // written: a registration that fails part-way must not leave behind a
+      // working verification link for an account that has no seller record
+      // (the seller would verify, then be refused at login with no record).
+      // It runs alongside the admin notification below; its result is
+      // awaited just before sign-out, so the seller can be told honestly
+      // whether the email went out. requestVerificationEmail() never throws,
+      // so this can't fail the registration. The server greets the seller by
+      // the name in the vendors record written above.
+      const verificationSend = requestVerificationEmail(userCredential.user, {
+        timeoutMs: VERIFICATION_SEND_TIMEOUT_MS,
+      });
+
       // Moved server-side: writing this from the browser required
       // firestore.rules to let any signed-in client create role:"admin"
       // notifications. The route re-reads the vendor application and composes
@@ -513,10 +528,16 @@ export default function VendorRegisterPage() {
         console.error("Admin notification failed:", notifyError);
       }
 
+      // Settled before sign-out (the request needs this session's token,
+      // and the outcome decides what the seller is told).
+      const verification = await verificationSend;
+
       await signOut(auth);
 
       alert(
-        "Vendor Registration Submitted.\n\nYour account is awaiting YOMICO admin approval."
+        verification.ok
+          ? "Vendor Registration Submitted.\n\nYour account is awaiting YOMICO admin approval.\n\nWe've sent a verification link to your email address. Please open it before logging in (check your spam or junk folder too)."
+          : "Vendor Registration Submitted.\n\nYour account is awaiting YOMICO admin approval.\n\nWe couldn't confirm that your verification email was sent. You can request a new one from the seller login page."
       );
 
       window.location.replace(
@@ -534,6 +555,18 @@ export default function VendorRegisterPage() {
       ) {
         alert(
           "This email is already registered."
+        );
+      } else if (accountCreated) {
+        // The sign-in account exists but the seller records were not all
+        // written, so no verification email was sent. Never leave this
+        // half-created session signed in. Nothing is deleted automatically.
+        try {
+          await signOut(auth);
+        } catch {
+          // The message below still applies.
+        }
+        alert(
+          "Your seller registration could not be completed (your documents or details were not fully saved).\n\nNo verification email was sent. Please contact YOMICO support with the email address you used so we can help you finish registering."
         );
       } else {
         alert(
