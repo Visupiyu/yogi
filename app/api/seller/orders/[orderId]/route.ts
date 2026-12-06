@@ -1,4 +1,5 @@
 import { verifyRequestUser } from "@/lib/serverAuth";
+import { sellerEmailNotVerified } from "@/lib/sellerEmailVerification";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { isWithinRateLimit } from "@/lib/rateLimit";
 import { loadSellerOrderDetail } from "@/lib/sellerOrders/sellerOrderViewServer";
@@ -21,6 +22,9 @@ export async function GET(request: Request, ctx: { params: Promise<{ orderId: st
   try {
     const requester = await verifyRequestUser(request);
     if (!requester) return Response.json({ error: "Please sign in." }, { status: 401 });
+    // Seller routes require a server-verified email (lib/sellerEmailVerification.ts).
+    const unverified = sellerEmailNotVerified(requester);
+    if (unverified) return unverified;
     if (!(await isWithinRateLimit("seller-order-view", requester.uid, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_MS))) {
       return Response.json({ error: "Too many requests. Please try again shortly." }, { status: 429 });
     }

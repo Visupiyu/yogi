@@ -1,4 +1,5 @@
 import { verifyRequestUser } from "@/lib/serverAuth";
+import { sellerEmailNotVerified } from "@/lib/sellerEmailVerification";
 import { isWithinRateLimit } from "@/lib/rateLimit";
 import { getAdminBucket, getAdminDb } from "@/lib/firebaseAdmin";
 import { validateResubmission } from "@/lib/sellerKyc";
@@ -28,6 +29,9 @@ export async function GET(request: Request) {
   try {
     const requester = await verifyRequestUser(request);
     if (!requester) return bad("Please sign in.", 401);
+    // Seller routes require a server-verified email (lib/sellerEmailVerification.ts).
+    const unverified = sellerEmailNotVerified(requester);
+    if (unverified) return unverified;
     const lookup = await findSellerVendor(getAdminDb(), requester.uid);
     if (lookup.kind === "none") return bad("Seller account not found.", 404);
     if (lookup.kind === "duplicate") return bad("Your seller account needs attention. Please contact support.", 409);
@@ -42,6 +46,9 @@ export async function POST(request: Request) {
   try {
     const requester = await verifyRequestUser(request);
     if (!requester) return bad("Please sign in.", 401);
+    // Seller routes require a server-verified email (lib/sellerEmailVerification.ts).
+    const unverified = sellerEmailNotVerified(requester);
+    if (unverified) return unverified;
     if (!(await isWithinRateLimit("seller-kyc-resubmit", requester.uid, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_MS))) {
       return bad("Too many requests. Please try again shortly.", 429);
     }

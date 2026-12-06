@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { logAIError } from "@/lib/ai/client";
 import { generateProductContent } from "@/lib/ai/seller/contentGenerator";
 import { verifyRequestUser } from "@/lib/serverAuth";
+import { sellerEmailNotVerified } from "@/lib/sellerEmailVerification";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { findSellerVendor } from "@/lib/sellerBusinessServer";
 
@@ -55,6 +56,9 @@ export async function POST(request: Request) {
         { status: 401 }
       );
     }
+    // Seller routes require a server-verified email (lib/sellerEmailVerification.ts).
+    const unverified = sellerEmailNotVerified(user);
+    if (unverified) return unverified;
 
     if (!(await isWithinSellerAssistantRateLimit(user.uid))) {
       return NextResponse.json(

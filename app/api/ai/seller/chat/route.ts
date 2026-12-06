@@ -3,6 +3,7 @@ import { chatWithTools, type ChatTurn, logAIError } from "@/lib/ai/client";
 import { sellerTools } from "@/lib/ai/tools/sellerTools";
 import { buildToolRegistry } from "@/lib/ai/tools/types";
 import { verifyRequestUser } from "@/lib/serverAuth";
+import { sellerEmailNotVerified } from "@/lib/sellerEmailVerification";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { findSellerVendor } from "@/lib/sellerBusinessServer";
 import {
@@ -39,6 +40,9 @@ export async function POST(request: Request) {
     if (!user) {
       return NextResponse.json({ error: "Please sign in to use the seller assistant." }, { status: 401 });
     }
+    // Seller routes require a server-verified email (lib/sellerEmailVerification.ts).
+    const unverified = sellerEmailNotVerified(user);
+    if (unverified) return unverified;
 
     // Every turn can fan out into multiple Gemini calls through the tool
     // loop, so an unbounded client costs real money. Auth alone was not a

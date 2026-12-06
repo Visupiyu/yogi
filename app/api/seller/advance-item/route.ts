@@ -1,4 +1,5 @@
 import { verifyRequestUser } from "@/lib/serverAuth";
+import { sellerEmailNotVerified } from "@/lib/sellerEmailVerification";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { advanceSellerItem, notifyAfterAdvance } from "@/lib/sellerFulfilmentServer";
 
@@ -70,6 +71,9 @@ export async function POST(request: Request) {
     if (!requester) {
       return Response.json({ error: "Please sign in." }, { status: 401 });
     }
+    // Seller routes require a server-verified email (lib/sellerEmailVerification.ts).
+    const unverified = sellerEmailNotVerified(requester);
+    if (unverified) return unverified;
 
     if (!(await isWithinRateLimit(requester.uid))) {
       return Response.json(

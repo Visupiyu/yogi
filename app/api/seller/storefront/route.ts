@@ -1,4 +1,5 @@
 import { verifyRequestUser } from "@/lib/serverAuth";
+import { sellerEmailNotVerified } from "@/lib/sellerEmailVerification";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { isWithinRateLimit } from "@/lib/rateLimit";
 import { Timestamp } from "firebase-admin/firestore";
@@ -35,6 +36,9 @@ function bad(error: string, status = 400) {
 async function authorize(request: Request) {
   const requester = await verifyRequestUser(request);
   if (!requester) return { error: bad("Please sign in.", 401) } as const;
+  // Seller routes require a server-verified email (lib/sellerEmailVerification.ts).
+  const unverified = sellerEmailNotVerified(requester);
+  if (unverified) return { error: unverified } as const;
   if (!(await isWithinRateLimit("seller-storefront", requester.uid, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_MS))) {
     return { error: bad("Too many requests. Please try again shortly.", 429) } as const;
   }

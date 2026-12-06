@@ -1,4 +1,5 @@
 import { verifyRequestUser } from "@/lib/serverAuth";
+import { sellerEmailNotVerified } from "@/lib/sellerEmailVerification";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { isWithinRateLimit } from "@/lib/rateLimit";
 import { findSellerVendor } from "@/lib/sellerBusinessServer";
@@ -32,6 +33,9 @@ export async function POST(request: Request) {
   try {
     const user = await verifyRequestUser(request);
     if (!user) return Response.json({ error: "Please sign in to use the AI Listing Assistant." }, { status: 401 });
+    // Seller routes require a server-verified email (lib/sellerEmailVerification.ts).
+    const unverified = sellerEmailNotVerified(user);
+    if (unverified) return unverified;
 
     if (!(await isWithinRateLimit("ai-listing-assistant", user.uid, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_MS))) {
       return Response.json({ error: "You've used the assistant a lot in a short time. Please wait a few minutes and try again." }, { status: 429 });
