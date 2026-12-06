@@ -31,7 +31,7 @@ function record(name: string, ok: boolean, detail = "") {
 }
 
 const ALL = ["productQuestions", "reviews", "settings", "vendors_public", "products", "productQuestionsPrivate", "productPrivate",
-  "productModerationPrivate", "reviewsPrivate", "adminSettings", "audit_logs", "orders", "users", "vendors"];
+  "productModerationPrivate", "reviewsPrivate", "adminSettings", "vendorPublicSuppressions", "audit_logs", "orders", "users", "vendors"];
 async function clearAll() { for (const c of ALL) await db.recursiveDelete(db.collection(c)); }
 async function snapshot(collections = ALL) {
   const out: Record<string, Record<string, unknown>> = {};
@@ -57,9 +57,10 @@ async function seed() {
   await db.collection("reviews").doc("r2").set({ productId: "p1", rating: 5, review: "Nice", customerName: "Ben", userEmail: "ben.private@example.com", userId: "cust_ben", orderId: "o2" });
   // settings
   await db.collection("settings").doc("global").set({ freeShippingThreshold: 499, standardShippingCharge: 49, deliveryCost: 60, upiEnabled: true, upiVpa: "shop@upi", upiPayeeName: "YOMICO", commissionEnabled: false, commissionRate: 0.05, updatedBy: "admin.private@example.com" });
-  // vendors_public: legacy personal fields + one suppressed profile (kept fields)
+  // vendors_public: legacy personal fields + one profile suppressed by an older
+  // build (status Blocked, metadata still public -> moved to vendorPublicSuppressions)
   await db.collection("vendors_public").doc("seller_1").set({ uid: "seller_1", businessName: "Shop One", status: "Approved", city: "Pune", state: "MH", rating: 4.5, storeLogo: "", storeBanner: "", fullName: "Owner Name", email: SECRET_EMAIL, businessPhone: "9000000000", businessType: "Retail", totalOrders: 5, totalRevenue: 1000, totalSales: 7 });
-  await db.collection("vendors_public").doc("seller_2").set({ uid: "seller_2", businessName: "Shop Two", status: "Suppressed", statusBeforeSuppression: "Approved", suppressedReason: "x", suppressedBy: "op" });
+  await db.collection("vendors_public").doc("seller_2").set({ uid: "seller_2", businessName: "Shop Two", status: "Blocked", statusBeforeSuppression: "Approved", suppressedReason: "x", suppressedBy: "op" });
   // products
   await db.collection("products").doc("p1").set({ title: "Bottle", vendorId: "seller_1", vendorName: "Shop One", sellingPrice: 599, stock: 3, sales: 9, sku: "SKU1", productNumber: "PCT1", costPrice: 300, moderatedBy: "admin_uid", approved: true, active: true });
   await db.collection("products").doc("p2").set({ title: "Pen", vendorId: "seller_2", sellingPrice: 50, stock: 1 });
@@ -117,7 +118,8 @@ async function seed() {
   record("D2 dry run reports counts and field names only",
     res.ok && res.mode === "dry-run" && c.productQuestions?.wouldChange === 3 && c.productQuestions?.clean === 0 &&
       c.productQuestions?.fieldCounts["(seller-index-only)"] === 1 &&
-      c.reviews?.wouldChange === 2 && c.settings?.wouldChange === 1 && c.vendors_public?.wouldChange === 1 && c.vendors_public?.clean === 1 &&
+      c.reviews?.wouldChange === 2 && c.settings?.wouldChange === 1 && c.vendors_public?.wouldChange === 2 && c.vendors_public?.clean === 0 &&
+      c.vendors_public?.fieldCounts.suppressedBy === 1 && c.vendors_public?.fieldCounts.email === 1 &&
       c.products?.wouldChange === 1 && c.products?.clean === 1 && c.reviews?.fieldCounts.customerEmail === 1 && c.reviews?.fieldCounts.userEmail === 1,
     JSON.stringify(Object.fromEntries(Object.entries(c).map(([k, v]) => [k, v?.wouldChange]))));
   const text = JSON.stringify(res);
@@ -209,11 +211,14 @@ async function seed() {
 
   const v1 = await get("vendors_public", "seller_1");
   const v2 = await get("vendors_public", "seller_2");
-  record("A5 vendors_public: exactly the H1 allow-list remains on a legacy profile; suppression fields on a suppressed profile untouched; no document deleted",
+  const s2 = await get("vendorPublicSuppressions", "seller_2");
+  record("A5 vendors_public: exactly the H1 allow-list remains on a legacy profile; a suppressed profile keeps status Blocked and its metadata MOVES (values unchanged) to vendorPublicSuppressions; no document deleted",
     JSON.stringify(Object.keys(v1).sort()) === JSON.stringify(["businessName", "city", "rating", "state", "status", "storeBanner", "storeLogo", "uid"]) &&
-      v1.businessName === "Shop One" && v2.suppressedReason === "x" && v2.statusBeforeSuppression === "Approved" &&
-      (await db.collection("vendors_public").get()).size === 2,
-    JSON.stringify(Object.keys(v1).sort()));
+      v1.businessName === "Shop One" &&
+      JSON.stringify(Object.keys(v2).sort()) === JSON.stringify(["businessName", "status", "uid"]) && v2.status === "Blocked" && v2.businessName === "Shop Two" &&
+      s2?.statusBeforeSuppression === "Approved" && s2?.suppressedReason === "x" && s2?.suppressedBy === "op" &&
+      (await db.collection("vendors_public").get()).size === 2 && !(await db.collection("vendorPublicSuppressions").doc("seller_1").get()).exists,
+    JSON.stringify({ v1: Object.keys(v1).sort(), v2: Object.keys(v2).sort(), s2 }));
 
   const p1 = await get("products", "p1");
   record("A6 products: costPrice -> productPrivate (with seller), moderatedBy -> productModerationPrivate; vendorId, stock, sales, sku, productNumber untouched",
@@ -453,6 +458,75 @@ async function seed() {
     app7.ok && app7.collections.productQuestions?.changed === 1 && c7.vendorId === "seller_1" && c7.productId === "p1" && c7.userId === "cust_ann" &&
       c7.createdAt?.toMillis?.() === ASKED.getTime() && JSON.stringify(await get("productQuestions", "q1")) === q7Before,
     JSON.stringify({ ok: app7.ok, reasons: app7.collections.productQuestions?.refusedReasons, keys: Object.keys(c7 || {}).sort() }));
+}
+
+// ---------------- vendors_public suppression metadata -> vendorPublicSuppressions ----------------
+{
+  const AT = new Date("2026-02-01T10:00:00Z");
+  const META = { statusBeforeSuppression: "Approved", suppressedReason: "orphan public profile — no seller record", suppressedAt: AT, suppressedBy: "operator:secret-op" };
+  async function seedV(profile: Record<string, unknown>, record?: Record<string, unknown>) {
+    await clearAll();
+    await db.collection("vendors_public").doc("vS").set({ uid: "vS", businessName: "Hidden Shop", city: "Pune", rating: 0, ...profile });
+    if (record) await db.collection("vendorPublicSuppressions").doc("vS").set(record);
+  }
+  const vOpts = (over = {}) => opts({ collections: ["vendors_public"], ...over });
+
+  // V1 full metadata moves, values unchanged; only the four fields leave the profile.
+  await seedV({ status: "Blocked", ...META });
+  const pubBefore = await get("vendors_public", "vS");
+  const dry1 = await T.runCleanup(db, vOpts(), ops);
+  const run1 = await T.runCleanup(db, vOpts({ apply: true }), ops);
+  const pub1 = await get("vendors_public", "vS");
+  const rec1 = await get("vendorPublicSuppressions", "vS");
+  record("V1 suppression metadata moves (values unchanged, timestamp included) to admin-only vendorPublicSuppressions; the public profile keeps status Blocked and every other field; no operator id or reason left public",
+    dry1.ok && dry1.collections.vendors_public?.wouldChange === 1 && run1.ok && run1.collections.vendors_public?.changed === 1 &&
+      JSON.stringify(Object.keys(pub1).sort()) === JSON.stringify(["businessName", "city", "rating", "status", "uid"]) && pub1.status === "Blocked" &&
+      ["uid", "businessName", "city", "rating", "status"].every((k) => JSON.stringify(pub1[k]) === JSON.stringify(pubBefore[k])) &&
+      rec1?.statusBeforeSuppression === "Approved" && rec1?.suppressedReason === META.suppressedReason && rec1?.suppressedBy === "operator:secret-op" &&
+      rec1?.suppressedAt?.toMillis?.() === AT.getTime() && !/secret-op|orphan public profile/.test(JSON.stringify(pub1)),
+    JSON.stringify({ pub: Object.keys(pub1).sort(), rec: Object.keys(rec1 || {}).sort() }));
+
+  // V2 inconsistent metadata (not Blocked, or no prior status) is refused; nothing written.
+  const v2Cases: [string, Record<string, unknown>][] = [
+    ["Approved profile carrying suppression metadata", { status: "Approved", ...META }],
+    ["Blocked profile without statusBeforeSuppression", { status: "Blocked", suppressedReason: "x", suppressedBy: "op" }],
+  ];
+  const v2Bad: string[] = [];
+  for (const [name, profile] of v2Cases) {
+    await seedV(profile);
+    const before = await snapshot();
+    const d = await T.runCleanup(db, vOpts(), ops);
+    const a = await T.runCleanup(db, vOpts({ apply: true }), ops);
+    const ok = [d, a].every((r) => !r.ok && r.status === "refused-preflight" && r.collections.vendors_public?.refusedReasons["inconsistent-suppression"] === 1) &&
+      (await snapshot()) === before;
+    if (!ok) v2Bad.push(`${name}: ${JSON.stringify([d.collections.vendors_public?.refusedReasons, a.collections.vendors_public?.refusedReasons])}`);
+  }
+  record("V2 inconsistent suppression metadata (profile not Blocked, or no prior status) is refused in dry run and apply (inconsistent-suppression); nothing written", v2Bad.length === 0, v2Bad.join(" | "));
+
+  // V3 an existing private record with DIFFERENT values is never overwritten.
+  await seedV({ status: "Blocked", ...META }, { statusBeforeSuppression: "Approved", suppressedReason: "another reason", suppressedBy: "operator:other" });
+  const before3 = await snapshot();
+  const d3 = await T.runCleanup(db, vOpts(), ops);
+  const a3 = await T.runCleanup(db, vOpts({ apply: true }), ops);
+  record("V3 an existing vendorPublicSuppressions record with different values -> companion-conflict in dry run and apply; record and profile untouched",
+    [d3, a3].every((r) => !r.ok && r.collections.vendors_public?.refusedReasons["companion-conflict"] === 1) && (await snapshot()) === before3 &&
+      (await get("vendorPublicSuppressions", "vS")).suppressedReason === "another reason",
+    JSON.stringify([d3.collections.vendors_public?.refusedReasons, a3.collections.vendors_public?.refusedReasons]));
+
+  // V4 idempotent: a re-run after V1-style migration, and a profile suppressed by the NEW tool, are clean.
+  await seedV({ status: "Blocked", ...META });
+  await T.runCleanup(db, vOpts({ apply: true }), ops);
+  const afterFirst = await snapshot(ALL.filter((c) => c !== "audit_logs"));
+  const again = await T.runCleanup(db, vOpts({ apply: true }), ops);
+  const rerunUnchanged = (await snapshot(ALL.filter((c) => c !== "audit_logs"))) === afterFirst;
+  await seedV({ status: "Blocked" }, { ...META });
+  const newFormatBefore = await snapshot(ALL.filter((c) => c !== "audit_logs"));
+  const newFormat = await T.runCleanup(db, vOpts({ apply: true }), ops);
+  record("V4 idempotent: a re-run changes nothing, and a profile suppressed by the current tool (status only + private record) is already clean",
+    again.ok && again.collections.vendors_public?.changed === 0 && again.collections.vendors_public?.clean === 1 &&
+      (await snapshot(ALL.filter((c) => c !== "audit_logs"))) === newFormatBefore && newFormat.ok && newFormat.collections.vendors_public?.clean === 1 &&
+      newFormat.collections.vendors_public?.changed === 0 && rerunUnchanged,
+    JSON.stringify({ again: again.collections.vendors_public, newFormat: newFormat.collections.vendors_public?.clean }));
 }
 
 // ---------------- duplicate historical reviews: reconciled, every review preserved ----------------

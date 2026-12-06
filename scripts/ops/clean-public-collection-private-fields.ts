@@ -15,7 +15,11 @@
  *   settings          only settings/global: MOVE commissionEnabled, commissionRate ->
  *                     (and delete upiVpa when UPI is disabled; refuse a malformed enabled VPA)
  *                     adminSettings/global (values unchanged); delete updatedBy
- *   vendors_public    delete pre-H1 legacy fields outside the H1 allow-list
+ *   vendors_public    delete pre-H1 legacy fields outside the H1 allow-list; MOVE the
+ *                     suppression metadata (statusBeforeSuppression, suppressedReason,
+ *                     suppressedAt, suppressedBy) -> vendorPublicSuppressions/{uid}
+ *                     (values unchanged; status "Blocked" stays public; metadata on a
+ *                     profile that is not Blocked or lacks its prior status is refused)
  *   products          MOVE costPrice -> productPrivate/{id} (with the product's vendorId),
  *                     moderatedBy -> productModerationPrivate/{id}
  *
@@ -36,10 +40,10 @@
  *     ANY refusal (unexpected field, unexpected settings document, ambiguous
  *     ownership, conflicting companion value, a question companion whose
  *     productId / createdAt does not match its question or that has no
- *     productId at all (companion-missing-product), malformed value) stops
- *     the run before a single write. A dry run reports the SAME verdict: a
- *     refused document or a scan cut off at --max-docs is never reported as
- *     success.
+ *     productId at all (companion-missing-product), inconsistent
+ *     suppression metadata, malformed value) stops the run before a single
+ *     write. A dry run reports the SAME verdict: a refused document or a scan
+ *     cut off at --max-docs is never reported as success.
  *   - A question companion naming a seller other than the product's current
  *     seller is NOT a refusal: it is left untouched and counted in
  *     `sellerMismatch` (dry run, apply and audit totals) for a human to review.
@@ -66,6 +70,7 @@ import {
   SETTINGS_PUBLIC_FIELDS,
   SETTINGS_REMOVE,
   VENDOR_PUBLIC_LEGACY_FIELDS,
+  VENDOR_PUBLIC_SUPPRESSION_COMPANION,
   VENDOR_PUBLIC_SUPPRESSION_FIELDS,
 } from "../../lib/publicData/publicFieldPolicy";
 import { REVIEWS_PRIVATE, legacyIdentityId, reviewKey } from "../../lib/reviews/reviewKey";
@@ -195,8 +200,20 @@ export function planDocument(collection: CleanCollection, id: string, data: Data
     case "vendors_public": {
       if (unexpected(data, VENDOR_PUBLIC_KNOWN)) return { kind: "refuse", reason: "unexpected-field" };
       if (has(data, "uid") && data.uid !== id) return { kind: "refuse", reason: "ambiguous-owner" };
-      const remove = VENDOR_PUBLIC_LEGACY_FIELDS.filter((f) => has(data, f));
-      return remove.length ? { kind: "change", remove: [...remove], moves: [] } : { kind: "clean" };
+      const remove: string[] = VENDOR_PUBLIC_LEGACY_FIELDS.filter((f) => has(data, f));
+      // Suppression metadata (operator identity, internal reason, time, prior
+      // status) MOVES, values unchanged, to the admin-only
+      // vendorPublicSuppressions/{id}; status "Blocked" stays public. Metadata
+      // on a profile that is not Blocked, or without the prior status a
+      // restore needs, is inconsistent: refused for a human, never guessed.
+      const suppression = VENDOR_PUBLIC_SUPPRESSION_FIELDS.filter((f) => has(data, f));
+      const moves: Move[] = [];
+      if (suppression.length > 0) {
+        if (data.status !== "Blocked" || !isNonEmptyString(data.statusBeforeSuppression)) return { kind: "refuse", reason: "inconsistent-suppression" };
+        moves.push({ companion: VENDOR_PUBLIC_SUPPRESSION_COMPANION, companionId: id, fields: Object.fromEntries(suppression.map((f) => [f, data[f]])) });
+        remove.push(...suppression);
+      }
+      return remove.length ? { kind: "change", remove, moves } : { kind: "clean" };
     }
     case "products": {
       const moves: Move[] = [];

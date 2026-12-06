@@ -286,6 +286,40 @@ await check("R13 productPrivate written without a vendorId is readable by admin 
   });
 }
 
+// ---------- vendor suppression metadata: admin-only private record, never on the public profile ----------
+{
+  const customer = env.authenticatedContext("cust_1", { email: "cust_1@example.com", email_verified: true });
+  const SUPP = { statusBeforeSuppression: "Approved", suppressedReason: "orphan public profile — no seller record", suppressedBy: "operator:secret-op" };
+  await env.withSecurityRulesDisabled(async (c) => {
+    await setDoc(doc(c.firestore(), "vendors_public", "seller_s"), { uid: "seller_s", businessName: "Hidden", status: "Blocked" });
+    await setDoc(doc(c.firestore(), "vendorPublicSuppressions", "seller_s"), SUPP);
+  });
+
+  await check("S1 vendorPublicSuppressions: admin reads; the profile's own seller, another seller, a customer and anonymous cannot", async () => {
+    await assertSucceeds(getDoc(doc(admin.firestore(), "vendorPublicSuppressions", "seller_s")));
+    const own = env.authenticatedContext("seller_s", { email: "seller_s@example.com", email_verified: true });
+    for (const ctx of [own, seller, customer, anon]) await assertFails(getDoc(doc(ctx.firestore(), "vendorPublicSuppressions", "seller_s")));
+  });
+
+  await check("S2 nobody — admin included — creates, changes or deletes a vendorPublicSuppressions record from a browser", async () => {
+    for (const ctx of [admin, seller, customer, anon]) {
+      const f = ctx.firestore();
+      await assertFails(setDoc(doc(f, "vendorPublicSuppressions", "seller_new"), SUPP));
+      await assertFails(updateDoc(doc(f, "vendorPublicSuppressions", "seller_s"), { suppressedReason: "edited" }));
+      await assertFails(deleteDoc(doc(f, "vendorPublicSuppressions", "seller_s")));
+    }
+  });
+
+  await check("S3 an admin browser cannot add any suppression field to a public vendors_public profile (status change itself still allowed)", async () => {
+    const f = admin.firestore();
+    for (const [k, v] of Object.entries({ ...SUPP, suppressedAt: 1 })) {
+      await assertFails(updateDoc(doc(f, "vendors_public", "seller_s"), { [k]: v }));
+    }
+    await assertFails(setDoc(doc(f, "vendors_public", "seller_t"), { uid: "seller_t", businessName: "T", status: "Blocked", ...SUPP }));
+    await assertSucceeds(updateDoc(doc(f, "vendors_public", "seller_s"), { status: "Approved" }));
+  });
+}
+
 await env.cleanup();
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

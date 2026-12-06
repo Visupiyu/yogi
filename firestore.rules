@@ -1894,8 +1894,9 @@ service cloud.firestore {
     // ---------------------------------------------------------
     // Admin-only companions of publicly readable collections
     // (lib/publicData/publicFieldPolicy.ts): private fields moved out of
-    // settings, products and productQuestions. Written only by the Admin SDK
-    // (server routes and the ops cleanup tool); an admin may read them.
+    // settings, products, productQuestions, reviews and vendors_public.
+    // Written only by the Admin SDK (server routes and the ops tools); an
+    // admin may read them.
     // ---------------------------------------------------------
     match /adminSettings/{docId} {
       allow read: if isAdmin();
@@ -1920,6 +1921,14 @@ service cloud.firestore {
     // Duplicate-review guard + reviewer identity for reviews/{id}
     // (app/api/mobile/reviews, lib/reviews/reviewKey.ts): admin read only.
     match /reviewsPrivate/{reviewKey} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    // Suppression metadata of a vendors_public profile (operator identity,
+    // internal reason, time, prior status): admin read only. Written by
+    // scripts/ops/suppress-orphan-public-profile.ts (Admin SDK); the public
+    // profile carries only status "Blocked".
+    match /vendorPublicSuppressions/{uid} {
       allow read: if isAdmin();
       allow write: if false;
     }

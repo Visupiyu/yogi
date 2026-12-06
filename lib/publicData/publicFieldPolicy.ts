@@ -57,10 +57,18 @@ export const SETTINGS_REMOVE = ["updatedBy"] as const;
 export const VENDOR_PUBLIC_LEGACY_FIELDS = [
   "fullName", "email", "businessPhone", "businessType", "totalOrders", "totalRevenue", "totalSales",
 ] as const;
-/** Written by scripts/ops/suppress-orphan-public-profile.ts and still read by it: kept. */
+/**
+ * Suppression metadata (scripts/ops/suppress-orphan-public-profile.ts): the
+ * operator identity, internal reason, time and prior status. PRIVATE — it
+ * lives in the admin-only vendorPublicSuppressions/{uid} record; the public
+ * profile carries only status "Blocked". Profiles suppressed before this
+ * change are moved by scripts/ops/clean-public-collection-private-fields.ts.
+ */
 export const VENDOR_PUBLIC_SUPPRESSION_FIELDS = [
   "statusBeforeSuppression", "suppressedReason", "suppressedAt", "suppressedBy",
 ] as const;
+/** Admin-only record holding VENDOR_PUBLIC_SUPPRESSION_FIELDS, keyed by the profile uid. */
+export const VENDOR_PUBLIC_SUPPRESSION_COMPANION = "vendorPublicSuppressions";
 
 /**
  * products/{id}: private values moved (unchanged) out of the public product.
@@ -76,4 +84,5 @@ export const PRODUCT_MOVE_TO_PRIVATE = { costPrice: "productPrivate", moderatedB
 export const PRIVATE_COMPANION = {
   productQuestions: "productQuestionsPrivate",
   settings: "adminSettings",
+  vendors_public: "vendorPublicSuppressions",
 } as const;
