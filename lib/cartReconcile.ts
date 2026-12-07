@@ -18,7 +18,8 @@
 import { doc, getDoc } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { getCartItems, isSameLine, type CartItem } from "@/lib/cart";
-import { isProductVisible } from "@/lib/products/visibility";
+import { isProductVisible, type VisibilityOptions } from "@/lib/products/visibility";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 import { findVariantById } from "@/lib/products/variantSelection";
 import { hasStockBearingVariants } from "@/lib/products/inventory";
 
@@ -54,8 +55,16 @@ export function lineKey(item: {
 
 const money = (n: number) => `₹${Number(n).toLocaleString("en-IN")}`;
 
-/** `productData` is the product document's data, or null if it does not exist. */
-export function checkLine(item: CartItem, productData: Record<string, any> | null): LineCheck {
+/**
+ * `productData` is the product document's data, or null if it does not exist.
+ * `options.setPurchasable` is the server-reported Set purchase gate; without
+ * it a set line reads as unavailable (fails closed).
+ */
+export function checkLine(
+  item: CartItem,
+  productData: Record<string, any> | null,
+  options?: VisibilityOptions
+): LineCheck {
   const unchanged = (issue: LineIssue): LineCheck => ({
     line: item,
     issue,
@@ -63,7 +72,7 @@ export function checkLine(item: CartItem, productData: Record<string, any> | nul
     qtyReduced: null,
   });
 
-  if (!productData || !isProductVisible(productData)) return unchanged("unavailable");
+  if (!productData || !isProductVisible(productData, options)) return unchanged("unavailable");
 
   const variants = Array.isArray(productData.variants) ? productData.variants : [];
   const variant = item.variantId ? findVariantById(variants, item.variantId) : null;
@@ -137,8 +146,11 @@ export async function fetchProducts(ids: string[]): Promise<Map<string, Record<s
 }
 
 export async function revalidateLines(lines: CartItem[]): Promise<LineCheck[]> {
-  const products = await fetchProducts(lines.map((l) => l.id));
-  return lines.map((l) => checkLine(l, products.get(l.id) ?? null));
+  const [products, setPurchasable] = await Promise.all([
+    fetchProducts(lines.map((l) => l.id)),
+    fetchSetPurchasable(),
+  ]);
+  return lines.map((l) => checkLine(l, products.get(l.id) ?? null, { setPurchasable }));
 }
 
 /**

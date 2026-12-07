@@ -105,7 +105,9 @@ check("J pending / rejected / blocked / legacy-blocked are NOT eligible",
     navbar.includes("getVisibleCatalog(") && !directRead.test(navbar));
   const search = src("app/search/page.jsx");
   const queryAt = search.search(directRead);
-  const guardAt = search.indexOf("if (!isStorefrontVisible(data)) return;", queryAt);
+  // Set Products P4: the guard also passes the server-reported Set purchase
+  // gate (fails closed); it is still the same visibility rule.
+  const guardAt = search.indexOf("if (!isStorefrontVisible(data, { setPurchasable })) return;", queryAt);
   const pushAt = search.indexOf("items.push(", queryAt);
   check("D2 the search page uses getVisibleCatalog for text search, and its category query skips hidden products before listing them",
     search.includes("getVisibleCatalog(") && (search.match(new RegExp(directRead.source, "g")) || []).length === 1 &&

@@ -93,7 +93,7 @@ function record(name: string, pass: boolean, detail = "") {
   console.log(`${pass ? "PASS" : "FAIL"}  ${name}${detail ? "  — " + detail : ""}`);
 }
 
-const COLLECTIONS = ["products", "vendors", "counters", "rateLimits", "notifications", "audit_logs"];
+const COLLECTIONS = ["products", "vendors", "counters", "rateLimits", "notifications", "audit_logs", "productPrivate"];
 async function clearAll() { for (const name of COLLECTIONS) await db.recursiveDelete(db.collection(name)); }
 
 const SELLER = "seller_mrp_api";
@@ -198,6 +198,30 @@ async function main() {
   const p2 = c2.body.productId ? await getP(c2.body.productId) : null;
   record("C2 create-product ignores the client discount (95) and stores the derived 38%",
     c2.status === 200 && p2?.discount === 38, `${c2.status} stored discount=${p2?.discount}`);
+
+  // Cost price is private: never on the public product; kept (value unchanged)
+  // in the admin/owner-only productPrivate companion, and an edit moves it.
+  {
+    const c = await create({ ...VALID, costPrice: 300 });
+    const pub = c.body.productId ? await getP(c.body.productId) : null;
+    const priv = c.body.productId ? (await db.collection("productPrivate").doc(c.body.productId).get()).data() : undefined;
+    const noCost = await create({ ...VALID });
+    const noCostPriv = noCost.body.productId ? await db.collection("productPrivate").doc(noCost.body.productId).get() : null;
+    // A legacy product still carrying costPrice on the public document: an
+    // edit of the cost moves it and removes the public copy in the same write.
+    let legacyOk = false;
+    if (c.body.productId) {
+      await db.collection("products").doc(c.body.productId).update({ costPrice: 111 });
+      const u = await update(c.body.productId, { costPrice: 250 });
+      const after = await getP(c.body.productId);
+      const afterPriv = (await db.collection("productPrivate").doc(c.body.productId).get()).data();
+      legacyOk = u.status === 200 && !("costPrice" in (after || {})) && afterPriv?.costPrice === 250 && afterPriv?.vendorId === SELLER;
+    }
+    record("C2b costPrice never stored on the public product: create puts it in productPrivate (with the seller), no companion without one, an edit moves a legacy public copy",
+      c.status === 200 && !!pub && !("costPrice" in pub) && priv?.costPrice === 300 && priv?.vendorId === SELLER &&
+        noCost.status === 200 && noCostPriv?.exists === false && legacyOk,
+      `create=${c.status} pubHasCost=${pub ? "costPrice" in pub : "?"} priv=${priv?.costPrice} legacy=${legacyOk}`);
+  }
 
   const c3 = await create({ ...VALID, sellingPrice: 599, discount: "huge" });
   const p3 = c3.body.productId ? await getP(c3.body.productId) : null;

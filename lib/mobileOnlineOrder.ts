@@ -17,6 +17,8 @@ import {
   sumVariantStock,
   type VariantStockEntry,
 } from "@/lib/products/inventory";
+import type { SetComponent } from "@/lib/products/setContents";
+import { ORDER_COMBO_ITEMS_PRIVATE_COLLECTION, orderComboItemsForOrder } from "@/lib/products/comboTax";
 
 // SERVER-ONLY.
 //
@@ -72,6 +74,12 @@ export type MobilePricedItem = {
    *  server-verified at create-payment-order time. Present only for a line on
    *  a stock-bearing variant product; drives per-variant stock decrement here. */
   variantId?: string;
+  /** Present only for a SET product (lib/products/setContents.ts): the set's
+   *  contents, validated and snapshotted from the server-read product at
+   *  create-payment-order time, before payment. The finalizer copies them onto
+   *  the order with the rest of the item — never rebuilt from the live product. */
+  listingType?: "set";
+  setContents?: SetComponent[];
 };
 
 /**
@@ -115,6 +123,8 @@ export type MobilePaymentIntent = {
   razorpayOrderId: string;
   status: "created";
   createdAt: Timestamp;
+  /** Stage 5A, admin-only order-time Combo items (lib/products/comboTax.ts); read tolerantly. */
+  comboItemsPrivate?: unknown;
 };
 
 type Shortfall = { id: string; name: string; wanted: number; available: number };
@@ -158,6 +168,14 @@ export async function finalizeMobileOnlineOrder(params: {
 
   // One normal payment per intent — same rule as lib/onlineOrder.ts.
   const intentRef = db.collection("paymentIntents").doc(razorpayOrderId);
+
+  // Stage 5A: the intent's order-time Combo items, kept only where they still
+  // match the order's own lines (pure; written with the order below).
+  const comboItemLines = orderComboItemsForOrder(
+    intent.comboItemsPrivate,
+    Array.isArray(intent.items) ? intent.items : [],
+    (line) => (line as { productId?: unknown } | null)?.productId
+  );
 
   const outcome = await db.runTransaction<
     FinalizeResult & { shortfalls?: Shortfall[]; couponConflict?: boolean; duplicateOf?: string }
@@ -415,6 +433,16 @@ export async function finalizeMobileOnlineOrder(params: {
           code: intent.couponCode,
           orderId,
           createdAt: Timestamp.now(),
+        });
+      }
+
+      // Stage 5A: what each Combo line contained when it was priced, with its
+      // opaque item ids — admin-only, created atomically with the order.
+      if (comboItemLines.length > 0) {
+        tx.set(db.collection(ORDER_COMBO_ITEMS_PRIVATE_COLLECTION).doc(orderId), {
+          orderId,
+          capturedAt: Timestamp.now(),
+          lines: comboItemLines,
         });
       }
 

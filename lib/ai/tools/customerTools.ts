@@ -2,6 +2,24 @@ import { getAdminDb } from "@/lib/firebaseAdmin";
 import type { ToolDefinition } from "@/lib/ai/tools/types";
 import type { Query, DocumentData } from "firebase-admin/firestore";
 import { isProductVisible } from "@/lib/products/visibility";
+import { setBadgeText, setContentsSummary, setPresentationOf } from "@/lib/storefront/setPresentation";
+
+/**
+ * Read-only Combo details for the shopping assistant (stored listingType
+ * "set"). Empty for a single product, so its tool output is unchanged. The
+ * assistant can describe a Combo; it has no tool that buys, edits or selects
+ * a Combo's items.
+ */
+function comboFields(data: DocumentData) {
+  const combo = setPresentationOf(data);
+  if (!combo.isSet) return {};
+  return {
+    isCombo: true,
+    comboLabel: setBadgeText(combo),
+    comboContents: setContentsSummary(combo),
+    comboNote: "Sold only as one complete Combo at the price shown; its items can't be bought separately from this listing.",
+  };
+}
 
 function summarizeProduct(id: string, data: DocumentData) {
   return {
@@ -22,6 +40,7 @@ function summarizeProduct(id: string, data: DocumentData) {
     brand: data.brand || "",
     rating: typeof data.rating === "number" ? data.rating : 0,
     vendorName: data.vendorName || "",
+    ...comboFields(data),
   };
 }
 
@@ -123,6 +142,7 @@ const getProduct: ToolDefinition = {
       reviewCount: typeof data.reviewCount === "number" ? data.reviewCount : 0,
       vendorName: data.vendorName || "",
       specifications: data.specifications || {},
+      ...comboFields(data),
     };
   },
 };

@@ -1,3 +1,4 @@
+import { appVersionGate } from "@/lib/customerAppVersion";
 import { sendOrderStatusEmail } from "@/lib/orderStatusEmail";
 import { effectiveReturnDays } from "@/lib/returnEligibility";
 import { getAdminDb } from "@/lib/firebaseAdmin";
@@ -13,6 +14,20 @@ import {
 import { findVariantById, variantAttributes, effectiveVariantPrice } from "@/lib/products/variantSelection";
 import { isValidOrderQuantity, INVALID_QUANTITY_MESSAGE } from "@/lib/orderQuantity";
 import { isProductVisible } from "@/lib/products/visibility";
+import {
+  COMBO_PRICE_BELOW_MINIMUM_MESSAGE,
+  SET_SNAPSHOT_UNAVAILABLE_MESSAGE,
+  comboLineBelowMinimum,
+  comboPurchaseItemsOf,
+  copySetSnapshot,
+  setSnapshotForOrderLine,
+} from "@/lib/products/setContents";
+import { SET_PURCHASE_UNAVAILABLE_MESSAGE, isSetPurchaseBlocked } from "@/lib/products/setPurchaseGate";
+import {
+  ORDER_COMBO_ITEMS_PRIVATE_COLLECTION,
+  orderComboItemsLineOf,
+  type OrderComboItemsLine,
+} from "@/lib/products/comboTax";
 import {
   SELLER_NOT_APPROVED_MESSAGE,
   findUnapprovedSellers,
@@ -144,6 +159,9 @@ function normalizeProduct(data: FirebaseFirestore.DocumentData) {
     returnDays: effectiveReturnDays(data),
     stock: data.stock,
     active: data.active,
+    // Set snapshot from THIS server read (lib/products/setContents.ts) — no
+    // fields for a single product; ok:false for a set with invalid contents.
+    setSnapshot: setSnapshotForOrderLine(data),
   };
 }
 
@@ -158,6 +176,9 @@ type PlaceOutcome =
   | { kind: "created"; orderId: string; total: number };
 
 export async function POST(request: Request) {
+  // Outdated Customer App builds are told to update (lib/customerAppVersion).
+  const outdated = appVersionGate(request, { mobileOnly: true });
+  if (outdated) return outdated;
   try {
     const requester = await verifyRequestUser(request);
 
@@ -372,10 +393,24 @@ export async function POST(request: Request) {
 
         const product = normalizeProduct(snap.data()!);
 
+        // Combo purchase gate (lib/products/setPurchaseGate.ts, server-only,
+        // OFF by default): an explicit 409 with the Combo message, checked
+        // BEFORE the publication gate (which also hides Combos while it is
+        // OFF). Nothing in the request or cart document can open it.
+        if (isSetPurchaseBlocked(snap.data())) {
+          return { kind: "error", status: 409, error: SET_PURCHASE_UNAVAILABLE_MESSAGE };
+        }
+
         // Publication gate (lib/products/visibility.ts): pending review,
         // rejected or blocked products cannot be ordered.
         if (!isProductVisible(snap.data())) {
           return { kind: "error", status: 409, error: `${label} is no longer available.` };
+        }
+
+        // A set whose stored contents are missing or invalid is not orderable
+        // (refused before any write — this is still the read phase).
+        if (!product.setSnapshot.ok) {
+          return { kind: "error", status: 409, error: SET_SNAPSHOT_UNAVAILABLE_MESSAGE };
         }
 
         const rawVariants = (snap.data() as { variants?: unknown })?.variants;
@@ -508,8 +543,18 @@ export async function POST(request: Request) {
           savedForLater: false,
           ...(selectedVariants ? { selectedVariants } : {}),
           ...(variantId ? { variantId } : {}),
+          // What the set contained, from the product read inside this
+          // transaction (validated above) — nothing for a single product, and
+          // never anything from the client-written cart document.
+          ...(product.setSnapshot.ok ? copySetSnapshot(product.setSnapshot.fields) : {}),
         };
       });
+
+      // Rs 499 order-time minimum on COMBO lines only (server-computed unit
+      // price) — still before every write in this transaction.
+      if (items.some(comboLineBelowMinimum)) {
+        return { kind: "error", status: 409, error: COMBO_PRICE_BELOW_MINIMUM_MESSAGE };
+      }
 
       const vendorIds = [...new Set(items.map((i) => i.vendorId).filter(Boolean))];
 
@@ -573,6 +618,17 @@ export async function POST(request: Request) {
       // stored paymentAmount is exactly what the customer is shown and asked
       // to pay. itemsSubtotal/discount below stay exact for seller settlement.
       const total = payableTotal(subtotal + shipping - discountAmount);
+
+      // Stage 5A: what each Combo line contains, WITH its opaque item ids,
+      // from the same transactional product read the line's contents were
+      // copied from (normalizeProduct above). Kept off the public order line;
+      // written below, in this transaction, to the admin-only
+      // orderComboItemsPrivate/{orderId} for confirm-order. Pure — no read or
+      // write here. Single-product orders produce nothing.
+      const purchasedByProduct = new Map(productIds.map((pid, i) => [pid, comboPurchaseItemsOf(productSnaps[i].data())]));
+      const comboItemLines = items
+        .map((line, i) => orderComboItemsLineOf(i, line.productId, purchasedByProduct.get(line.productId), line))
+        .filter((l): l is OrderComboItemsLine => l !== null);
 
       // Human-readable numbers, minted after all reads/validation above and
       // BEFORE the first write below. mintNumbers reads its counters (tx.get)
@@ -701,6 +757,14 @@ export async function POST(request: Request) {
         commissionRate,
         commissionAmount: 0,
       });
+
+      if (comboItemLines.length > 0) {
+        tx.set(db.collection(ORDER_COMBO_ITEMS_PRIVATE_COLLECTION).doc(orderId), {
+          orderId,
+          capturedAt: Timestamp.now(),
+          lines: comboItemLines,
+        });
+      }
 
       for (const cartDoc of cartDocs) {
         tx.delete(cartDoc.ref);

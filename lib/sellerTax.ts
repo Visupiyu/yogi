@@ -27,12 +27,15 @@ export const CERTIFICATE_STATUSES = [
 export type CertificateStatus = (typeof CERTIFICATE_STATUSES)[number];
 
 /**
- * Allowed GST rate slabs (%). Products classify individually — YOMICO does NOT
+ * Allowed GST rates (%). Products classify individually — YOMICO does NOT
  * assume 18%. A product must carry one of these rates (0% is valid, e.g. for
- * exempt goods).
+ * exempt goods). Defined once in lib/tax/gstRates.ts; re-exported here under
+ * the names this module has always exported.
  */
-export const GST_SLABS = [0, 5, 12, 18, 28] as const;
-export type GstSlab = (typeof GST_SLABS)[number];
+export {
+  SUPPORTED_GST_RATES as GST_SLABS,
+  type SupportedGstRate as GstSlab,
+} from "./tax/gstRates";
 
 export function isValidPan(pan: unknown): boolean {
   return typeof pan === "string" && /^[A-Z]{5}[0-9]{4}[A-Z]$/.test(pan.trim());

@@ -29,6 +29,7 @@ import { Timestamp } from "firebase-admin/firestore";
 import { Resend } from "resend";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { EMAIL_FROM, SUPPORT_EMAIL, siteUrl } from "@/lib/siteConfig";
+import { setBadgeText, setContentsSummary, setPresentationOf } from "@/lib/storefront/setPresentation";
 
 export const ORDER_EMAIL_EVENTS = [
   "placed",
@@ -100,7 +101,14 @@ export function buildOrderStatusEmail(orderId: string, order: OrderDoc, event: O
   const items = (Array.isArray(order.items) ? order.items : []).slice(0, 20).map((raw) => {
     const item = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
     const qty = Number(item.qty ?? item.quantity);
-    return { name: str(item.name, 150) || "Item", qty: Number.isFinite(qty) && qty > 0 ? qty : 1 };
+    // Combo line (stored listingType "set"): what each Combo contained, from the order line's
+    // own immutable snapshot (P2) — never the product as it is today. Empty
+    // for a single-product line, whose email text is unchanged.
+    const set = setPresentationOf(item);
+    const setLine = set.isSet
+      ? `${setBadgeText(set)}${set.entries.length ? ` — each Combo contains: ${setContentsSummary(set)}` : ""}`.slice(0, 600)
+      : "";
+    return { name: str(item.name, 150) || "Item", qty: Number.isFinite(qty) && qty > 0 ? qty : 1, setLine };
   });
   const amount =
     event === "refunded" ? money(order.refundedAmount) : money(order.finalTotal ?? order.total);
@@ -113,7 +121,7 @@ export function buildOrderStatusEmail(orderId: string, order: OrderDoc, event: O
 <p>Hi ${escapeHtml(name)},</p>
 <p>${escapeHtml(copy.body)}</p>
 <p><strong>Order:</strong> ${escapeHtml(ref)}</p>
-${items.length ? `<ul>${items.map((i) => `<li>${escapeHtml(i.name)} × ${i.qty}</li>`).join("")}</ul>` : ""}
+${items.length ? `<ul>${items.map((i) => `<li>${escapeHtml(i.name)} × ${i.qty}${i.setLine ? `<br><span style="color:#555;font-size:13px">${escapeHtml(i.setLine)}</span>` : ""}</li>`).join("")}</ul>` : ""}
 ${amount ? `<p><strong>${escapeHtml(amountLabel)}:</strong> ${escapeHtml(amount)}</p>` : ""}
 <p><a href="${escapeHtml(orderUrl)}">View your order</a></p>
 <p style="color:#555;font-size:13px">Questions? Write to ${escapeHtml(SUPPORT_EMAIL)}.</p>
@@ -123,7 +131,7 @@ ${amount ? `<p><strong>${escapeHtml(amountLabel)}:</strong> ${escapeHtml(amount)
     `Hi ${name},`,
     copy.body,
     `Order: ${ref}`,
-    ...items.map((i) => `- ${i.name} x ${i.qty}`),
+    ...items.flatMap((i) => (i.setLine ? [`- ${i.name} x ${i.qty}`, `  ${i.setLine}`] : [`- ${i.name} x ${i.qty}`])),
     amount ? `${amountLabel}: ${amount}` : "",
     `View your order: ${orderUrl}`,
   ].filter(Boolean).join("\n");

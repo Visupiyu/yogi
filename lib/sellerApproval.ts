@@ -1,4 +1,5 @@
 import type {
+  DocumentData,
   DocumentReference,
   DocumentSnapshot,
   Firestore,
@@ -65,8 +66,29 @@ export function sellerIdOf(product: unknown): string {
 // subset — a Blocked record must never be skipped because it sorted late.
 const MAX_SELLER_RECORDS = 25;
 
-async function isSellerApproved(db: Firestore, read: Reader, uid: string): Promise<boolean> {
-  if (!uid) return false;
+/** Why a seller is (not) approved — see evaluateSeller for the exact order. */
+export type SellerApprovalReason =
+  | "ok"
+  | "missing-uid"
+  | "too-many-records"
+  | "no-record"
+  | "record-not-approved"
+  | "mirror-not-approved";
+
+/**
+ * The canonical verdict, plus every vendors record it was judged on (the
+ * uid-matched records, then a legacy vendors/{uid} document if it genuinely
+ * belongs to this seller). `records` is empty when there is no uid or when
+ * there are too many records to judge.
+ */
+export type SellerApprovalVerdict = {
+  approved: boolean;
+  reason: SellerApprovalReason;
+  records: DocumentData[];
+};
+
+async function evaluateSeller(db: Firestore, read: Reader, uid: string): Promise<SellerApprovalVerdict> {
+  if (!uid) return { approved: false, reason: "missing-uid", records: [] };
 
   const [byUid, byDocId, mirror] = await Promise.all([
     read.query(db.collection("vendors").where("uid", "==", uid).limit(MAX_SELLER_RECORDS + 1)),
@@ -74,7 +96,7 @@ async function isSellerApproved(db: Firestore, read: Reader, uid: string): Promi
     read.doc(db.collection("vendors_public").doc(uid)),
   ]);
 
-  if (byUid.size > MAX_SELLER_RECORDS) return false;
+  if (byUid.size > MAX_SELLER_RECORDS) return { approved: false, reason: "too-many-records", records: [] };
 
   const records = byUid.docs.map((d) => d.data());
   if (byDocId.exists && !byUid.docs.some((d) => d.id === byDocId.id)) {
@@ -84,14 +106,37 @@ async function isSellerApproved(db: Firestore, read: Reader, uid: string): Promi
     if (legacyUid === undefined || legacyUid === uid) records.push(byDocId.data()!);
   }
 
-  if (records.length === 0) return false;
-  if (!records.every((r) => statusOf(r) === "Approved")) return false;
+  if (records.length === 0) return { approved: false, reason: "no-record", records };
+  if (!records.every((r) => statusOf(r) === "Approved")) {
+    return { approved: false, reason: "record-not-approved", records };
+  }
 
   if (mirror.exists) {
     const mirrorStatus = statusOf(mirror.data());
-    if (mirrorStatus && mirrorStatus !== "Approved") return false;
+    if (mirrorStatus && mirrorStatus !== "Approved") {
+      return { approved: false, reason: "mirror-not-approved", records };
+    }
   }
-  return true;
+  return { approved: true, reason: "ok", records };
+}
+
+async function isSellerApproved(db: Firestore, read: Reader, uid: string): Promise<boolean> {
+  return (await evaluateSeller(db, read, uid)).approved;
+}
+
+/**
+ * The same check as findUnapprovedSellers, for ONE seller acting on their own
+ * account (the seller product routes), returning the records it judged so the
+ * caller can apply further per-record rules (e.g. GST listing eligibility) to
+ * EVERY record rather than to whichever one sorts first. Pass `tx` to read
+ * inside the caller's transaction.
+ */
+export async function readSellerApproval(
+  db: Firestore,
+  uid: string,
+  tx?: Transaction
+): Promise<SellerApprovalVerdict> {
+  return evaluateSeller(db, readerFor(tx), typeof uid === "string" ? uid.trim() : "");
 }
 
 /**

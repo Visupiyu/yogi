@@ -1,11 +1,20 @@
 import { verifyRequestUser } from "@/lib/serverAuth";
 import { isWithinRateLimit } from "@/lib/rateLimit";
 import { getAdminDb } from "@/lib/firebaseAdmin";
-import { Timestamp, type Firestore, type Transaction } from "firebase-admin/firestore";
+import { FieldValue, Timestamp, type Firestore, type Transaction } from "firebase-admin/firestore";
 import { planModeration, type ModerationAction } from "@/lib/products/moderation";
 import { productModerationStatus } from "@/lib/products/visibility";
-import { findUnapprovedSellers } from "@/lib/sellerApproval";
+import { findUnapprovedSellers, readSellerApproval, sellerIdOf } from "@/lib/sellerApproval";
 import { rejectionNoticeFor } from "@/lib/products/rejectionNotice";
+import {
+  APPROVAL_REQUIREMENTS_CODE,
+  actionNeedsApprovalRequirements,
+  approvalRequirementsMessage,
+  SELLER_NOT_APPROVED_CODE,
+  actionNeedsApprovedSeller,
+  sellerNotApprovedMessage,
+  checkApprovalRequirements,
+} from "@/lib/products/approvalRequirements";
 
 // ---------------------------------------------------------------------------
 // ADMIN product moderation: approve / reject / block / unblock.
@@ -19,7 +28,8 @@ import { rejectionNoticeFor } from "@/lib/products/rejectionNotice";
 // was never approved.
 //
 // Writes only: approvalStatus, approved, active, rejectionReason,
-// moderatedAt, moderatedBy (and archived:false when an admin rejects or
+// moderatedAt (the moderating uid goes to the admin-only
+// productModerationPrivate/{id}) (and archived:false when an admin rejects or
 // blocks a product the seller had archived). Inside a transaction, so the
 // transition is validated against the product's current state. The same
 // transaction appends an audit_logs entry and notifies the seller. A
@@ -30,6 +40,24 @@ import { rejectionNoticeFor } from "@/lib/products/rejectionNotice";
 // A product the seller resubmitted after rejection (app/api/seller/
 // product-status) is simply "pending" again, so approve/reject apply to it
 // exactly as to a new product.
+//
+// P2 (clear, no log): a SUCCESSFUL approve clears the seller-edit re-review
+// markers (reReviewFields, reReviewRequestedAt) — the approval covers that
+// edit — and keeps their previous values in this approval's audit entry
+// (details.previousReReviewFields / previousReReviewRequestedAt). A REFUSED
+// approval (any 4xx) writes nothing at all: no product change, no audit entry,
+// no notification. Reject, block and unblock leave the markers as they are.
+//
+// Stage 6A (P1 / P1B / P3): approve and unblock — the two actions that put a
+// product on sale — first check the product AS READ IN THIS TRANSACTION
+// against the existing listing rules (lib/products/approvalRequirements.ts:
+// the ₹499 minimum on every chargeable price, for every product; and for a
+// Combo the Grocery restriction and orderable contents). A product that
+// fails is refused with 409 APPROVAL_REQUIREMENTS_NOT_MET and the list of
+// problems, and NOTHING is written (no product change, audit entry or
+// notice): a pending / rejected product stays so, a blocked one stays
+// blocked. This route is the only server path that approves or unblocks a
+// product; admin browsers cannot write these fields (firestore.rules).
 // ---------------------------------------------------------------------------
 
 const RATE_LIMIT_MAX = 120;
@@ -37,7 +65,7 @@ const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
 
 type Outcome =
   | { kind: "ok"; from: string; to: string }
-  | { kind: "error"; status: number; error: string };
+  | { kind: "error"; status: number; error: string; code?: string; errors?: string[] };
 
 /**
  * Whether the rejected product's seller can actually resubmit it — i.e. passes
@@ -126,21 +154,61 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
         vendorId?: unknown;
         title?: unknown;
         name?: unknown;
+        reReviewFields?: unknown;
+        reReviewRequestedAt?: unknown;
       };
       const plan = planModeration(product, body?.action, body?.reason);
       if (!plan.ok) {
         return { kind: "error", status: plan.status, error: plan.error };
       }
       const action = body.action as ModerationAction;
+      // P1 / P1B / P3: still a READ-ONLY check on the transactional snapshot,
+      // before any write, so a refusal leaves everything untouched.
+      if (actionNeedsApprovalRequirements(action)) {
+        const requirements = checkApprovalRequirements(snap.data());
+        if (!requirements.ok) {
+          return {
+            kind: "error",
+            status: 409,
+            error: approvalRequirementsMessage(action as "approve" | "unblock", requirements.errors),
+            code: APPROVAL_REQUIREMENTS_CODE,
+            errors: requirements.errors,
+          };
+        }
+      }
+      // Stage 6A closure (P3) / final (B): approve and unblock also need the
+      // seller approved NOW, by the authoritative model, read in THIS
+      // transaction (a concurrent seller block either lands first and refuses
+      // this, or makes it retry). Still a read before any write: a refusal
+      // writes nothing. Reject and block never need it.
+      if (actionNeedsApprovedSeller(action)) {
+        const seller = await readSellerApproval(db, sellerIdOf(product), tx);
+        if (!seller.approved) {
+          const message = sellerNotApprovedMessage(action, seller.reason);
+          return { kind: "error", status: 409, error: message, code: SELLER_NOT_APPROVED_CODE, errors: [message] };
+        }
+      }
       // Notification wording only (reject): still a READ, still before any write.
       const canResubmit = action === "reject" ? await sellerCanResubmit(db, tx, product.vendorId) : false;
       const now = Timestamp.now();
 
+      // The moderating admin's uid is internal: products are publicly
+      // readable, so it is kept in the admin-only productModerationPrivate/{id}
+      // companion (and in the audit entry below), not on the product. A
+      // legacy copy on the product is removed in the same write (PR #20).
+      //
+      // P2 (Stage 5A/6A): an approval clears the re-review markers it resolves.
+      const hasOwn = (k: string) => Object.prototype.hasOwnProperty.call(product, k);
+      const clearsReReview = action === "approve" && (hasOwn("reReviewFields") || hasOwn("reReviewRequestedAt"));
       tx.update(ref, {
         ...plan.changes,
+        ...(clearsReReview
+          ? { reReviewFields: FieldValue.delete(), reReviewRequestedAt: FieldValue.delete() }
+          : {}),
         moderatedAt: now,
-        moderatedBy: requester.uid,
+        ...("moderatedBy" in (product as Record<string, unknown>) ? { moderatedBy: FieldValue.delete() } : {}),
       });
+      tx.set(db.collection("productModerationPrivate").doc(productId), { moderatedBy: requester.uid, moderatedAt: now }, { merge: true });
 
       const title =
         typeof product.title === "string" && product.title
@@ -158,6 +226,12 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
           to: productModerationStatus(plan.changes),
           vendorId: typeof product.vendorId === "string" ? product.vendorId : "",
           ...(plan.changes.rejectionReason ? { reason: plan.changes.rejectionReason } : {}),
+          ...(clearsReReview
+            ? {
+                previousReReviewFields: Array.isArray(product.reReviewFields) ? product.reReviewFields : null,
+                previousReReviewRequestedAt: product.reReviewRequestedAt ?? null,
+              }
+            : {}),
         },
         createdAt: now,
       });
@@ -182,7 +256,14 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
     });
 
     if (outcome.kind === "error") {
-      return Response.json({ error: outcome.error }, { status: outcome.status });
+      return Response.json(
+        {
+          error: outcome.error,
+          ...(outcome.code ? { code: outcome.code } : {}),
+          ...(outcome.errors ? { errors: outcome.errors } : {}),
+        },
+        { status: outcome.status }
+      );
     }
 
     return Response.json({ success: true, productId, from: outcome.from, status: outcome.to });

@@ -63,6 +63,8 @@ export const suites = [
   { name: "points-ledger-rules", file: "scripts/test/points-ledger/rules.test.mts", ...fs("firestore") },
   { name: "points-ledger", file: "scripts/test/points-ledger/run.mts", ...fs("firestore"), harness: true },
   { name: "pricing", file: "scripts/test/pricing/run.mts", ...fs("firestore"), harness: true },
+  // GST-0: one shared GST rate definition (lib/tax/gstRates.ts), no behaviour change.
+  { name: "gst-rates-helper", file: "scripts/test/gst-rates/helper.test.mts", emulators: "" },
   { name: "product-approval-rules", file: "scripts/test/product-approval/rules.test.mts", ...fs("firestore") },
   { name: "product-approval", file: "scripts/test/product-approval/run.mts", ...fs("firestore"), harness: true },
   { name: "reconciliation", file: "scripts/test/reconciliation/run.mts", ...fs("firestore") },
@@ -84,6 +86,7 @@ export const suites = [
   { name: "bulk-upload", file: "scripts/test/bulk-upload/route.mts", ...fs("firestore"), harness: true },
   { name: "bulk-edit-rules", file: "scripts/test/bulk-edit/run.test.mts", emulators: "" },
   { name: "bulk-edit", file: "scripts/test/bulk-edit/route.mts", ...fs("firestore"), harness: true },
+  { name: "integration-bulk", file: "scripts/test/integration-bulk/route.mts", ...fs("firestore"), harness: true },
   { name: "low-stock-rules", file: "scripts/test/low-stock/run.test.mts", emulators: "" },
   { name: "low-stock", file: "scripts/test/low-stock/route.mts", ...fs("firestore"), harness: true },
   { name: "low-stock-alerts-rules", file: "scripts/test/low-stock-alerts/run.test.mts", emulators: "" },
@@ -94,6 +97,28 @@ export const suites = [
   { name: "ai-client", file: "scripts/test/ai-client/run.test.mts", emulators: "" },
   { name: "ai-listing-rules", file: "scripts/test/ai-listing/run.test.mts", emulators: "" },
   { name: "ai-listing", file: "scripts/test/ai-listing/route.mts", ...fs("firestore"), harness: true },
+  { name: "set-products-rules", file: "scripts/test/set-products/rules.test.mts", ...fs("firestore") },
+  { name: "set-products", file: "scripts/test/set-products/run.mts", ...fs("firestore"), harness: true },
+  { name: "set-order-snapshots-helper", file: "scripts/test/set-order-snapshots/helper.test.mts", emulators: "" },
+  { name: "set-order-snapshots", file: "scripts/test/set-order-snapshots/run.mts", ...fs("firestore"), harness: true },
+  { name: "set-purchase-gate", file: "scripts/test/set-purchase-gate/run.mts", ...fs("firestore"), harness: true },
+  { name: "set-products-ui-helper", file: "scripts/test/set-products-ui/helper.test.mts", emulators: "" },
+  { name: "set-products-p3", file: "scripts/test/set-products-p3/run.mts", ...fs("firestore"), harness: true },
+  { name: "set-storefront-helper", file: "scripts/test/set-storefront/helper.test.mts", emulators: "" },
+  { name: "set-storefront", file: "scripts/test/set-storefront/run.mts", ...fs("firestore"), harness: true },
+  { name: "set-storefront-display-helper", file: "scripts/test/set-storefront-display/helper.test.mts", emulators: "" },
+  { name: "set-storefront-display", file: "scripts/test/set-storefront-display/run.mts", ...fs("firestore") },
+  { name: "set-cart-helper", file: "scripts/test/set-cart/helper.test.mts", emulators: "" },
+  { name: "set-orders-stage4", file: "scripts/test/set-orders-stage4/run.mts", ...fs("firestore"), harness: true },
+  // Stage 5A: Combo item GST metadata (informational only).
+  { name: "set-tax-5a-helper", file: "scripts/test/set-tax-5a/helper.test.mts", emulators: "" },
+  { name: "set-tax-5a-rules", file: "scripts/test/set-tax-5a/rules.test.mts", ...fs("firestore") },
+  { name: "set-tax-5a", file: "scripts/test/set-tax-5a/run.mts", ...fs("firestore"), harness: true },
+  // Stage 6A: moderation safeguards (approval / unblock requirements, P2, admin-browser lock).
+  { name: "stage6a-moderation-helper", file: "scripts/test/stage6a-moderation/helper.test.mts", emulators: "" },
+  { name: "stage6a-moderation-rules", file: "scripts/test/stage6a-moderation/rules.test.mts", ...fs("firestore") },
+  { name: "integration-rules", file: "scripts/test/integration-rules/rules.test.mts", ...fs("firestore") },
+  { name: "stage6a-moderation", file: "scripts/test/stage6a-moderation/run.mts", ...fs("firestore"), harness: true },
   { name: "product-mrp-rules", file: "scripts/test/product-mrp/rules.test.mts", ...fs("firestore") },
   { name: "product-mrp", file: "scripts/test/product-mrp/run.mts", ...fs("firestore"), harness: true },
   { name: "seller-settlement-rules", file: "scripts/test/seller-settlement/rules.test.mts", ...fs("firestore") },
@@ -111,6 +136,11 @@ export const suites = [
   { name: "ops-suppress-profile", file: "scripts/test/ops-suppress-profile/run.mts", ...fs("firestore") },
   // H1 cleanup: remove seller personal fields from existing public profiles.
   { name: "ops-public-profile-cleanup", file: "scripts/test/ops-public-profile-cleanup/run.mts", ...fs("firestore") },
+  // Public-data privacy: private fields out of the five publicly readable collections.
+  { name: "ops-public-collection-cleanup", file: "scripts/test/ops-public-collection-cleanup/run.mts", ...fs("firestore") },
+  { name: "public-data-privacy-rules", file: "scripts/test/public-data-privacy/rules.test.mts", ...fs("firestore") },
+  { name: "seller-questions", file: "scripts/test/seller-questions/run.mts", ...fs("firestore"), harness: true },
+  { name: "mobile-reviews", file: "scripts/test/mobile-reviews/run.mts", ...fs("firestore,storage"), harness: true },
   { name: "moderation-notice", file: "scripts/test/moderation-notice/run.mts", ...fs("firestore") },
 ];
 
@@ -135,6 +165,11 @@ export const excluded = [
     name: "ops/clean-public-profile-personal-fields",
     file: "scripts/ops/clean-public-profile-personal-fields.ts",
     reason: "Operator tool, not a test: removes fullName / email / businessPhone from existing vendors_public profiles (emulator-only in this build; production disabled). Never run in CI; tested by ops-public-profile-cleanup.",
+  },
+  {
+    name: "ops/clean-public-collection-private-fields",
+    file: "scripts/ops/clean-public-collection-private-fields.ts",
+    reason: "Operator tool, not a test: removes private fields from productQuestions / reviews / settings / vendors_public / products (dry run by default; emulator-only in this build; production disabled). Never run in CI; tested by ops-public-collection-cleanup.",
   },
 ];
 

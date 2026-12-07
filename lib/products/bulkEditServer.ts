@@ -5,7 +5,10 @@ import crypto from "node:crypto";
 import { hasStockBearingVariants } from "@/lib/products/inventory";
 import { stableStringify } from "@/lib/products/sellerProductFields";
 import { productModerationStatus } from "@/lib/products/visibility";
-import { planSellerProductEdit, type SellerEditPlan } from "@/lib/products/sellerProductUpdate";
+import { Timestamp } from "firebase-admin/firestore";
+import { planSellerProductEdit, type SellerEditContext, type SellerEditPlan } from "@/lib/products/sellerProductUpdate";
+import { listingTypeOf } from "@/lib/products/setContents";
+import { legacyComboTaxOf } from "@/lib/products/comboTax";
 import {
   BULK_EDIT_FIELDS,
   type BulkEditField,
@@ -67,15 +70,33 @@ export type EditDecision =
 export function decideEditRow(
   existing: Record<string, unknown>,
   values: Partial<Record<BulkEditField, string | number>>,
-  version: string
+  version: string,
+  /**
+   * The shared edit context (lib/products/sellerProductUpdate
+   * readSellerEditContext). REQUIRED for a Combo — its tax declarations are
+   * private (productTaxPrivate) and are judged by the same rules as the
+   * product form; without it a Combo row is refused, never planned blind.
+   */
+  ctx?: SellerEditContext
 ): EditDecision {
+  const isCombo = listingTypeOf(existing) === "set";
+  if (isCombo && !ctx) {
+    return { status: "error", errors: ["This Combo Product can't be checked right now. Please try again, or change it with Edit."] };
+  }
+  // A Combo's HSN / GST rate are private (productTaxPrivate): a row is
+  // compared with that declaration (or a legacy public copy), never with the
+  // absent public field — so re-sending the Combo's own values is "unchanged".
+  // The values are the seller's own; they go only to this seller.
+  const comboTax = isCombo ? ctx?.storedTax?.combo ?? legacyComboTaxOf(existing) ?? null : null;
+  const current = (f: BulkEditField): unknown =>
+    isCombo && (f === "hsn" || f === "gstRate") ? (comboTax ? (f === "hsn" ? comboTax.hsn || undefined : comboTax.gstRate ?? undefined) : undefined) : existing[f];
   const incoming: Record<string, unknown> = {};
   const changes: FieldChange[] = [];
   for (const f of BULK_EDIT_FIELDS) {
     if (values[f] === undefined) continue;
-    if (JSON.stringify(existing[f]) === JSON.stringify(values[f])) continue;
+    if (JSON.stringify(current(f)) === JSON.stringify(values[f])) continue;
     incoming[f] = values[f];
-    changes.push({ field: f, from: existing[f] ?? null, to: values[f] });
+    changes.push({ field: f, from: current(f) ?? null, to: values[f] });
   }
   if (changes.length === 0) return { status: "unchanged" };
 
@@ -92,7 +113,11 @@ export function decideEditRow(
     return { status: "error", errors: ["This product has variants — change its stock per variant with Edit."] };
   }
 
-  const plan = planSellerProductEdit(existing, incoming);
+  const plan = planSellerProductEdit(
+    existing,
+    incoming,
+    ctx ?? { sellerUid: typeof existing.vendorId === "string" ? existing.vendorId : "", now: Timestamp.now(), storedTax: null }
+  );
   if (!plan.ok) return { status: "error", errors: plan.errors || [plan.error] };
   return { status: "ready", changes, plan };
 }

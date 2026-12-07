@@ -9,6 +9,7 @@ import { useRouter } from "next/navigation";
 import type { Product } from "@/lib/products/product";
 import { productModerationStatus, type ModerationStatus } from "@/lib/products/visibility";
 import ProductImage from "@/components/ProductImage";
+import { setBadgeLabel, setDisplayOf } from "@/lib/products/setContentsForm";
 
 // Real moderation state (lib/products/visibility.ts), replacing the old
 // "Approved/Pending" badge that read the legacy `approved` boolean — which
@@ -467,6 +468,12 @@ export default function SellerProductsPage() {
                           <p className="mt-1 text-xs text-gray-500">
                             {product.brand || "No Brand"}
                           </p>
+                          {/* Combo listing badge (stored listingType "set"). */}
+                          {setDisplayOf(product).isSet ? (
+                            <span className="mt-1 inline-block rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
+                              {setBadgeLabel(setDisplayOf(product))}
+                            </span>
+                          ) : null}
                         </div>
                       </div>
                     </td>

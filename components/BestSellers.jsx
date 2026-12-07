@@ -4,6 +4,8 @@ import { useQuery } from "@tanstack/react-query";
 import { collection, getDocs, query, orderBy, limit } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { isProductVisible } from "@/lib/products/visibility";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
+import { setBadgeText, setPresentationOf } from "@/lib/storefront/setPresentation";
 import ProductCard from "./ProductCard";
 import { motion } from "framer-motion";
 
@@ -22,9 +24,11 @@ async function fetchBestSellers() {
     limit(BEST_SELLERS_LIMIT * 4)
   );
   const snapshot = await getDocs(q);
+  // Sets only when the server reports the purchase gate ON (fails closed).
+  const setPurchasable = await fetchSetPurchasable();
 
   return snapshot.docs
-    .filter((doc) => isProductVisible(doc.data()))
+    .filter((doc) => isProductVisible(doc.data(), { setPurchasable }))
     .slice(0, BEST_SELLERS_LIMIT)
     .map((doc) => ({
       ...doc.data(),
@@ -109,6 +113,7 @@ queryFn: fetchBestSellers,
     }
     stock={product.stock ?? 0}
     vendorId={product.vendorId}
+    setLabel={setBadgeText(setPresentationOf(product)) || undefined}
   />
 ))}
     

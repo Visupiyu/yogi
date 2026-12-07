@@ -10,9 +10,11 @@ import { Heart, Scale, Star } from "lucide-react";
 import { motion } from "framer-motion";
 import ProductImage from "@/components/ProductImage";
 
-type Props = { id:string; name:string; price:number; image:string; stock:number; vendorId?:string; };
+// setLabel: Combo badge text ("Combo · 3 pieces", lib/storefront/
+// setPresentation.ts) — absent for single products, whose card is unchanged.
+type Props = { id:string; name:string; price:number; image:string; stock:number; vendorId?:string; setLabel?:string; };
 
-export default function ProductCard({ id, name, price, image, stock, vendorId
+export default function ProductCard({ id, name, price, image, stock, vendorId, setLabel
 }:Props){
   const addToWishlist = ()=>{
 
@@ -100,7 +102,8 @@ export default function ProductCard({ id, name, price, image, stock, vendorId
     
     else{
 
-      existingCart.push({ id, name, price, image, stock, qty:1 });
+      // setLabel is display-only (the server re-reads the product).
+      existingCart.push({ id, name, price, image, stock, qty:1, ...(setLabel ? { setLabel } : {}) });
 
     }
 
@@ -324,6 +327,12 @@ to-gray-50
           </h3>
 
         </Link>
+
+        {setLabel ? (
+          <span className="mt-1 inline-block rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
+            {setLabel}
+          </span>
+        ) : null}
  {/* PRICE + DETAILS */}
 
 <div className="flex mt-3">

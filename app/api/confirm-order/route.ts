@@ -5,6 +5,15 @@ import { Timestamp } from "firebase-admin/firestore";
 import { mintNumbers } from "@/lib/humanIds";
 import { computeLineTaxSnapshot } from "@/lib/sellerTax";
 import {
+  ORDER_COMBO_ITEMS_PRIVATE_COLLECTION,
+  ORDER_TAX_PRIVATE_COLLECTION,
+  PRODUCT_TAX_PRIVATE_COLLECTION,
+  invoiceTaxOf,
+  orderTaxLineOf,
+  parseOrderComboItemsLines,
+  type OrderTaxPrivateLine,
+} from "@/lib/products/comboTax";
+import {
   ADMIN_CONFIRM_HOURS,
   MAX_DELIVERY_HOURS,
 } from "@/lib/orderTiming";
@@ -195,13 +204,58 @@ export async function POST(request: Request) {
       const productSnaps = await Promise.all(
         productIds.map((id) => tx.get(db.collection("products").doc(id)))
       );
+      // Stage 5A: a Combo's seller-declared HSN / GST rate is kept off the
+      // public product, in productTaxPrivate/{id} (lib/products/comboTax.ts),
+      // so it is read from there — still before any write. A single product's
+      // tax is read from the product exactly as before (invoiceTaxOf).
+      const productDocs: Record<string, unknown> = {};
+      productSnaps.forEach((s, i) => {
+        productDocs[productIds[i]] = s.exists ? s.data() || {} : null;
+      });
+      // The product a line is for. Mobile lines keep the cart document's id
+      // in `id` and the product's in `productId`; the invoice lookup below is
+      // left exactly as it was (by `id`), and only the admin-only Stage 5A
+      // record uses productId — so a mobile Combo line's item declarations
+      // are frozen too. Extra product reads happen here, before any write.
+      const lineProductId = (it: Record<string, unknown>) =>
+        typeof it?.productId === "string" && it.productId
+          ? it.productId
+          : typeof it?.id === "string"
+          ? it.id
+          : "";
+      const extraIds = [
+        ...new Set(orderItems.map(lineProductId).filter((id) => id && !(id in productDocs))),
+      ];
+      const extraSnaps = await Promise.all(
+        extraIds.map((id) => tx.get(db.collection("products").doc(id)))
+      );
+      extraSnaps.forEach((s, i) => {
+        productDocs[extraIds[i]] = s.exists ? s.data() || {} : null;
+      });
+      const comboProductIds = Object.keys(productDocs).filter(
+        (id) => (productDocs[id] as { listingType?: unknown } | null)?.listingType === "set"
+      );
+      const comboTaxSnaps = await Promise.all(
+        comboProductIds.map((id) => tx.get(db.collection(PRODUCT_TAX_PRIVATE_COLLECTION).doc(id)))
+      );
+      const comboTaxDocs: Record<string, unknown> = {};
+      comboTaxSnaps.forEach((s, i) => {
+        comboTaxDocs[comboProductIds[i]] = s.exists ? s.data() : null;
+      });
+      // What each Combo line actually contained when the order was PLACED,
+      // with its opaque item ids (admin-only orderComboItemsPrivate/{orderId},
+      // written in the transaction that created the order). Read only for an
+      // order with a Combo product, still before any write. Absent for an
+      // order placed before the record existed.
+      const comboItemsSnap = comboProductIds.length > 0
+        ? await tx.get(db.collection(ORDER_COMBO_ITEMS_PRIVATE_COLLECTION).doc(orderId))
+        : null;
+      const purchasedLines = parseOrderComboItemsLines(
+        comboItemsSnap?.exists ? comboItemsSnap.data()?.lines : undefined
+      );
       const productTax: Record<string, { gstRate: number; hsn: string }> = {};
       productSnaps.forEach((s, i) => {
-        const d = (s.data() || {}) as { gstRate?: unknown; hsn?: unknown };
-        productTax[productIds[i]] = {
-          gstRate: Number(d.gstRate) || 0,
-          hsn: typeof d.hsn === "string" ? d.hsn : "",
-        };
+        productTax[productIds[i]] = invoiceTaxOf(s.data() || {}, comboTaxDocs[productIds[i]] ?? null);
       });
 
       const vendorIds = seeds.map((seed) => seed.vendorId);
@@ -307,6 +361,24 @@ export async function POST(request: Request) {
         sellers: sellerTaxByVendor,
       };
 
+      // Stage 5A: the ITEM-level declarations of every Combo line, frozen at
+      // this confirmation. The items are the ones PURCHASED (the order-time
+      // record read above), each matched to its declaration by item id only;
+      // a line with no order-time record is marked UNAVAILABLE, never filled
+      // from the product's current contents. They go ONLY to the admin-only
+      // orderTaxPrivate/{orderId}
+      // — never into the order (which the customer and delivery partner read)
+      // or its taxSnapshot, which keeps just the Combo-level HSN / rate the
+      // invoice needs (D-c). Single-product orders write nothing here.
+      const orderTaxLines: OrderTaxPrivateLine[] = [];
+      orderItems.forEach((it, lineIndex) => {
+        const pid = lineProductId(it);
+        if (!pid || !(pid in comboTaxDocs)) return;
+        const purchased = purchasedLines.find((p) => p.lineIndex === lineIndex) ?? null;
+        const line = orderTaxLineOf(lineIndex, pid, productDocs[pid], comboTaxDocs[pid], purchased);
+        if (line) orderTaxLines.push(line);
+      });
+
       // One record per vendor, sharing the confirmation instant so no second
       // timing system is introduced. Any that somehow already exist are left
       // exactly as they are.
@@ -342,6 +414,14 @@ export async function POST(request: Request) {
 
         updatedAt: confirmedAt,
       });
+
+      if (orderTaxLines.length > 0) {
+        tx.set(db.collection(ORDER_TAX_PRIVATE_COLLECTION).doc(orderId), {
+          orderId,
+          capturedAt: confirmedAt,
+          lines: orderTaxLines,
+        });
+      }
 
       return {
         kind: "confirmed",

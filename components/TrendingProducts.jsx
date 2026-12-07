@@ -13,7 +13,9 @@ import {
 
 import { db } from "@/lib/firebase";
 import { isProductVisible } from "@/lib/products/visibility";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 import ProductImage from "@/components/ProductImage";
+import ComboBadge from "@/components/products/ComboBadge";
 
 const TRENDING_LIMIT = 8;
 
@@ -27,9 +29,11 @@ async function fetchTrendingProducts() {
   );
 
   const snapshot = await getDocs(q);
+  // Sets only when the server reports the purchase gate ON (fails closed).
+  const setPurchasable = await fetchSetPurchasable();
 
   return snapshot.docs
-    .filter((doc) => isProductVisible(doc.data()))
+    .filter((doc) => isProductVisible(doc.data(), { setPurchasable }))
     .slice(0, TRENDING_LIMIT)
     .map((doc) => ({
       ...doc.data(),
@@ -206,6 +210,7 @@ export default function TrendingProducts() {
                     product.title ||
                     "Product"}
                 </h3>
+                <ComboBadge product={product} />
 
                 {/* PRICE */}
                 <p className="mt-2 font-bold text-gray-900">

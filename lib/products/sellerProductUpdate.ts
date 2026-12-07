@@ -16,19 +16,44 @@
 //     product sends it back to "pending" review, hidden, with an admin
 //     notification.
 //
-// Moved here unchanged from app/api/seller/update-product/route.ts. Ownership
-// and the seller-account check stay with each caller (they read the product
-// inside their own transaction and must refuse another seller's product
-// before planning anything).
+//   - Combo ("set") products (Stage 2 / 5A, ported here at integration):
+//     the listing type is fixed and set contents are validated
+//     (lib/products/setContents); a Combo's seller-declared tax information
+//     (its own hsn / gstRate and every item's declaration) is PRIVATE — it
+//     lives in productTaxPrivate/{id} and is never written onto the public
+//     product; gstPercent cannot be set for a Combo (Fix 1); legacy public
+//     copies are proven consistent first, then moved off the product in the
+//     same transaction; an HSN / GST change is re-reviewed like content.
+//     Every caller must pass the SellerEditContext (readSellerEditContext,
+//     read inside its transaction) — a Combo is never planned without it.
+//   - the seller's cost price is private (PR #20): it is written to
+//     productPrivate/{id}, never to the public product.
+//
+// Ownership and the seller-account check stay with each caller (they read
+// the product inside their own transaction and must refuse another seller's
+// product before planning anything).
 
-import { Timestamp, type DocumentReference, type Firestore, type Transaction } from "firebase-admin/firestore";
+import { FieldValue, Timestamp, type DocumentReference, type Firestore, type Transaction } from "firebase-admin/firestore";
+import { listingTypeOf, validateListingForUpdate } from "@/lib/products/setContents";
+import {
+  COMBO_PRIVATE_PRODUCT_FIELDS,
+  COMBO_TAX_NEEDS_REVIEW_MESSAGE,
+  PRODUCT_TAX_PRIVATE_COLLECTION,
+  RE_REVIEW_COMBO_TAX,
+  RE_REVIEW_ITEM_TAX,
+  checkLegacyComboTax,
+  legacyComboTaxOf,
+  parseProductTaxPrivate,
+  planComboTax,
+  type ProductTaxPrivate,
+} from "@/lib/products/comboTax";
 import {
   deriveDiscountPercent,
   pricePolicyFieldsChanged,
   validateSellerProductMoney,
   validateSellerProductPricing,
 } from "@/lib/products/sellerProductValidation";
-import { reReviewFieldsChanged } from "@/lib/products/sellerProductFields";
+import { reReviewFieldsChanged, stableStringify } from "@/lib/products/sellerProductFields";
 import { isApprovedForSale } from "@/lib/products/visibility";
 import {
   PRODUCT_CATEGORY_FIELDS,
@@ -60,9 +85,49 @@ export const SELLER_EDIT_SERVER_OWNED_FIELDS = new Set([
   "moderatedBy",
 ]);
 
+/**
+ * What a seller edit needs besides the product itself, read by the caller
+ * INSIDE its transaction (before any write): the acting seller's verified uid,
+ * one timestamp for the whole edit, and — for a Combo — its private tax
+ * record (null when it has none yet; a pre-Stage-5A Combo).
+ */
+export type SellerEditContext = {
+  sellerUid: string;
+  now: Timestamp;
+  storedTax: ProductTaxPrivate<Timestamp> | null;
+};
+
+/**
+ * Reads the SellerEditContext for `existing` (the product read in `tx`).
+ * `tx` null is only for a read-only PREVIEW (Bulk Edit "check"); every write
+ * re-reads it inside its own transaction.
+ */
+export async function readSellerEditContext(
+  tx: Transaction | null,
+  db: Firestore,
+  productId: string,
+  existing: Record<string, unknown>,
+  sellerUid: string
+): Promise<SellerEditContext> {
+  const storedTax =
+    listingTypeOf(existing) === "set"
+      ? await (async () => {
+          const taxRef = db.collection(PRODUCT_TAX_PRIVATE_COLLECTION).doc(productId);
+          return parseProductTaxPrivate<Timestamp>((tx ? await tx.get(taxRef) : await taxRef.get()).data());
+        })()
+      : null;
+  return { sellerUid, now: Timestamp.now(), storedTax };
+}
+
+/** The Combo part of a plan: the private record to store and the public tax copies to remove. */
+export type ComboEditWrite = {
+  taxDoc: ProductTaxPrivate<Timestamp> | null;
+  legacyPublicTaxFields: string[];
+};
+
 export type SellerEditPlan =
-  | { ok: true; changes: Record<string, unknown>; reReview: string[] }
-  | { ok: false; status: number; error: string; errors?: string[] };
+  | { ok: true; changes: Record<string, unknown>; reReview: string[]; now: Timestamp; combo: ComboEditWrite | null }
+  | { ok: false; status: number; error: string; errors?: string[]; code?: string };
 
 /**
  * What a seller edit of `existing` with `incoming` (already limited to seller
@@ -71,15 +136,80 @@ export type SellerEditPlan =
  */
 export function planSellerProductEdit(
   existing: Record<string, unknown>,
-  incoming: Record<string, unknown>
+  incoming: Record<string, unknown>,
+  ctx: SellerEditContext
 ): SellerEditPlan {
+  // Stage 5A — a Combo's seller-declared tax information is PRIVATE
+  // (lib/products/comboTax.ts): its own hsn / gstRate and every item's
+  // declaration live in productTaxPrivate/{id} (ctx.storedTax, read by the
+  // caller inside its transaction) and are rewritten in that same
+  // transaction. They are taken out of the fields compared and written on
+  // the public product, which never stores them for a Combo. A single
+  // product is untouched by all of this.
+  const isCombo = listingTypeOf(existing) === "set";
+  const storedTax = isCombo ? ctx.storedTax : null;
+  const comboTaxInput: { hsn?: unknown; gstRate?: unknown } = {};
+  let incomingFields = incoming;
+  if (isCombo) {
+    // Fix 1: gstPercent (a legacy mobile field the order lines copy) can never
+    // be set for a Combo — re-sending the stored value unchanged is not an edit.
+    if (incoming.gstPercent !== undefined && JSON.stringify(incoming.gstPercent) !== JSON.stringify(existing.gstPercent)) {
+      return { ok: false, status: 400, error: "A Combo's GST rate is set with gstRate only.", code: "COMBO_TAX_FIELD_NOT_ALLOWED" };
+    }
+    if (incoming.hsn !== undefined && typeof incoming.hsn !== "string") {
+      return { ok: false, status: 400, error: "The Combo's HSN code must be text." };
+    }
+    comboTaxInput.hsn = incoming.hsn;
+    comboTaxInput.gstRate = incoming.gstRate;
+    incomingFields = { ...incoming };
+    delete incomingFields.hsn;
+    delete incomingFields.gstRate;
+
+    // Every successful Combo edit removes the legacy public hsn / gstRate /
+    // gstPercent / comboTaxReview (writeSellerProductEdit). Before anything is
+    // written, prove those legacy values and any private record agree with
+    // the authoritative Combo rate and belong to this seller; otherwise refuse
+    // the whole edit (lib/products/comboTax.ts checkLegacyComboTax). The
+    // reason is internal; the seller sees a message with no tax values in it.
+    const legacyCheck = checkLegacyComboTax(existing, storedTax, ctx.sellerUid);
+    if (!legacyCheck.ok) {
+      return { ok: false, status: 409, error: COMBO_TAX_NEEDS_REVIEW_MESSAGE, code: "COMBO_TAX_NEEDS_REVIEW" };
+    }
+  }
+
+  // Listing type and set contents (lib/products/setContents.ts): the listing
+  // type is fixed at creation — it may be re-sent only unchanged and is never
+  // written by an edit — and only a set may send contents, which must be
+  // valid. Refused outright, like the category lock.
+  const listing = validateListingForUpdate(existing, incoming, storedTax);
+  if (!listing.ok) {
+    return {
+      ok: false,
+      status: listing.status,
+      error: listing.error,
+      ...(listing.errors ? { errors: listing.errors } : {}),
+      ...(listing.code ? { code: listing.code } : {}),
+    };
+  }
+
   // Only fields the seller actually changed are written. A field whose
   // stored value is a Firestore Timestamp is server-owned (it cannot
   // survive the JSON round trip intact), so it is never written back.
   const changes: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(incoming)) {
+  for (const [key, value] of Object.entries(incomingFields)) {
     if (SELLER_EDIT_SERVER_OWNED_FIELDS.has(key)) continue;
     if (value === undefined) continue;
+    if (key === "listingType") continue; // validated unchanged above
+    if (key === "setContents") {
+      // Contents re-sent exactly as stored come back with no setContents (not
+      // an edit, never re-validated, never written). Changed contents come
+      // back validated and normalised; compared key-order-independently, so a
+      // normalisation-only difference is not a change.
+      if (listing.setContents !== undefined && stableStringify(existing.setContents) !== stableStringify(listing.setContents)) {
+        changes.setContents = listing.setContents;
+      }
+      continue;
+    }
     if (existing[key] instanceof Timestamp) continue;
     if (JSON.stringify(existing[key]) === JSON.stringify(value)) continue;
     changes[key] = value;
@@ -108,8 +238,19 @@ export function planSellerProductEdit(
   // from the resulting MRP and sellingPrice.
   delete changes.discount;
 
-  // Validate the document as it will be AFTER this write.
-  const after = { ...existing, ...changes };
+  // Validate the document as it will be AFTER this write. For a Combo the
+  // GST rate checked is its (private) Combo-level declaration after this edit
+  // — the same required, shared-list rule a single product meets.
+  const comboGstRateAfter = isCombo
+    ? comboTaxInput.gstRate !== undefined
+      ? comboTaxInput.gstRate
+      : storedTax?.combo.gstRate ?? legacyComboTaxOf(existing)?.gstRate ?? undefined
+    : undefined;
+  const after: Record<string, unknown> = {
+    ...existing,
+    ...changes,
+    ...(isCombo ? { gstRate: comboGstRateAfter } : {}),
+  };
   const validation = validateSellerProductMoney(after);
   if (!validation.ok) {
     return { ok: false, status: 400, error: validation.errors.join("\n"), errors: validation.errors };
@@ -141,10 +282,41 @@ export function planSellerProductEdit(
   // (the discount claim). Selling-price/stock/tax edits do not. A
   // pending or rejected product keeps its state (a rejected one
   // is resubmitted explicitly: app/api/seller/product-status).
+  // Stage 5A: the Combo's private record after this edit. Unchanged item
+  // declarations keep their status; whitespace-only HSN differences are not
+  // changes. Any public copy left from before Stage 5A is removed from the
+  // product in the same write (moved, value unchanged unless this edit
+  // changes it).
+  const comboPlan = isCombo
+    ? planComboTax<Timestamp>({
+        vendorId: ctx.sellerUid,
+        existing: storedTax,
+        legacy: legacyComboTaxOf(existing),
+        comboInput: comboTaxInput,
+        items: listing.itemTax,
+        now: ctx.now,
+        create: false,
+      })
+    : null;
+  // A change to any HSN code or GST rate — an item's or the Combo's own — is
+  // re-reviewed like content (Stage 5A policy); single products are judged
+  // exactly as before.
   const reReview = isApprovedForSale(existing)
-    ? reReviewFieldsChanged(existing, { ...existing, ...changes })
+    ? [
+        ...reReviewFieldsChanged(existing, { ...existing, ...changes }),
+        ...(comboPlan?.itemTaxChanged ? [RE_REVIEW_ITEM_TAX] : []),
+        ...(comboPlan?.comboChanged ? [RE_REVIEW_COMBO_TAX] : []),
+      ]
     : [];
-  return { ok: true, changes, reReview };
+  const combo: ComboEditWrite | null = isCombo
+    ? {
+        taxDoc: comboPlan?.needsWrite ? comboPlan.doc : null,
+        legacyPublicTaxFields: COMBO_PRIVATE_PRODUCT_FIELDS.filter((field) =>
+          Object.prototype.hasOwnProperty.call(existing, field)
+        ),
+      }
+    : null;
+  return { ok: true, changes, reReview, now: ctx.now, combo };
 }
 
 /** Writes a planned edit inside `tx` (the caller has read `ref` in `tx`). */
@@ -153,12 +325,35 @@ export function writeSellerProductEdit(
   db: Firestore,
   ref: DocumentReference,
   existing: Record<string, unknown>,
-  plan: { changes: Record<string, unknown>; reReview: string[] }
+  plan: { changes: Record<string, unknown>; reReview: string[]; now: Timestamp; combo: ComboEditWrite | null }
 ): void {
-  const { changes, reReview } = plan;
-  const now = Timestamp.now();
+  const { changes: allChanges, reReview, now, combo } = plan;
+  // The seller's cost price is private (products are publicly readable): it is
+  // written to the productPrivate/{id} companion (readable only by the
+  // product's own seller and admins). A legacy copy still on the public
+  // document is moved there by ANY edit — value unchanged unless this edit
+  // sets a new one — and removed from the product in the same transaction.
+  // (Every writer that sets productPrivate.costPrice removes the public copy
+  // in the same write, so a public copy is never newer than the private one.)
+  const { costPrice: newCost, ...changes } = allChanges;
+  const legacyPublicCost = Object.prototype.hasOwnProperty.call(existing, "costPrice");
+  const costPrice = newCost !== undefined ? newCost : legacyPublicCost ? existing.costPrice : undefined;
+  if (costPrice !== undefined && costPrice !== null) {
+    tx.set(db.collection("productPrivate").doc(ref.id),
+      { costPrice, vendorId: existing.vendorId ?? null, updatedAt: now }, { merge: true });
+  }
+  // Stage 5A: the Combo's private tax record, and the removal of any legacy
+  // public tax copy, in this same transaction.
+  if (combo?.taxDoc) {
+    tx.set(db.collection(PRODUCT_TAX_PRIVATE_COLLECTION).doc(ref.id), combo.taxDoc);
+  }
+  const legacyPublicTaxDeletes = Object.fromEntries(
+    (combo?.legacyPublicTaxFields ?? []).map((field) => [field, FieldValue.delete()])
+  );
   tx.update(ref, {
     ...changes,
+    ...legacyPublicTaxDeletes,
+    ...(legacyPublicCost ? { costPrice: FieldValue.delete() } : {}),
     ...(reReview.length > 0
       ? {
           approvalStatus: "pending",

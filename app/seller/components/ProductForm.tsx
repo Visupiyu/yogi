@@ -1,5 +1,6 @@
 "use client";
 import { MAX_RETURN_DAYS, MIN_RETURN_DAYS } from "@/lib/returnEligibility";
+import { GST_RATE_OPTIONS } from "@/lib/tax/gstRates";
 import { useState, useMemo, useEffect, useRef } from "react";
 import { Product } from "@/lib/products/product";
 import { generateSKU, generateSlug } from "@/lib/products/helpers";
@@ -16,6 +17,21 @@ import BrandSelector from "./BrandSelector";
 import VariantSelector from "./VariantSelector";
 import SpecificationForm from "./SpecificationForm";
 import ProductPreview from "./ProductPreview";
+import SetContentsEditor from "./SetContentsEditor";
+import {
+  COMBO_CATEGORY_BLOCKED_MESSAGE,
+  comboCategoryBlocked,
+  listingTypeOf,
+  type ListingType,
+} from "@/lib/products/setContents";
+import {
+  applyListingFields,
+  emptySetRow,
+  setContentsForSubmit,
+  setContentsToRows,
+  type SetContentsRow,
+} from "@/lib/products/setContentsForm";
+import { isApprovedForSale } from "@/lib/products/visibility";
 import {validateProduct} from "@/lib/products/validation";
 import { findDuplicateVariantGroups } from "@/lib/products/variantSelection";
 import {
@@ -260,6 +276,61 @@ const [imagePreviews, setImagePreviews] = useState<string[]>(
   const [showAssistant, setShowAssistant] = useState(false);
 
   // ==========================================
+  // Set / Combo listing (lib/products/setContents.ts)
+  // ==========================================
+  //
+  // The listing type is chosen ONCE, on a new product, and only when the
+  // server reports that set creation is switched on (GET
+  // /api/seller/set-products-availability — display only; create-product
+  // enforces the switch itself). An existing product's type is fixed and
+  // shown read-only. A single product never sends listingType/setContents.
+  const storedListingType: ListingType = isEditing ? listingTypeOf(existingProduct) : "single";
+  const [setCreationAvailable, setSetCreationAvailable] = useState(false);
+  const [setRows, setSetRows] = useState<SetContentsRow[]>(() =>
+    storedListingType === "set"
+      ? setContentsToRows((existingProduct as { setContents?: unknown } | undefined)?.setContents)
+      : [emptySetRow(), emptySetRow()]
+  );
+  const listingType: ListingType = isEditing
+    ? storedListingType
+    : product.listingType === "set"
+      ? "set"
+      : "single";
+
+  useEffect(() => {
+    if (isEditing) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const user = auth.currentUser;
+        if (!user) return;
+        const res = await fetch("/api/seller/set-products-availability", {
+          headers: { Authorization: `Bearer ${await user.getIdToken()}` },
+        });
+        const data = (await res.json().catch(() => ({}))) as { enabled?: unknown };
+        if (!cancelled) setSetCreationAvailable(res.ok && data.enabled === true);
+      } catch {
+        // Unavailable means "single products only" — the existing form.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isEditing]);
+
+  const chooseListingType = (type: ListingType) => {
+    if (isEditing) return; // fixed after creation
+    setProduct((current) => {
+      const next = { ...current } as Product;
+      if (type === "set") next.listingType = "set";
+      else delete next.listingType;
+      delete next.setContents;
+      return next;
+    });
+    setError("");
+  };
+
+  // ==========================================
   // Start Fresh
   // ==========================================
 
@@ -278,6 +349,7 @@ const [imagePreviews, setImagePreviews] = useState<string[]>(
     setImagePreviews([]);
 
     setProduct(defaultProduct);
+    setSetRows([emptySetRow(), emptySetRow()]);
     setPrefilled(false);
 
     setError("");
@@ -541,7 +613,7 @@ const handleSubmit = async (
   }
 
   // GST classification is required per product — the seller must pick a slab.
-  if (![0, 5, 12, 18, 28].includes(Number(product.gstRate))) {
+  if (!GST_RATE_OPTIONS.includes(Number(product.gstRate))) {
     setError("Select the product's GST rate.");
     return;
   }
@@ -583,6 +655,33 @@ const handleSubmit = async (
         "\nRemove the extra copies, then save again."
     );
     return;
+  }
+
+  // Set contents — checked with the server's own validator before any image
+  // is uploaded (lib/products/setContentsForm.ts). Contents an edit did not
+  // touch are sent exactly as stored and not re-checked, matching the
+  // server's unchanged-contents rule. The server remains the authority.
+  let setContentsPayload: unknown = undefined;
+  if (listingType === "set") {
+    // Temporary Grocery restriction — the server enforces the same rule
+    // (lib/products/setContents.ts comboCategoryBlocked); checked here so the
+    // seller is told before any image is uploaded.
+    const categoryChanged =
+      !isEditing ||
+      product.categoryId !== (existingProduct as { categoryId?: unknown } | undefined)?.categoryId;
+    if (categoryChanged && comboCategoryBlocked(product.categoryId)) {
+      setError(COMBO_CATEGORY_BLOCKED_MESSAGE);
+      return;
+    }
+    const setCheck = setContentsForSubmit(
+      setRows,
+      isEditing ? (existingProduct as { setContents?: unknown } | undefined)?.setContents : undefined
+    );
+    if (!setCheck.ok) {
+      setError(setCheck.errors.join("\n"));
+      return;
+    }
+    setContentsPayload = setCheck.setContents;
   }
 
   // At least one image is required for a brand-new product; when editing,
@@ -692,7 +791,12 @@ const handleSubmit = async (
       // them. Anything the seller did enter is sent and validated strictly.
       const updatePayload = sellerEditPayload(
         existingProduct as unknown as Record<string, unknown>,
-        finalProduct as unknown as Record<string, unknown>
+        // The stored listing type (re-sent unchanged for a set; never for a
+        // single product) and the set contents from the editor.
+        applyListingFields(finalProduct as unknown as Record<string, unknown>, {
+          listingType,
+          setContents: setContentsPayload,
+        })
       );
       const editUser = auth.currentUser;
       if (!editUser) {
@@ -753,7 +857,14 @@ const handleSubmit = async (
         // Only the seller product fields: vendorId/vendorName, counters and
         // moderation flags are server-owned and would be refused.
         body: JSON.stringify({
-          product: pickSellerProductFields(newProductPayload as unknown as Record<string, unknown>),
+          product: pickSellerProductFields(
+            // A set carries listingType "set" and its contents; a single
+            // product carries neither key.
+            applyListingFields(newProductPayload as unknown as Record<string, unknown>, {
+              listingType,
+              setContents: setContentsPayload,
+            })
+          ),
         }),
       });
       if (!response.ok) {
@@ -823,6 +934,73 @@ className="space-y-8"
       Start Fresh
     </button>
 
+  </div>
+)}
+
+{/* ========================================== */}
+{/* Listing type (Single Product / Combo Product) — shown only when it applies */}
+{/* Stored value for a Combo stays listingType "set". */}
+{/* ========================================== */}
+
+{(isEditing ? listingType === "set" : setCreationAvailable) && (
+  <div className="rounded-xl border bg-white p-4 sm:p-6 shadow-sm">
+    <h2 className="mb-4 text-2xl font-bold">What are you listing?</h2>
+    {isEditing ? (
+      <p className="text-sm text-gray-700">
+        <span className="font-semibold">Combo Product.</span> The listing type is fixed once a product is
+        created. To sell these items separately, create a new Single Product listing.
+      </p>
+    ) : (
+      <div className="space-y-3">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2" role="radiogroup" aria-label="Listing type">
+          {(
+            [
+              {
+                type: "single" as ListingType,
+                title: "Single Product",
+                body: "One item sold on its own. Selling price ₹499 or more.",
+              },
+              {
+                type: "set" as ListingType,
+                title: "Combo Product",
+                body:
+                  "Several items sold together as ONE product with its own price, variants, images and stock. " +
+                  "Items may be worth less than ₹499 each; the complete Combo price must be ₹499 or more.",
+              },
+            ]
+          ).map((option) => {
+            const selected = listingType === option.type;
+            return (
+              <button
+                key={option.type}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                onClick={() => chooseListingType(option.type)}
+                className={`rounded-xl border-2 p-4 text-left transition ${
+                  selected ? "border-blue-600 bg-blue-50 shadow" : "border-gray-200 bg-white hover:border-gray-400"
+                }`}
+              >
+                <span className="block text-lg font-bold">{option.title}</span>
+                <span className="mt-1 block text-sm text-gray-600">{option.body}</span>
+              </button>
+            );
+          })}
+        </div>
+        <p className="text-xs text-gray-500">This can&apos;t be changed after the product is created.</p>
+      </div>
+    )}
+  </div>
+)}
+
+{listingType === "set" && (
+  <div className="rounded-xl border bg-white p-4 sm:p-6 shadow-sm">
+    <h2 className="mb-6 text-2xl font-bold">Combo Contents</h2>
+    <SetContentsEditor
+      rows={setRows}
+      onChange={setSetRows}
+      showReReviewNote={isEditing && isApprovedForSale(existingProduct)}
+    />
   </div>
 )}
 
@@ -1078,7 +1256,7 @@ className="w-full rounded-lg border p-3"
 
 error && (
 
-<div className="rounded-lg bg-red-100 p-4 text-red-700">
+<div className="whitespace-pre-line rounded-lg bg-red-100 p-4 text-red-700">
 
 {error}
 
@@ -1245,6 +1423,13 @@ Pricing
 
 </h2>
 
+{listingType === "set" && (
+  <p className="mb-4 rounded-lg bg-blue-50 p-3 text-sm text-blue-800">
+    The complete Combo selling price (and every variant&apos;s price) must be ₹499 or more. Individual
+    items may be worth less. Delivery charges do not count towards the ₹499.
+  </p>
+)}
+
 <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-4">
 
 {/* MRP */}
@@ -1295,7 +1480,7 @@ className="w-full rounded-lg border p-3"
     className="w-full rounded-lg border p-3"
   >
     <option value="">Select GST rate</option>
-    {[0, 5, 12, 18, 28].map((r) => (
+    {GST_RATE_OPTIONS.map((r) => (
       <option key={r} value={r}>
         {r}%
       </option>

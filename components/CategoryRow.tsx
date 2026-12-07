@@ -56,6 +56,7 @@ export default function CategoryRow({ title, products }: any) {
               image={product.image}
               stock={product.stock}
               vendorId={product.vendorId}
+              setLabel={product.setLabel}
             />
           </div>
         ))}

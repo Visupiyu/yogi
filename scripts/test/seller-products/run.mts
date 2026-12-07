@@ -100,7 +100,7 @@ const COLLECTIONS = [
   "cart", "paymentIntents", "orders", "sellerOrders", "products", "notifications", "unmatchedPayments",
   "vendors", "settings", "coupons", "couponRedemptions", "counters", "rateLimits", "withdrawals",
   "vendor_payouts", "itemRequests", "returns", "users", "deliveryJobs", "adminLogs", "audit_logs",
-  "productReviews",
+  "productReviews", "vendors_public",
 ];
 async function clearAll() { for (const name of COLLECTIONS) await db.recursiveDelete(db.collection(name)); }
 
@@ -398,6 +398,97 @@ try {
     stranger.status === 403 && own.status === 200 && pr1.rating === 2 && pr1.reviewCount === 2 &&
     missing.status === 404 && adminSync.status === 200 && pr2.rating === 1 && pr2.reviewCount === 1,
     `stranger=${stranger.status} own=${own.status} rating=${pr1?.rating}/${pr1?.reviewCount} admin=${pr2?.rating}/${pr2?.reviewCount}`);
+
+  // ============ 20-26. Canonical seller check (lib/sellerApproval) on all three routes ============
+  // Every vendors record for the uid, the legacy vendors/{uid} document and the
+  // vendors_public mirror are judged — never the first record alone. Fixture doc
+  // ids are chosen so the GOOD record sorts FIRST ("0…" before "z…"): a
+  // first-record check would let each of these through.
+  const PD = "seller_auth_pending";
+  const DUP = "seller_auth_dup_blocked";
+  const DUPOK = "seller_auth_dup_ok";
+  const DUPGST = "seller_auth_dup_gst";
+  const MIR = "seller_auth_mirror";
+  const LEG = "seller_auth_legacy";
+  const vrec = (uid: string, status: string, taxProfile: Record<string, unknown> = { gstStatus: "UNREGISTERED" }) =>
+    ({ uid, email: `${uid}@example.com`, businessName: `Biz ${uid}`, fullName: `Owner ${uid}`, status, kycStatus: status, taxProfile });
+  await db.collection("vendors").doc(`0_${PD}`).set(vrec(PD, "Pending"));
+  await db.collection("vendors").doc(`0_${DUP}`).set(vrec(DUP, "Approved"));
+  await db.collection("vendors").doc(`z_${DUP}`).set(vrec(DUP, "Blocked"));
+  await db.collection("vendors").doc(`0_${DUPOK}`).set(vrec(DUPOK, "Approved"));
+  await db.collection("vendors").doc(`z_${DUPOK}`).set(vrec(DUPOK, "Approved"));
+  await db.collection("vendors").doc(`0_${DUPGST}`).set(vrec(DUPGST, "Approved"));
+  await db.collection("vendors").doc(`z_${DUPGST}`).set(vrec(DUPGST, "Approved", { gstStatus: "REGISTERED", gstin: "" }));
+  await db.collection("vendors").doc(`0_${MIR}`).set(vrec(MIR, "Approved"));
+  await db.collection("vendors_public").doc(MIR).set({ status: "Blocked" });
+  await db.collection("vendors").doc(`0_${LEG}`).set(vrec(LEG, "Approved"));
+  await db.collection("vendors").doc(LEG).set({ status: "Blocked" }); // legacy vendors/{uid}, no uid field
+  // For each seller: an approved live product (edit), an archived-from-live one
+  // (restore) and a rejected one (resubmit).
+  for (const uid of [PD, DUP, DUPOK, DUPGST, MIR, LEG]) {
+    const base = { ...VALID, vendorId: uid, vendorName: `Biz ${uid}`, sales: 0 };
+    await db.collection("products").doc(`pa_${uid}`).set({ ...base, approvalStatus: "approved", approved: true, active: true });
+    await db.collection("products").doc(`parc_${uid}`).set({ ...base, approvalStatus: "approved", approved: true, active: false, archived: true, archivedFromStatus: "live" });
+    await db.collection("products").doc(`prej_${uid}`).set({ ...base, approvalStatus: "rejected", approved: false, active: false, rejectionReason: "Fix photos" });
+  }
+  const productsOf = async (uid: string) => (await db.collection("products").where("vendorId", "==", uid).get()).size;
+  const refused = async (uid: string) => {
+    const before = await productsOf(uid);
+    const c = await create(uid, { ...VALID, title: `New ${uid}`, slug: `new-${uid}` });
+    const u = await update(uid, `pa_${uid}`, { stock: 3 });
+    const un = await status(uid, `parc_${uid}`, "unarchive");
+    const rs = await status(uid, `prej_${uid}`, "resubmit");
+    const unchanged = (await productsOf(uid)) === before && (await getP(`pa_${uid}`)).stock === 20 &&
+      (await getP(`parc_${uid}`)).archived === true && (await getP(`prej_${uid}`)).approvalStatus === "rejected";
+    return { ok: c.status === 403 && u.status === 403 && un.status === 403 && rs.status === 403 && unchanged,
+      detail: `create=${c.status} update=${u.status} unarchive=${un.status} resubmit=${rs.status} unchanged=${unchanged}` };
+  };
+
+  const pd = await refused(PD);
+  record("20 a Pending seller is refused (403) by create, update, unarchive and resubmit; nothing is written", pd.ok, pd.detail);
+
+  const dup = await refused(DUP);
+  const dupArchive = await status(DUP, `pa_${DUP}`, "archive");
+  record("21 duplicate vendor records (first Approved, second Blocked) fail closed on create, update, unarchive and resubmit (403, nothing written); the owner may still take a product OFF sale (archive 200, unchanged behaviour)",
+    dup.ok && dupArchive.status === 200 && (await getP(`pa_${DUP}`)).archived === true && (await getP(`pa_${DUP}`)).active === false,
+    `${dup.detail} archive=${dupArchive.status}`);
+
+  const mir = await refused(MIR);
+  record("22 vendors_public mirror disagreeing (record Approved, mirror Blocked) fails closed on create, update, unarchive and resubmit (403)", mir.ok, mir.detail);
+
+  const leg = await refused(LEG);
+  record("23 a Blocked legacy vendors/{uid} document beside an Approved record fails closed on create, update, unarchive and resubmit (403)", leg.ok, leg.detail);
+
+  const gstCreate = await create(DUPGST, { ...VALID, title: "GST dup", slug: "gst-dup" });
+  const gstResubmit = await status(DUPGST, `prej_${DUPGST}`, "resubmit");
+  const gstUpdate = await update(DUPGST, `pa_${DUPGST}`, { stock: 4 });
+  record("24 duplicate records that are both Approved but disagree on GST eligibility: create refused (403 GST_LISTING_BLOCKED) and resubmit refused (403) — every record must be eligible; a stock edit (no GST gate) still works",
+    gstCreate.status === 403 && gstCreate.body.code === "GST_LISTING_BLOCKED" && gstResubmit.status === 403 &&
+    (await getP(`prej_${DUPGST}`)).approvalStatus === "rejected" && gstUpdate.status === 200 && (await getP(`pa_${DUPGST}`)).stock === 4,
+    `create=${gstCreate.status}/${gstCreate.body.code} resubmit=${gstResubmit.status} update=${gstUpdate.status}`);
+
+  const okCreate = await create(DUPOK, { ...VALID, title: "Dup ok", slug: "dup-ok" });
+  const okP = okCreate.status === 200 ? await getP(okCreate.body.productId) : null;
+  const okUpdate = await update(DUPOK, `pa_${DUPOK}`, { stock: 5 });
+  const okRestore = await status(DUPOK, `parc_${DUPOK}`, "unarchive");
+  const okResubmit = await status(DUPOK, `prej_${DUPOK}`, "resubmit");
+  record("25 duplicate records that are ALL Approved and eligible (the canonical order-path rule) succeed: create (vendorName from the first record), update, unarchive, resubmit",
+    okCreate.status === 200 && okP?.vendorId === DUPOK && okP?.vendorName === `Biz ${DUPOK}` && okP?.approvalStatus === "pending" &&
+    okUpdate.status === 200 && okRestore.status === 200 && (await getP(`parc_${DUPOK}`)).active === true &&
+    okResubmit.status === 200 && (await getP(`prej_${DUPOK}`)).approvalStatus === "pending",
+    `create=${okCreate.status} update=${okUpdate.status} unarchive=${okRestore.status} resubmit=${okResubmit.status}`);
+
+  const crossUpdate = await update(DUPOK, `pa_${A}`, { stock: 1 }).catch(() => ({ status: 0 }));
+  const crossProducts = (await db.collection("products").where("vendorId", "==", A).limit(1).get()).docs[0];
+  const crossId = crossProducts?.id || "";
+  const crossUpd = await update(DUPOK, crossId, { stock: 1 });
+  const crossArchive = await status(DUPOK, crossId, "archive");
+  const crossResubmit = await status(DUPOK, crossId, "resubmit");
+  const crossAfter = await getP(crossId);
+  record("26 ownership isolation: an Approved seller cannot update, archive or resubmit another seller's product (403/404, product untouched)",
+    !!crossId && [403, 404].includes(crossUpdate.status) && crossUpd.status === 403 && crossArchive.status === 403 &&
+    crossResubmit.status === 403 && crossAfter.vendorId === A && crossAfter.archived !== true,
+    `missing=${crossUpdate.status} update=${crossUpd.status} archive=${crossArchive.status} resubmit=${crossResubmit.status}`);
 } catch (error) {
   record("HARNESS ERROR", false, (error as Error)?.stack || String(error));
 }

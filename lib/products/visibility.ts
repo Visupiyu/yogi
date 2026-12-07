@@ -28,7 +28,17 @@
 // the existing `!== false` test so a product with no `active` field stays
 // visible exactly as before.
 //
-// Dependency-free: safe for client components, server routes and tests.
+// Set / Combo products (listingType "set") are additionally hidden while the
+// set PURCHASE gate is OFF (lib/products/setPurchaseGate.ts, server-only and
+// OFF by default) — so no storefront surface shows one and no order path
+// that applies this rule accepts one. Single products are unaffected.
+// isApprovedForSale (moderation state) deliberately does NOT apply the gate:
+// sellers and admins still see a set's real moderation status.
+//
+// Dependency-free (apart from the equally dependency-free purchase gate):
+// safe for client components, server routes and tests.
+
+import { isSetPurchaseBlocked } from "./setPurchaseGate";
 
 export type ApprovalStatus = "pending" | "approved" | "rejected";
 
@@ -36,7 +46,7 @@ export type ApprovalStatus = "pending" | "approved" | "rejected";
 export type ModerationStatus = "pending" | "rejected" | "blocked" | "live" | "archived";
 
 type ModeratableProduct =
-  | { active?: unknown; approvalStatus?: unknown; archived?: unknown }
+  | { active?: unknown; approvalStatus?: unknown; archived?: unknown; listingType?: unknown }
   | null
   | undefined;
 
@@ -50,10 +60,30 @@ export function isApprovedForSale(product: ModeratableProduct): boolean {
  * The canonical rule: approved for sale AND not blocked AND not archived by
  * its seller. An archived product always also carries active:false (set by
  * app/api/seller/product-status), so the archived test is defence in depth.
+ * A set is also hidden while the set purchase gate is OFF.
  */
-export function isProductVisible(product: ModeratableProduct): boolean {
+export function isProductVisible(product: ModeratableProduct, options?: VisibilityOptions): boolean {
   if (!product) return false;
+  if (isSetPurchaseBlocked(product) && !browserReportsSetPurchasable(options)) return false;
   return product.active !== false && product.archived !== true && isApprovedForSale(product);
+}
+
+/**
+ * The purchase-gate value a BROWSER surface obtained from the server
+ * (GET /api/storefront/set-availability, lib/storefront/setAvailabilityClient
+ * .ts). In the browser `process.env` carries no gate, so without this every
+ * set is hidden; with it, the browser agrees with the server.
+ */
+export type VisibilityOptions = { setPurchasable?: boolean };
+
+// The explicit value is honoured ONLY in a browser and ONLY when it is exactly
+// `true`. On the server the environment gate (lib/products/setPurchaseGate.ts)
+// stays the sole authority — a server caller passing `true` can never open it,
+// so no order path or server render can be talked into showing or selling a
+// set. In the browser this only decides what is displayed; every order is
+// re-checked on the server.
+function browserReportsSetPurchasable(options?: VisibilityOptions): boolean {
+  return typeof window !== "undefined" && options?.setPurchasable === true;
 }
 
 /** Alias for call sites that read better as a question about the customer. */

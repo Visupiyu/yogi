@@ -6,12 +6,17 @@ import Link from "next/link";
 import { collection, getDocs, limit, query, where } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { isProductVisible } from "@/lib/products/visibility";
+import { comboBadgeLabel } from "@/lib/storefront/setPresentation";
+import ComboBadge from "@/components/products/ComboBadge";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 import { hasStockBearingVariants } from "@/lib/products/inventory";
 import ProductImage from "@/components/ProductImage";
 
 type Product = {
   id: string;
   name: string;
+  /** Combo badge text ("" for a single product); display only. */
+  setLabel?: string;
   image: string;
   price: number;
   stock: number;
@@ -35,6 +40,8 @@ export default function FrequentlyBoughtTogether({
   useEffect(() => {
     const loadProducts = async () => {
       try {
+        // Sets only when the server reports the purchase gate ON (fails closed).
+        const setPurchasable = await fetchSetPurchasable();
         const snapshot = await getDocs(
           query(
             collection(db, "products"),
@@ -49,10 +56,11 @@ export default function FrequentlyBoughtTogether({
           const data = doc.data();
 
           // Only customer-visible products (lib/products/visibility.ts).
-          if (doc.id !== currentProductId && isProductVisible(data)) {
+          if (doc.id !== currentProductId && isProductVisible(data, { setPurchasable })) {
             items.push({
               id: doc.id,
               name: data.shortTitle || data.title || data.name || "",
+              setLabel: comboBadgeLabel(data),
               image:
                 data.thumbnail ||
                 (Array.isArray(data.images) ? data.images[0] : "") ||
@@ -156,6 +164,7 @@ export default function FrequentlyBoughtTogether({
               <h3 className="font-semibold mt-3 line-clamp-2">
                 {product.name}
               </h3>
+              <ComboBadge product={product} />
 
               <p className="text-green-600 font-bold mt-2">
                 ₹{product.price}

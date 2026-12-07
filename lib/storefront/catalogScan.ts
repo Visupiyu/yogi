@@ -32,6 +32,7 @@ import {
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { isStorefrontVisible } from "@/lib/products/legacyDisplay";
+import type { VisibilityOptions } from "@/lib/products/visibility";
 
 export const CATALOG_PAGE_SIZE = 300;
 export const CATALOG_MAX_PRODUCTS = 10000;
@@ -59,7 +60,11 @@ async function readCatalog(): Promise<CatalogScan> {
     page.forEach((docSnap) => {
       const data = docSnap.data();
       // Blocked / pending / rejected products are never customer-visible.
-      if (isStorefrontVisible(data)) products.push({ id: docSnap.id, data });
+      // Sets are kept here only as far as the purchase gate COULD allow them
+      // (in a browser, when the server reports it ON); each caller's own gate
+      // value is applied in getVisibleCatalog below, so one cached scan
+      // serves both answers and a set never reaches a caller whose gate is OFF.
+      if (isStorefrontVisible(data, { setPurchasable: true })) products.push({ id: docSnap.id, data });
     });
 
     scanned += page.size;
@@ -74,8 +79,7 @@ async function readCatalog(): Promise<CatalogScan> {
   return { products, truncated };
 }
 
-/** All customer-visible products (cached ~2 min, shared between callers). */
-export function getVisibleCatalog(): Promise<CatalogScan> {
+function scanOnce(): Promise<CatalogScan> {
   if (cached && Date.now() - cached.at < CACHE_MS) return Promise.resolve(cached.scan);
   if (inFlight) return inFlight;
 
@@ -88,4 +92,17 @@ export function getVisibleCatalog(): Promise<CatalogScan> {
       inFlight = null;
     });
   return inFlight;
+}
+
+/**
+ * All customer-visible products (cached ~2 min, shared between callers).
+ * `options.setPurchasable` is the server-reported Set purchase gate
+ * (lib/storefront/setAvailabilityClient.ts fetchSetPurchasable); without it —
+ * or with anything but `true` — sets are left out (fail closed).
+ */
+export async function getVisibleCatalog(options?: VisibilityOptions): Promise<CatalogScan> {
+  const scan = await scanOnce();
+  if (options?.setPurchasable === true) return scan;
+  const products = scan.products.filter((p) => isStorefrontVisible(p.data, options));
+  return products.length === scan.products.length ? scan : { products, truncated: scan.truncated };
 }

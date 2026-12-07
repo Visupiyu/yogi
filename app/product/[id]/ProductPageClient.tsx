@@ -15,6 +15,14 @@ import Link from "next/link";
 import Image from "next/image";
 import { addToCart as addToCartHelper, buildCartLine, type AddToCartOptions } from "@/lib/cart";
 import { isProductVisible } from "@/lib/products/visibility";
+import { fetchSetPurchasable, useSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
+import {
+  lowStockText,
+  setBadgeText,
+  setPresentationOf,
+  setPriceSuffix,
+  setQuantityText,
+} from "@/lib/storefront/setPresentation";
 import {
   variantDimensions,
   optionsForDimension,
@@ -36,6 +44,9 @@ type Product = { id: string; name: string; returnDays?: number; active?: boolean
   color?: string;  sizes?: string[];  material?: string;  brand?: string;  countryOfOrigin?: string;
   rating?: number;  reviewCount?: number;
   variants?: { id: string; attributes: Record<string, string>; stock: number; price: number }[];
+  // Set / combo listing (lib/products/setContents.ts): displayed, never trusted
+  // by the server (orders re-read the product).
+  listingType?: string; setContents?: unknown;
   // Fashion
 pattern?: string;fitType?: string;sleeveType?: string;neckType?: string;
 
@@ -128,6 +139,8 @@ function normalizeProduct(id: string, data: any): Product {
     specifications: data.specifications || {},
     rating: typeof data.rating === "number" ? data.rating : 0,
     reviewCount: typeof data.reviewCount === "number" ? data.reviewCount : 0,
+    listingType: data.listingType,
+    setContents: data.setContents,
   } as Product;
 }
 
@@ -170,6 +183,8 @@ const [notifySuccess, setNotifySuccess] = useState(false);
 const [showGallery, setShowGallery] = useState(false);
 const galleryRef = useDialogA11y(showGallery, () => setShowGallery(false));
 const [quantity, setQuantity] = useState(1);
+  // The server-reported Set purchase gate (false until the server says true).
+  const setPurchasable = useSetPurchasable();
 
   useEffect(() => {
     async function loadProduct() {
@@ -181,12 +196,16 @@ const [quantity, setQuantity] = useState(1);
           doc(db, "products", params.id as string)
         );
 
+        // A set is shown only when the server reports the purchase gate ON
+        // (lib/storefront/setAvailabilityClient.ts — fails closed).
+        const setPurchasable = await fetchSetPurchasable();
+
         if (snap.exists()) {
           const productData = snap.data();
 
           // Pending review, rejected or blocked: not a customer product. No
           // product view, no view count, no recently-viewed entry.
-          if (!isProductVisible(productData)) {
+          if (!isProductVisible(productData, { setPurchasable })) {
             setUnavailable(true);
             return;
           }
@@ -242,7 +261,7 @@ setSelectedImage(
 
 relatedSnap.forEach((d) => {
   // Hidden products (pending/rejected/blocked) must not be recommended either.
-  if (d.id !== snap.id && isProductVisible(d.data())) {
+  if (d.id !== snap.id && isProductVisible(d.data(), { setPurchasable })) {
     related.push(normalizeProduct(d.id, d.data()));
   }
 });
@@ -395,7 +414,7 @@ relatedSnap.forEach((d) => {
   // caught only at checkout (computeOrderPricing / validateStock), so the
   // customer could browse it, add it, and reach payment before being told
   // it was unavailable. Matches the server's own `active === false` test.
-  if (!isProductVisible(product)) {
+  if (!isProductVisible(product, { setPurchasable })) {
     alert("This product is currently unavailable.");
     return null;
   }
@@ -793,6 +812,11 @@ const discountPercent =
 
 const savings = hasDiscount ? mrp - price : 0;
 
+// Set / combo (P4): the price and stock are per COMPLETE SET; the pieces in
+// one set are listed in "What's in the set". Single products: isSet false and
+// every label below is unchanged.
+const setInfo = setPresentationOf(product);
+
   const avgRating = reviews.length
     ? (
         reviews.reduce((s, r) => s + (r.rating || 0), 0) /
@@ -997,6 +1021,12 @@ if (product.stock > 20) {
  </div>
  {/* DETAILS */}
               <div>
+               {/* Combo badge (stored listingType "set"); single products show nothing new. */}
+               {setInfo.isSet && (
+                 <span className="mb-2 inline-block rounded-full bg-indigo-50 px-3 py-1 text-sm font-semibold text-indigo-700">
+                   {setBadgeText(setInfo)}
+                 </span>
+               )}
                <h1
   className="
   text-2xl
@@ -1072,6 +1102,10 @@ if (product.stock > 20) {
       ₹{price.toLocaleString("en-IN")}
     </span>
 
+    {setInfo.isSet && (
+      <span className="text-base font-semibold text-green-800">{setPriceSuffix(setInfo)}</span>
+    )}
+
     {hasDiscount && (
       <>
         <span className="text-gray-400 line-through text-xl">
@@ -1110,7 +1144,7 @@ if (product.stock > 20) {
   <div className="flex justify-between items-center">
 
     <span className="text-gray-600">
-      Unit Price
+      {setInfo.isSet ? "Price per Combo" : "Unit Price"}
     </span>
 
     <span className="font-semibold">
@@ -1126,7 +1160,7 @@ if (product.stock > 20) {
     </span>
 
     <span className="font-semibold">
-      {quantity}
+      {setQuantityText(setInfo, quantity)}
     </span>
 
   </div>
@@ -1213,7 +1247,7 @@ Easy Returns
                  {product.stock > 0 ? (
   <p className="text-green-700 font-semibold text-sm">
     ✓ In stock
-    {product.stock <= 5 ? ` — only ${product.stock} left` : ""}
+    {product.stock <= 5 ? ` — ${lowStockText(setInfo, product.stock)}` : ""}
   </p>
 ) : (
   <div className="space-y-3">
@@ -1719,6 +1753,38 @@ hover:-translate-y-0.5
                   📤
                   </button>
                 </div>
+
+                {/* WHAT'S IN THIS COMBO (Combo listings only). Items are plain
+                    text: no price, stock, link or buy button — the customer
+                    buys the complete Combo only. */}
+                {setInfo.isSet && (
+                  <div className="mt-10">
+                    <h2 className="text-2xl font-bold mb-2">What&apos;s in this Combo</h2>
+                    <p className="mb-4 text-sm text-gray-600">
+                      {setBadgeText(setInfo)}. The price and stock above are for one complete Combo. The items
+                      below are sold together and can&apos;t be bought separately from this listing.
+                    </p>
+                    {setInfo.contentsUnavailable ? (
+                      <p className="rounded-2xl border border-gray-200 p-4 text-sm text-gray-600">
+                        The list of items in this Combo is not available right now.
+                      </p>
+                    ) : (
+                      <ul className="divide-y rounded-3xl border border-gray-200 text-sm shadow-sm">
+                        {setInfo.entries.map((entry, index) => (
+                          <li key={index} className="flex flex-wrap items-baseline justify-between gap-2 p-4">
+                            <span className="min-w-0 break-words">
+                              <span className="font-semibold text-gray-900">{entry.name}</span>
+                              {entry.description ? (
+                                <span className="block text-gray-500">{entry.description}</span>
+                              ) : null}
+                            </span>
+                            <span className="shrink-0 font-semibold text-gray-700">× {entry.qty}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
 
                 {/* SPECIFICATIONS */}
                 <div className="mt-10">

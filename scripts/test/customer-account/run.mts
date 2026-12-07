@@ -66,6 +66,7 @@ const { POST: createReview } = await import("../../../app/api/reviews/route.ts")
 const { GET: publicReviews } = await import("../../../app/api/products/[id]/reviews/route.ts");
 const { GET: publicQuestions, POST: askQuestion } = await import("../../../app/api/products/[id]/questions/route.ts");
 const { POST: answerQuestion } = await import("../../../app/api/seller/questions/[id]/answer/route.ts");
+const { GET: sellerQuestions } = await import("../../../app/api/seller/questions/route.ts");
 const { POST: subscribeStock } = await import("../../../app/api/stock-notifications/route.ts");
 const { GET: sellerStockGet, POST: sellerStockNotify } = await import("../../../app/api/seller/stock-notifications/route.ts");
 const { POST: createTicket } = await import("../../../app/api/support/tickets/route.ts");
@@ -76,7 +77,7 @@ const { POST: trackOrder } = await import("../../../app/api/track-order/route.ts
 const { POST: respondRoute } = await import("../../../app/api/item-request/respond/route.ts");
 const { POST: customerAi } = await import("../../../app/api/ai/customer/chat/route.ts");
 const { creditOneOrder } = await import("../../../lib/rewardCreditServer.ts");
-const { PUBLIC_REVIEW_KEYS, PUBLIC_QUESTION_KEYS } = await import("../../../lib/reviews/publicReviews.ts");
+const { PUBLIC_REVIEW_KEYS, PUBLIC_QUESTION_KEYS, SELLER_QUESTION_KEYS } = await import("../../../lib/reviews/publicReviews.ts");
 const { runCustomerAccountMigration } = await import("../../../scripts/migrations/customer-account-migration.ts");
 
 const db = getAdminDb();
@@ -91,7 +92,7 @@ function record(name: string, pass: boolean, detail = "") {
 const COLLECTIONS = [
   "users", "orders", "products", "productReviews", "productQuestions", "stockNotifications", "notifications", "tickets",
   "rewardTransactions", "rateLimits", "vendors", "deliveryPartners", "itemRequests", "returns", "addresses", "counters",
-  "settings", "sellerOrders",
+  "settings", "sellerOrders", "productQuestionsPrivate",
 ];
 async function clearAll() { for (const name of COLLECTIONS) await db.recursiveDelete(db.collection(name)); }
 
@@ -281,14 +282,19 @@ try {
 
     const asked = await call(askQuestion, { uid: A, body: { question: "Is it insulated?" }, params: { id: "p1" } });
     const q = (await db.collection("productQuestions").doc(asked.body.id).get()).data() as any;
+    const qPriv = (await db.collection("productQuestionsPrivate").doc(asked.body.id).get()).data() as any;
     const bad = await Promise.all([
       call(askQuestion, { uid: BL, body: { question: "x" }, params: { id: "p1" } }),
       call(askQuestion, { uid: A, body: { question: "x" }, params: { id: "nope" } }),
       call(askQuestion, { uid: A, body: { question: "" }, params: { id: "p1" } }),
     ]);
     record("15 asking: vendor = the PRODUCT's own, asker = token, no answer, profile name, no email; blocked 403 / unknown product 404 / empty 400",
-      asked.status === 200 && q?.vendorId === SV && q?.userId === A && q?.answer === "" && q?.status === "Pending" &&
-        q?.customerName === "Alice Real" && !("customerEmail" in q) &&
+      asked.status === 200 && q?.answer === "" && q?.status === "Pending" && q?.customerName === "Alice Real" &&
+        // The PUBLIC question carries no asker uid, seller uid or e-mail; who
+        // asked and the product's seller are kept in the admin-only companion.
+        !("customerEmail" in q) && !("userId" in q) && !("vendorId" in q) &&
+        Object.keys(q).every((k) => ["customerName", "question", "answer", "productId", "productName", "vendorName", "status", "createdAt"].includes(k)) &&
+        qPriv?.vendorId === SV && qPriv?.userId === A &&
         bad[0].status === 403 && bad[1].status === 404 && bad[2].status === 400,
       bad.map((x) => x.status).join("/"));
 
@@ -301,9 +307,27 @@ try {
     const after = await call(publicQuestions, { params: { id: "p1" } });
     record("16 seller answers are checked against the PRODUCT owner: a seller the question was routed to (not the owner) 404, a non-approved seller 403, a customer 403; the owner's answer is saved, re-pinned and shown",
       other.status === 404 && pending.status === 403 && cust.status === 403 && owner.status === 200 &&
-        fixed.status === "Answered" && fixed.vendorId === SV && fixed.answeredAt &&
+        fixed.status === "Answered" && !("vendorId" in fixed) && fixed.answeredAt &&
+        (await db.collection("productQuestionsPrivate").doc("q_forged").get()).get("vendorId") === SV &&
         after.body.questions.find((x: any) => x.id === "q_forged")?.answer === "Yes, double-walled.",
       `${other.status}/${pending.status}/${cust.status}/${owner.status}`);
+
+    // Seller question list: ownership from the PRODUCT (never a question field).
+    // A legacy (not yet migrated) question: the old direct write carried the product's vendorId.
+    await db.collection("productQuestions").doc("q_p2").set({ productId: "p2", productName: "Pen", customerName: "Bea", question: "Blue ink?", answer: "", status: "Pending", customerEmail: "bea.private@example.com", userId: B, vendorId: SX, createdAt: new Date() });
+    const listV = await call(sellerQuestions, { uid: SV });
+    const listX = await call(sellerQuestions, { uid: SX });
+    const listCust = await call(sellerQuestions, { uid: A });
+    const listAnon = await call(sellerQuestions, {});
+    const idsV = (listV.body.questions || []).map((x: any) => x.id);
+    const idsX = (listX.body.questions || []).map((x: any) => x.id);
+    record("16b seller question list: each seller sees ONLY questions about their own products (by product owner), exact keys, no asker e-mail/uid; customer 403, anonymous 401",
+      listV.status === 200 && idsV.includes("q_forged") && idsV.includes(asked.body.id) && !idsV.includes("q_p2") && !idsV.includes("q4") &&
+        listX.status === 200 && idsX.includes("q_p2") && !idsX.includes("q_forged") &&
+        [...listV.body.questions, ...listX.body.questions].every((x: any) => sortKeys(x) === expectKeys(SELLER_QUESTION_KEYS)) &&
+        !listV.text.includes("example.com") && !listX.text.includes("example.com") && !listX.text.includes(`"${B}"`) &&
+        listCust.status === 403 && listAnon.status === 401,
+      `V=${listV.status}:${idsV.length} X=${listX.status}:${idsX.length} cust=${listCust.status} anon=${listAnon.status}`);
   }
 
   // ============ 5. Back-in-stock (M7) ============

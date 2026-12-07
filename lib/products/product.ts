@@ -1,4 +1,6 @@
 // lib/products/product.ts
+import type { ListingType, SetComponent } from "./setContents";
+
 export interface ProductVariant {
   id: string;
 
@@ -50,6 +52,15 @@ maxStock: number;
   thumbnail: string;
   images: string[];
   video?: string;
+
+  // Listing type (lib/products/setContents.ts). Absent on every product
+  // created before Set products, and on new single products: absent means
+  // "single". Fixed at creation. A set sells as ONE product under one price;
+  // its stock (and each whole-set variant's) counts complete sets.
+  listingType?: ListingType;
+  // A set's components (only when listingType is "set"). Re-reviewed when
+  // changed on an approved product.
+  setContents?: SetComponent[];
 
   // Specifications
   specifications: Record<string, string>;

@@ -81,3 +81,16 @@ export function toPublicQuestion(id: string, data: Doc): PublicQuestion {
 export function newestFirst<T extends { createdAt: string | null }>(items: T[]): T[] {
   return [...items].sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
 }
+
+/** What a seller sees for a question about one of their own products. */
+export type SellerQuestion = PublicQuestion & { productId: string; productName: string; status: string };
+export const SELLER_QUESTION_KEYS = [...PUBLIC_QUESTION_KEYS, "productId", "productName", "status"] as const;
+
+export function toSellerQuestion(id: string, data: Doc): SellerQuestion {
+  return {
+    ...toPublicQuestion(id, data),
+    productId: text(data.productId, 200),
+    productName: text(data.productName, 300),
+    status: data.status === "Answered" ? "Answered" : "Pending",
+  };
+}
