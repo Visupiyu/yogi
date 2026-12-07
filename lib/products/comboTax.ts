@@ -80,6 +80,9 @@ export const RE_REVIEW_COMBO_TAX = "comboTax";
  */
 export const COMBO_ITEM_HSN_PATTERN = /^(?:\d{4}|\d{6}|\d{8})$/;
 
+/** Server-minted item identity: "i_" + 16 lowercase hex characters (64 random bits). */
+export const COMBO_ITEM_ID_PATTERN = /^i_[0-9a-f]{16}$/;
+
 /** Seller-facing wording (D1): no promise of a review that does not exist. */
 export const COMBO_TAX_RESPONSIBILITY_NOTICE =
   "You declare these HSN codes and GST rates and remain responsible for them. GST classification review is not yet available: YOMICO does not assign or certify HSN codes or GST rates, but may ask you to correct a declaration that looks wrong.";
@@ -204,7 +207,84 @@ export function checkLegacyComboTax(
   return { ok: true };
 }
 
-/** A stored productTaxPrivate document, read tolerantly (absent or malformed -> null / empty parts). */
+/**
+ * A stored productTaxPrivate record as a SELLER EDIT must see it — three
+ * distinct states, never blurred:
+ *
+ *   absent     no document exists (a Combo listed before Stage 5A): the
+ *              legacy compatibility policy applies (checkLegacyComboTax with
+ *              no private record).
+ *   valid      the document has exactly the shape the writers produce
+ *              (planComboTax via create-product / writeSellerProductEdit).
+ *   malformed  the document exists but is incomplete or mistyped. A seller
+ *              edit must refuse the whole edit: it is never treated as absent,
+ *              never repaired, never completed from defaults or legacy fields.
+ *
+ * Read-only surfaces (invoice snapshot, seller views) keep the tolerant
+ * parseProductTaxPrivate below; this strict reading is for writes.
+ */
+export type StoredProductTaxState<T> =
+  | { state: "absent" }
+  | { state: "valid"; doc: ProductTaxPrivate<T> }
+  | { state: "malformed" };
+
+const TAX_DOC_KEYS = new Set(["vendorId", "combo", "items", "comboTaxReview", "updatedAt"]);
+const TAX_COMBO_KEYS = new Set(["hsn", "gstRate"]);
+const TAX_ITEM_KEYS = new Set(["hsn", "gstRate", "taxClassificationStatus", "statusUpdatedAt"]);
+const TAX_REVIEW_KEYS = new Set(["status", "updatedAt"]);
+const onlyKeys = (o: Record<string, unknown>, allowed: Set<string>) => Object.keys(o).every((k) => allowed.has(k));
+/** A stored time value (a Firestore Timestamp): present, an object, not an array. Pure — no SDK import. */
+const isStoredTime = (v: unknown) => isPlainObject(v);
+const isNonEmptyString = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+
+/** True only for a document with every required field, correctly typed, and nothing else. */
+export function isWellFormedProductTaxPrivate(data: unknown): boolean {
+  if (!isPlainObject(data) || !onlyKeys(data, TAX_DOC_KEYS)) return false;
+  if (!isNonEmptyString(data.vendorId)) return false;
+  if (!isStoredTime(data.updatedAt)) return false;
+
+  // The Combo's own declaration. Its HSN is optional at listing (an empty
+  // string means "not declared" — what create-product stores when none is
+  // sent), so it must be PRESENT and a string, stored trimmed; its GST rate is
+  // required at listing and must be on the supported list.
+  const combo = data.combo;
+  if (!isPlainObject(combo) || !onlyKeys(combo, TAX_COMBO_KEYS)) return false;
+  if (typeof combo.hsn !== "string" || normalizeHsn(combo.hsn) !== combo.hsn) return false;
+  if (!isSupportedGstRate(combo.gstRate)) return false;
+
+  // Item declarations, keyed by server-minted item id.
+  const items = data.items;
+  if (!isPlainObject(items)) return false;
+  for (const [id, item] of Object.entries(items)) {
+    if (!COMBO_ITEM_ID_PATTERN.test(id)) return false;
+    if (!isPlainObject(item) || !onlyKeys(item, TAX_ITEM_KEYS)) return false;
+    if (typeof item.hsn !== "string" || !COMBO_ITEM_HSN_PATTERN.test(item.hsn)) return false;
+    if (!isSupportedGstRate(item.gstRate)) return false;
+    if (!isNonEmptyString(item.taxClassificationStatus)) return false;
+    if (!isStoredTime(item.statusUpdatedAt)) return false;
+  }
+
+  if (has(data, "comboTaxReview")) {
+    const review = data.comboTaxReview;
+    if (!isPlainObject(review) || !onlyKeys(review, TAX_REVIEW_KEYS)) return false;
+    if (!isNonEmptyString(review.status) || !isStoredTime(review.updatedAt)) return false;
+  }
+  return true;
+}
+
+/**
+ * Classify a productTaxPrivate read for a seller edit. `exists` is the
+ * snapshot's own answer — a missing document and a present-but-empty one are
+ * different states.
+ */
+export function classifyStoredProductTax<T>(exists: boolean, data: unknown): StoredProductTaxState<T> {
+  if (!exists) return { state: "absent" };
+  if (!isWellFormedProductTaxPrivate(data)) return { state: "malformed" };
+  const doc = parseProductTaxPrivate<T>(data);
+  return doc ? { state: "valid", doc } : { state: "malformed" };
+}
+
+/** A stored productTaxPrivate document, read tolerantly (absent or malformed -> null / empty parts). For read-only surfaces only. */
 export function parseProductTaxPrivate<T>(data: unknown): ProductTaxPrivate<T> | null {
   if (!isPlainObject(data)) return null;
   const combo = isPlainObject(data.combo) ? data.combo : {};

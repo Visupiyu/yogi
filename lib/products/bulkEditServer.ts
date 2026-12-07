@@ -8,7 +8,7 @@ import { productModerationStatus } from "@/lib/products/visibility";
 import { Timestamp } from "firebase-admin/firestore";
 import { planSellerProductEdit, type SellerEditContext, type SellerEditPlan } from "@/lib/products/sellerProductUpdate";
 import { listingTypeOf } from "@/lib/products/setContents";
-import { legacyComboTaxOf } from "@/lib/products/comboTax";
+import { COMBO_TAX_NEEDS_REVIEW_MESSAGE, legacyComboTaxOf } from "@/lib/products/comboTax";
 import {
   BULK_EDIT_FIELDS,
   type BulkEditField,
@@ -83,6 +83,13 @@ export function decideEditRow(
   if (isCombo && !ctx) {
     return { status: "error", errors: ["This Combo Product can't be checked right now. Please try again, or change it with Edit."] };
   }
+  // A Combo whose private tax record exists but is malformed is refused BEFORE
+  // any comparison — never compared with a legacy public copy as if it had no
+  // record (which could call a row "unchanged" or plan a rewrite of the
+  // record). Same rule and message as the product form (planSellerProductEdit).
+  if (isCombo && ctx && ctx.storedTaxState !== "absent" && ctx.storedTaxState !== "valid") {
+    return { status: "error", errors: [COMBO_TAX_NEEDS_REVIEW_MESSAGE] };
+  }
   // A Combo's HSN / GST rate are private (productTaxPrivate): a row is
   // compared with that declaration (or a legacy public copy), never with the
   // absent public field — so re-sending the Combo's own values is "unchanged".
@@ -116,7 +123,7 @@ export function decideEditRow(
   const plan = planSellerProductEdit(
     existing,
     incoming,
-    ctx ?? { sellerUid: typeof existing.vendorId === "string" ? existing.vendorId : "", now: Timestamp.now(), storedTax: null }
+    ctx ?? { sellerUid: typeof existing.vendorId === "string" ? existing.vendorId : "", now: Timestamp.now(), storedTax: null, storedTaxState: "not-combo" }
   );
   if (!plan.ok) return { status: "error", errors: plan.errors || [plan.error] };
   return { status: "ready", changes, plan };

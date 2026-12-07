@@ -46,7 +46,7 @@
 
 import { stableStringify } from "./sellerProductFields";
 import { MIN_SELLING_PRICE } from "./sellerProductValidation";
-import { checkItemTax, normalizeHsn, type ComboItemTax, type ProductTaxPrivate } from "./comboTax";
+import { COMBO_ITEM_ID_PATTERN, checkItemTax, normalizeHsn, type ComboItemTax, type ProductTaxPrivate } from "./comboTax";
 
 export const LISTING_TYPES = ["single", "set"] as const;
 export type ListingType = (typeof LISTING_TYPES)[number];
@@ -69,8 +69,8 @@ export const SET_MAX_COMPONENT_QTY = 50;
 export const SET_COMPONENT_NAME_MAX = 80;
 export const SET_COMPONENT_DESCRIPTION_MAX = 200;
 
-/** Server-minted item identity: "i_" + 16 lowercase hex characters (64 random bits). */
-export const COMBO_ITEM_ID_PATTERN = /^i_[0-9a-f]{16}$/;
+/** Server-minted item identity — defined in ./comboTax (which also checks stored records with it). */
+export { COMBO_ITEM_ID_PATTERN };
 
 const COMPONENT_KEYS = new Set(["itemId", "name", "qty", "description"]);
 /** What a seller may send per item: the public fields plus its tax declaration. */

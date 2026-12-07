@@ -42,8 +42,8 @@ import {
   RE_REVIEW_COMBO_TAX,
   RE_REVIEW_ITEM_TAX,
   checkLegacyComboTax,
+  classifyStoredProductTax,
   legacyComboTaxOf,
-  parseProductTaxPrivate,
   planComboTax,
   type ProductTaxPrivate,
 } from "@/lib/products/comboTax";
@@ -89,12 +89,23 @@ export const SELLER_EDIT_SERVER_OWNED_FIELDS = new Set([
  * What a seller edit needs besides the product itself, read by the caller
  * INSIDE its transaction (before any write): the acting seller's verified uid,
  * one timestamp for the whole edit, and — for a Combo — its private tax
- * record (null when it has none yet; a pre-Stage-5A Combo).
+ * record and what state it is in:
+ *
+ *   "not-combo"  a single product (no private tax record is read)
+ *   "absent"     no productTaxPrivate document (a pre-Stage-5A Combo):
+ *                storedTax null, the legacy compatibility policy applies
+ *   "valid"      a well-formed document: storedTax holds it
+ *   "malformed"  a document exists but is incomplete or mistyped: storedTax
+ *                null, and every edit is refused (409) — never treated as
+ *                absent, never repaired (lib/products/comboTax
+ *                classifyStoredProductTax)
  */
+export type ComboTaxRecordState = "not-combo" | "absent" | "valid" | "malformed";
 export type SellerEditContext = {
   sellerUid: string;
   now: Timestamp;
   storedTax: ProductTaxPrivate<Timestamp> | null;
+  storedTaxState: ComboTaxRecordState;
 };
 
 /**
@@ -109,14 +120,18 @@ export async function readSellerEditContext(
   existing: Record<string, unknown>,
   sellerUid: string
 ): Promise<SellerEditContext> {
-  const storedTax =
-    listingTypeOf(existing) === "set"
-      ? await (async () => {
-          const taxRef = db.collection(PRODUCT_TAX_PRIVATE_COLLECTION).doc(productId);
-          return parseProductTaxPrivate<Timestamp>((tx ? await tx.get(taxRef) : await taxRef.get()).data());
-        })()
-      : null;
-  return { sellerUid, now: Timestamp.now(), storedTax };
+  if (listingTypeOf(existing) !== "set") {
+    return { sellerUid, now: Timestamp.now(), storedTax: null, storedTaxState: "not-combo" };
+  }
+  const taxRef = db.collection(PRODUCT_TAX_PRIVATE_COLLECTION).doc(productId);
+  const snap = tx ? await tx.get(taxRef) : await taxRef.get();
+  const record = classifyStoredProductTax<Timestamp>(snap.exists, snap.data());
+  return {
+    sellerUid,
+    now: Timestamp.now(),
+    storedTax: record.state === "valid" ? record.doc : null,
+    storedTaxState: record.state,
+  };
 }
 
 /** The Combo part of a plan: the private record to store and the public tax copies to remove. */
@@ -147,6 +162,15 @@ export function planSellerProductEdit(
   // the public product, which never stores them for a Combo. A single
   // product is untouched by all of this.
   const isCombo = listingTypeOf(existing) === "set";
+  // A Combo is planned only with a context that actually read its private
+  // record ("absent" or "valid"). A record that exists but is malformed — or a
+  // context that never read one — refuses the WHOLE edit before anything else
+  // is looked at: nothing is written, the record is not repaired or completed,
+  // and no legacy public tax field is removed. The seller sees the same
+  // generic message as any other tax inconsistency (no values in it).
+  if (isCombo && ctx.storedTaxState !== "absent" && ctx.storedTaxState !== "valid") {
+    return { ok: false, status: 409, error: COMBO_TAX_NEEDS_REVIEW_MESSAGE, code: "COMBO_TAX_NEEDS_REVIEW" };
+  }
   const storedTax = isCombo ? ctx.storedTax : null;
   const comboTaxInput: { hsn?: unknown; gstRate?: unknown } = {};
   let incomingFields = incoming;

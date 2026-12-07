@@ -114,6 +114,9 @@ export const suites = [
   { name: "set-tax-5a-helper", file: "scripts/test/set-tax-5a/helper.test.mts", emulators: "" },
   { name: "set-tax-5a-rules", file: "scripts/test/set-tax-5a/rules.test.mts", ...fs("firestore") },
   { name: "set-tax-5a", file: "scripts/test/set-tax-5a/run.mts", ...fs("firestore"), harness: true },
+  // Combo private tax record integrity for seller edits (absent / valid / malformed).
+  { name: "combo-tax-integrity-helper", file: "scripts/test/combo-tax-integrity/helper.test.mts", emulators: "" },
+  { name: "combo-tax-integrity", file: "scripts/test/combo-tax-integrity/route.mts", ...fs("firestore"), harness: true },
   // Stage 6A: moderation safeguards (approval / unblock requirements, P2, admin-browser lock).
   { name: "stage6a-moderation-helper", file: "scripts/test/stage6a-moderation/helper.test.mts", emulators: "" },
   { name: "stage6a-moderation-rules", file: "scripts/test/stage6a-moderation/rules.test.mts", ...fs("firestore") },
