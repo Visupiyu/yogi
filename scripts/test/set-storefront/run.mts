@@ -89,7 +89,8 @@ function record(name: string, pass: boolean, detail = "") {
 }
 
 const COLLECTIONS = ["products", "orders", "sellerOrders", "cart", "paymentIntents", "counters", "rateLimits", "settings",
-  "notifications", "users", "vendors", "vendors_public", "audit_logs", "adminLogs", "orderEmails", "deliveryJobs", "couponRedemptions"];
+  "notifications", "users", "vendors", "vendors_public", "audit_logs", "adminLogs", "orderEmails", "deliveryJobs", "couponRedemptions",
+  "productTaxPrivate", "orderTaxPrivate"];
 async function clearAll() { for (const name of COLLECTIONS) await db.recursiveDelete(db.collection(name)); }
 
 type Sent = { to: string; subject: string; html: string; text: string; key: string };
@@ -187,6 +188,15 @@ try {
   const placedMob = mailFor(m.orderId, "placed");
   // The seller (or an admin) edits the product AFTER the orders.
   await db.collection("products").doc("p_set").update({ setContents: [{ name: "EDITED ITEM", qty: 5 }] });
+  // confirm-order resolves a Combo's GST rate strictly (never a 0% default):
+  // give the Combo a valid private tax record, as create-product writes one.
+  {
+    const now = { seconds: 1_700_000_000, nanoseconds: 0 };
+    await db.collection("productTaxPrivate").doc("p_set").set({
+      vendorId: VENDOR, combo: { hsn: "6204", gstRate: 5 }, items: {},
+      comboTaxReview: { status: "UNVERIFIED", updatedAt: now }, updatedAt: now,
+    });
+  }
   const cw = await confirm(w.orderId);
   const cm = await confirm(m.orderId);
   await settle();

@@ -129,7 +129,8 @@ const CONTENTS = T([
   { name: "Pant", qty: 1, description: "   " },
   { name: "Dupatta", qty: 1 },
 ]);
-const SET = { ...SINGLE, title: "3-piece Kurti Set", slug: "kurti-set", sellingPrice: 1299, mrp: 1999, stock: 8, listingType: "set", setContents: CONTENTS };
+// A new Combo declares its own HSN (4, 6 or 8 digits — comboHsnInputError).
+const SET = { ...SINGLE, hsn: "6204", title: "3-piece Kurti Set", slug: "kurti-set", sellingPrice: 1299, mrp: 1999, stock: 8, listingType: "set", setContents: CONTENTS };
 
 async function seed() {
   const vendor = (uid: string, status: string) =>
@@ -508,7 +509,7 @@ try {
   // Items inside a Combo carry no price (worth less than ₹499 each is fine);
   // the complete Combo price and every variant price must be ₹499 or more.
   const KPD = T([{ name: "Kurti", qty: 1 }, { name: "Pant", qty: 1 }, { name: "Dupatta", qty: 1 }]);
-  const COMBO = { ...SINGLE, categoryId: "FASHION", title: "Kurti Pant Dupatta Combo", slug: "kpd-combo", sellingPrice: 599, mrp: 999, stock: 5, listingType: "set", setContents: KPD };
+  const COMBO = { ...SINGLE, hsn: "6204", categoryId: "FASHION", title: "Kurti Pant Dupatta Combo", slug: "kpd-combo", sellingPrice: 599, mrp: 999, stock: 5, listingType: "set", setContents: KPD };
   flagOn();
   const c599 = await create(A3, COMBO);
   const c599P = c599.status === 200 ? await getP(c599.body.productId) : null;

@@ -112,8 +112,21 @@ for (const who of ["other", "customer", "rider", "anon"] as const) {
   await check(`productTaxPrivate read by ${who === "other" ? "ANOTHER seller" : who} is DENIED`,
     () => assertFails(getDoc(doc(fsOf[who](), "productTaxPrivate", "combo"))));
 }
-await check("a missing productTaxPrivate record cannot be probed by the owner either (read of a non-existent record denied, so the edit page falls back to legacy values)",
+await check("a missing productTaxPrivate record cannot be probed by the owner either (read of a non-existent record denied — permission-denied, exactly like another seller's record)",
   () => assertFails(getDoc(doc(fsOf.owner(), "productTaxPrivate", "combo_legacy"))));
+// The seller pages' limitation (lib/products/comboTax readSellerComboTax): a
+// record with NO vendorId is refused to its seller exactly like a missing one,
+// so the browser can't tell them apart and must not show legacy values for a
+// refused read. Only a reader the rules let see absence (an admin) gets
+// exists() === false.
+await env.withSecurityRulesDisabled(async (ctx) => {
+  const { vendorId: _omit, ...noVendor } = TAX_DOC;
+  await setDoc(doc(ctx.firestore(), "productTaxPrivate", "combo_novendor"), noVendor);
+});
+await check("a productTaxPrivate record with NO vendorId is DENIED to the owner (indistinguishable from a missing record in the browser)",
+  () => assertFails(getDoc(doc(fsOf.owner(), "productTaxPrivate", "combo_novendor"))));
+await check("an admin's read of a missing productTaxPrivate record SUCCEEDS with exists() false (absence is confirmable only where the rules allow the read)",
+  async () => { const snap = await assertSucceeds(getDoc(doc(fsOf.admin(), "productTaxPrivate", "combo_legacy"))); if (snap.exists()) throw new Error("expected no document"); });
 for (const who of ["owner", "other", "admin", "customer"] as const) {
   await check(`productTaxPrivate WRITE by ${who} is DENIED (update)`,
     () => assertFails(updateDoc(doc(fsOf[who](), "productTaxPrivate", "combo"), { "combo.gstRate": 0 })));

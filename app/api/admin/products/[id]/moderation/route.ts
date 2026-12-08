@@ -15,6 +15,8 @@ import {
   sellerNotApprovedMessage,
   checkApprovalRequirements,
 } from "@/lib/products/approvalRequirements";
+import { PRODUCT_TAX_PRIVATE_COLLECTION, comboHsnApprovalError } from "@/lib/products/comboTax";
+import { listingTypeOf } from "@/lib/products/setContents";
 
 // ---------------------------------------------------------------------------
 // ADMIN product moderation: approve / reject / block / unblock.
@@ -174,6 +176,25 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
             code: APPROVAL_REQUIREMENTS_CODE,
             errors: requirements.errors,
           };
+        }
+        // A Combo goes on sale only with a valid Combo-level HSN (4, 6 or 8
+        // digits — the shared rule), from its admin-only private tax record
+        // when one exists (a malformed record is refused, never replaced by
+        // the legacy copy), else its legacy public copy. Read in this
+        // transaction, before any write: a refusal writes nothing. The HSN
+        // stays the seller's declaration — this checks its format only.
+        if (listingTypeOf(snap.data()) === "set") {
+          const taxSnap = await tx.get(db.collection(PRODUCT_TAX_PRIVATE_COLLECTION).doc(productId));
+          const hsnError = comboHsnApprovalError(snap.data(), taxSnap.exists, taxSnap.data());
+          if (hsnError) {
+            return {
+              kind: "error",
+              status: 409,
+              error: approvalRequirementsMessage(action as "approve" | "unblock", [hsnError]),
+              code: APPROVAL_REQUIREMENTS_CODE,
+              errors: [hsnError],
+            };
+          }
         }
       }
       // Stage 6A closure (P3) / final (B): approve and unblock also need the

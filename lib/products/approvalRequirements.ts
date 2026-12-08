@@ -26,8 +26,13 @@
 //     catalog tree cannot be classified and are judged on categoryId alone;
 //   - Combo only: contents that can be ordered (validateSetContents, the same
 //     check the order snapshot applies).
-// No GST / HSN data is required here (Stage 5A: GST classification review is
-// not available, and tax declarations are private).
+// This pure check reads no GST / HSN data (tax declarations are private and
+// are not on the product document it receives). The moderation route ALSO
+// requires, for a Combo only, a valid Combo-level HSN (4, 6 or 8 digits) read
+// from its admin-only private tax record in the same transaction
+// (lib/products/comboTax.ts comboHsnApprovalError). That checks the format
+// of the seller's declaration only — GST classification review is not
+// available, and YOMICO does not certify it.
 //
 // Pure and dependency-light so it can be unit-tested.
 

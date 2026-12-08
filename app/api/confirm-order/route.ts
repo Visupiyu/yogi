@@ -7,8 +7,10 @@ import { computeLineTaxSnapshot } from "@/lib/sellerTax";
 import {
   ORDER_COMBO_ITEMS_PRIVATE_COLLECTION,
   ORDER_TAX_PRIVATE_COLLECTION,
+  COMBO_TAX_UNRESOLVED_MESSAGE,
   PRODUCT_TAX_PRIVATE_COLLECTION,
   invoiceTaxOf,
+  resolveComboInvoiceTax,
   orderTaxLineOf,
   parseOrderComboItemsLines,
   type OrderTaxPrivateLine,
@@ -105,7 +107,17 @@ type ConfirmOutcome =
     }
   | { kind: "already"; status: string }
   | { kind: "needs-review" }
+  | { kind: "combo-tax-unresolved"; productIds: string[] }
+  | { kind: "combo-product-missing"; productIds: string[] }
   | { kind: "error"; status: number; error: string };
+
+// A Combo line whose product no longer exists cannot be invoiced: its GST
+// rate is the Combo's own declaration, which went with the product. The line
+// is known to be a Combo from the ORDER itself (listingType "set", copied at
+// order time from the server-read product by every order path — the order
+// document is server-written only), never from the request.
+const COMBO_PRODUCT_MISSING_MESSAGE =
+  "This order contains a Combo product that no longer exists, so its GST cannot be determined. Restore the product (or resolve the order) before confirming.";
 
 export async function POST(request: Request) {
   try {
@@ -232,6 +244,26 @@ export async function POST(request: Request) {
       extraSnaps.forEach((s, i) => {
         productDocs[extraIds[i]] = s.exists ? s.data() || {} : null;
       });
+      // A line the stored order marks as a Combo (listingType "set") whose
+      // product is gone — or that names no product at all — must never fall
+      // through to the single-product invoice lookup below (invoiceTaxOf of a
+      // missing product is 0%). It refuses the WHOLE confirmation here, before
+      // any write: the order stays Pending and can be confirmed once the
+      // product is restored. Looked up by the line's product id (productId,
+      // else id) — the same id the Combo checks below use; the existing
+      // single-product snapshot lookup by `id` is unchanged.
+      const missingComboIds = [
+        ...new Set(
+          orderItems
+            .filter((it) => it?.listingType === "set")
+            .map((it) => lineProductId(it))
+            .filter((id) => !id || productDocs[id] == null)
+            .map((id) => id || "(no product id)")
+        ),
+      ];
+      if (missingComboIds.length > 0) {
+        return { kind: "combo-product-missing", productIds: missingComboIds };
+      }
       const comboProductIds = Object.keys(productDocs).filter(
         (id) => (productDocs[id] as { listingType?: unknown } | null)?.listingType === "set"
       );
@@ -239,9 +271,28 @@ export async function POST(request: Request) {
         comboProductIds.map((id) => tx.get(db.collection(PRODUCT_TAX_PRIVATE_COLLECTION).doc(id)))
       );
       const comboTaxDocs: Record<string, unknown> = {};
+      const comboTaxExists: Record<string, boolean> = {};
       comboTaxSnaps.forEach((s, i) => {
         comboTaxDocs[comboProductIds[i]] = s.exists ? s.data() : null;
+        comboTaxExists[comboProductIds[i]] = s.exists;
       });
+      // Every Combo in this order — however its line names it — must have a
+      // resolvable Combo-level GST rate (lib/products/comboTax.ts
+      // resolveComboInvoiceTax: a strictly valid private record of the
+      // product's own seller, or, with no private record, a supported legacy
+      // public rate). One that doesn't refuses the WHOLE confirmation here,
+      // before any write: the order stays as it is, no sellerOrders, tax
+      // snapshot, orderTaxPrivate or invoice / shipment number. Never 0%.
+      const comboInvoiceTax: Record<string, { gstRate: number; hsn: string }> = {};
+      const unresolvedComboIds: string[] = [];
+      for (const id of comboProductIds) {
+        const resolved = resolveComboInvoiceTax(productDocs[id], comboTaxExists[id] === true, comboTaxDocs[id]);
+        if (resolved.ok) comboInvoiceTax[id] = { gstRate: resolved.gstRate, hsn: resolved.hsn };
+        else unresolvedComboIds.push(id);
+      }
+      if (unresolvedComboIds.length > 0) {
+        return { kind: "combo-tax-unresolved", productIds: unresolvedComboIds };
+      }
       // What each Combo line actually contained when the order was PLACED,
       // with its opaque item ids (admin-only orderComboItemsPrivate/{orderId},
       // written in the transaction that created the order). Read only for an
@@ -255,7 +306,10 @@ export async function POST(request: Request) {
       );
       const productTax: Record<string, { gstRate: number; hsn: string }> = {};
       productSnaps.forEach((s, i) => {
-        productTax[productIds[i]] = invoiceTaxOf(s.data() || {}, comboTaxDocs[productIds[i]] ?? null);
+        const id = productIds[i];
+        // A Combo: its resolved Combo-level declaration (above). A single
+        // product (or a missing one): its public fields exactly as before.
+        productTax[id] = comboInvoiceTax[id] ?? invoiceTaxOf(s.data() || {});
       });
 
       const vendorIds = seeds.map((seed) => seed.vendorId);
@@ -376,7 +430,10 @@ export async function POST(request: Request) {
         if (!pid || !(pid in comboTaxDocs)) return;
         const purchased = purchasedLines.find((p) => p.lineIndex === lineIndex) ?? null;
         const line = orderTaxLineOf(lineIndex, pid, productDocs[pid], comboTaxDocs[pid], purchased);
-        if (line) orderTaxLines.push(line);
+        // The Combo-level HSN / rate recorded here are the SAME resolved
+        // values the invoice snapshot uses.
+        const resolved = comboInvoiceTax[pid];
+        if (line && resolved) orderTaxLines.push({ ...line, comboHsn: resolved.hsn, comboGstRate: resolved.gstRate });
       });
 
       // One record per vendor, sharing the confirmation instant so no second
@@ -433,6 +490,23 @@ export async function POST(request: Request) {
 
     if (outcome.kind === "error") {
       return Response.json({ error: outcome.error }, { status: outcome.status });
+    }
+
+    if (outcome.kind === "combo-tax-unresolved") {
+      // Admin-only route: a generic message and the product ids — never a
+      // tax value or the reason detail.
+      return Response.json(
+        { error: COMBO_TAX_UNRESOLVED_MESSAGE, code: "COMBO_TAX_UNRESOLVED", productIds: outcome.productIds },
+        { status: 409 }
+      );
+    }
+
+    if (outcome.kind === "combo-product-missing") {
+      // Admin-only route: the order stays Pending; nothing was written.
+      return Response.json(
+        { error: COMBO_PRODUCT_MISSING_MESSAGE, code: "COMBO_PRODUCT_MISSING", productIds: outcome.productIds },
+        { status: 409 }
+      );
     }
 
     if (outcome.kind === "needs-review") {

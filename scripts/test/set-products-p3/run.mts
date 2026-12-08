@@ -150,7 +150,7 @@ const flagOff = () => { delete process.env[SET_PRODUCTS_FLAG_ENV]; };
 // images … sections), WITHOUT the listing fields.
 const FORM_BASE = {
   title: "Cotton Kurti Set", description: "3-piece set", brand: "Lumo", categoryId: "FASHION", sellingPrice: 1299, mrp: 1999,
-  stock: 10, gstRate: 5, thumbnail: "https://x/k.jpg", images: ["https://x/k.jpg"], slug: "cotton-kurti-set", variants: [],
+  stock: 10, gstRate: 5, hsn: "6204", thumbnail: "https://x/k.jpg", images: ["https://x/k.jpg"], slug: "cotton-kurti-set", variants: [],
   specifications: { Fabric: "Cotton" }, warranty: "", returnDays: 7, sku: "KS-1",
 };
 // Exactly how ProductForm builds the CREATE body.

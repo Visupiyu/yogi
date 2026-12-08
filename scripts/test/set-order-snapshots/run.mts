@@ -103,7 +103,7 @@ function record(name: string, pass: boolean, detail = "") {
 
 const COLLECTIONS = ["products", "orders", "sellerOrders", "cart", "paymentIntents", "coupons", "couponRedemptions",
   "counters", "rateLimits", "settings", "notifications", "users", "rewardTransactions", "deliveryJobs",
-  "unmatchedPayments", "vendors", "vendors_public", "audit_logs", "adminLogs"];
+  "unmatchedPayments", "vendors", "vendors_public", "audit_logs", "adminLogs", "productTaxPrivate", "orderTaxPrivate"];
 async function clearAll() { for (const name of COLLECTIONS) await db.recursiveDelete(db.collection(name)); }
 
 const ADMIN_UID = "admin_set_orders";
@@ -414,6 +414,15 @@ try {
     `changed=${t1.status} invalid=${t2.status} other=${t3.status} stock ${before11.stock}->${after11.stock} hooks=${hookFired1}/${hookFired2}`);
 
   // ============ 12. Seller records + unchanged tax snapshot ============
+  // confirm-order resolves a Combo's GST rate strictly (never a 0% default):
+  // give the Combo a valid private tax record, as create-product writes one.
+  {
+    const now = { seconds: 1_700_000_000, nanoseconds: 0 };
+    await db.collection("productTaxPrivate").doc("p_set").set({
+      vendorId: VENDOR, combo: { hsn: "6204", gstRate: 5 }, items: {},
+      comboTaxReview: { status: "UNVERIFIED", updatedAt: now }, updatedAt: now,
+    });
+  }
   const cs = await confirm(s1.orderId);
   const cv = await confirm(v1.orderId);
   const cm = await confirm(v3.orderId);

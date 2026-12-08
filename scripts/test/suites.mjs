@@ -117,6 +117,15 @@ export const suites = [
   // Combo private tax record integrity for seller edits (absent / valid / malformed).
   { name: "combo-tax-integrity-helper", file: "scripts/test/combo-tax-integrity/helper.test.mts", emulators: "" },
   { name: "combo-tax-integrity", file: "scripts/test/combo-tax-integrity/route.mts", ...fs("firestore"), harness: true },
+  // PR #23 F1: an unavailable seller read omits the Combo's tax fields; the save keeps the stored declaration.
+  { name: "combo-tax-integrity-omission", file: "scripts/test/combo-tax-integrity/omission.mts", ...fs("firestore"), harness: true },
+  // Combo-level HSN: the shared 4 / 6 / 8 digit rule through create, edit, admin approval and confirm-order.
+  { name: "combo-tax-integrity-hsn", file: "scripts/test/combo-tax-integrity/hsn.mts", ...fs("firestore"), harness: true },
+  // Combo invoice tax integrity at confirm-order (strict resolution, refusal before any write).
+  { name: "combo-invoice-tax-helper", file: "scripts/test/combo-invoice-tax/helper.test.mts", emulators: "" },
+  { name: "combo-invoice-tax", file: "scripts/test/combo-invoice-tax/confirm.mts", ...fs("firestore"), harness: true },
+  // PR #23 R2: a deleted Combo (stored line listingType "set", product missing) is refused, never 0%.
+  { name: "combo-invoice-tax-deleted", file: "scripts/test/combo-invoice-tax/deleted.mts", ...fs("firestore"), harness: true },
   // Stage 6A: moderation safeguards (approval / unblock requirements, P2, admin-browser lock).
   { name: "stage6a-moderation-helper", file: "scripts/test/stage6a-moderation/helper.test.mts", emulators: "" },
   { name: "stage6a-moderation-rules", file: "scripts/test/stage6a-moderation/rules.test.mts", ...fs("firestore") },

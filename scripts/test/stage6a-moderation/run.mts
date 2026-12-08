@@ -147,7 +147,9 @@ const REJECTED = { approvalStatus: "rejected", approved: false, active: false, r
 const BLOCKED = { approvalStatus: "approved", approved: true, active: false };
 const LIVE = { approvalStatus: "approved", approved: true, active: true };
 const seed = (id: string, data: Record<string, unknown>) => db.collection("products").doc(id).set({ ...LISTING, ...data });
-const comboOf = (extra: Record<string, unknown> = {}) => ({ listingType: "set", setContents: CONTENTS, categoryId: "FASHION", sellingPrice: 1299, ...extra });
+// A Combo approval needs a valid Combo-level HSN (comboHsnApprovalError): these
+// seeded Combos carry it as a legacy public copy (no private record).
+const comboOf = (extra: Record<string, unknown> = {}) => ({ listingType: "set", setContents: CONTENTS, categoryId: "FASHION", sellingPrice: 1299, hsn: "6204", ...extra });
 
 try {
   await clearAll();

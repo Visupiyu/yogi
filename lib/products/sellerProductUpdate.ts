@@ -43,6 +43,7 @@ import {
   RE_REVIEW_ITEM_TAX,
   checkLegacyComboTax,
   classifyStoredProductTax,
+  comboHsnInputError,
   legacyComboTaxOf,
   planComboTax,
   type ProductTaxPrivate,
@@ -182,6 +183,16 @@ export function planSellerProductEdit(
     }
     if (incoming.hsn !== undefined && typeof incoming.hsn !== "string") {
       return { ok: false, status: 400, error: "The Combo's HSN code must be text." };
+    }
+    // A Combo-level HSN the seller CHANGES must be valid (4, 6 or 8 digits —
+    // lib/products/comboTax.ts comboHsnInputError); an omitted or unchanged
+    // one is kept as stored. Compared with the same base planComboTax uses.
+    const comboHsnError = comboHsnInputError(
+      incoming.hsn,
+      storedTax?.combo.hsn ?? legacyComboTaxOf(existing)?.hsn ?? ""
+    );
+    if (comboHsnError) {
+      return { ok: false, status: 400, error: comboHsnError, code: "COMBO_HSN_INVALID" };
     }
     comboTaxInput.hsn = incoming.hsn;
     comboTaxInput.gstRate = incoming.gstRate;

@@ -290,7 +290,7 @@ try {
   gateOff();
   const created = await createProduct(req("http://x/api/seller/create-product", {
     product: { title: "Gate Set", description: "x", brand: "B", categoryId: "HOME", sellingPrice: 999, mrp: 1499, stock: 5,
-      gstRate: 5, thumbnail: "https://x/g.jpg", images: ["https://x/g.jpg"], slug: "gate-set", variants: [],
+      gstRate: 5, hsn: "6204", thumbnail: "https://x/g.jpg", images: ["https://x/g.jpg"], slug: "gate-set", variants: [],
       specifications: {}, warranty: "", returnDays: 7, listingType: "set", setContents: CONTENTS_INPUT },
   }, VENDOR));
   const createdBody = await json(created);
@@ -306,7 +306,7 @@ try {
   gateOn();
   const createOff = await createProduct(req("http://x/api/seller/create-product", {
     product: { title: "Gate Set 2", description: "x", brand: "B", categoryId: "HOME", sellingPrice: 999, mrp: 1499, stock: 5,
-      gstRate: 5, thumbnail: "https://x/g.jpg", images: ["https://x/g.jpg"], slug: "gate-set-2", variants: [],
+      gstRate: 5, hsn: "6204", thumbnail: "https://x/g.jpg", images: ["https://x/g.jpg"], slug: "gate-set-2", variants: [],
       specifications: {}, warranty: "", returnDays: 7, listingType: "set", setContents: CONTENTS_INPUT },
   }, VENDOR));
   const createOffBody = await json(createOff);

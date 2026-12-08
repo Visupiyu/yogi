@@ -80,6 +80,51 @@ export const RE_REVIEW_COMBO_TAX = "comboTax";
  */
 export const COMBO_ITEM_HSN_PATTERN = /^(?:\d{4}|\d{6}|\d{8})$/;
 
+/**
+ * The Combo's OWN (Combo-level) HSN uses the SAME rule as an item HSN
+ * (COMBO_ITEM_HSN_PATTERN, provisional): after trimming ASCII spaces at the
+ * ends (normalizeHsn), exactly 4, 6 or 8 ASCII digits. A seller declaration;
+ * YOMICO does not assign or certify it.
+ *
+ * Stored "" means "not declared" — the state create-product stored, before a
+ * Combo HSN was required, when none was sent. Such a Combo still loads and
+ * can be edited (adding a valid HSN is a declaration change, so the existing
+ * tax re-review applies), but it can't be approved (comboHsnApprovalError) or
+ * invoiced (resolveComboInvoiceTax: "no-hsn").
+ */
+export function isValidComboHsn(value: unknown): boolean {
+  const h = normalizeHsn(value);
+  return h !== null && COMBO_ITEM_HSN_PATTERN.test(h);
+}
+
+/** Seller-facing refusal texts for a Combo-level HSN input (never echo the value). */
+export const COMBO_HSN_REQUIRED_MESSAGE = "Enter the Combo's HSN code (4, 6 or 8 digits).";
+export const COMBO_HSN_INVALID_MESSAGE = "The Combo's HSN code must be 4, 6 or 8 digits.";
+export const COMBO_HSN_TYPE_MESSAGE = "The Combo's HSN code must be text.";
+
+/**
+ * Validate the Combo-level HSN a seller SENT.
+ *
+ *   base null    a new Combo (create): an HSN is required and must be valid —
+ *                an absent or empty value is refused.
+ *   base string  an edit; base = the stored declaration (private record, else
+ *                the legacy public copy, else ""). An absent key is
+ *                "unchanged" (F1 omission), and a value equal to the stored
+ *                one after trimming is unchanged too. Any OTHER value —
+ *                including clearing it to "" — must be a valid HSN.
+ *
+ * Returns the refusal text, or null when acceptable. Never converts an
+ * invalid value to "".
+ */
+export function comboHsnInputError(input: unknown, base: string | null): string | null {
+  if (input === undefined) return base === null ? COMBO_HSN_REQUIRED_MESSAGE : null;
+  if (typeof input !== "string") return COMBO_HSN_TYPE_MESSAGE;
+  const h = normalizeHsn(input) as string;
+  if (base !== null && h === base) return null;
+  if (COMBO_ITEM_HSN_PATTERN.test(h)) return null;
+  return h === "" ? COMBO_HSN_REQUIRED_MESSAGE : COMBO_HSN_INVALID_MESSAGE;
+}
+
 /** Server-minted item identity: "i_" + 16 lowercase hex characters (64 random bits). */
 export const COMBO_ITEM_ID_PATTERN = /^i_[0-9a-f]{16}$/;
 
@@ -192,6 +237,9 @@ export function checkLegacyComboTax(
   if (has(product, "hsn")) {
     const h = normalizeHsn(product.hsn);
     if (h === null) return { ok: false, reason: "unresolved" };
+    // A legacy HSN that is declared but not 4, 6 or 8 digits can't be moved
+    // into a private record or invoiced: refused for review, never repaired.
+    if (h !== "" && !COMBO_ITEM_HSN_PATTERN.test(h)) return { ok: false, reason: "unresolved" };
     if (stored && h !== stored.combo.hsn) return { ok: false, reason: "conflict" };
   }
   if (has(product, "gstRate")) {
@@ -243,13 +291,14 @@ export function isWellFormedProductTaxPrivate(data: unknown): boolean {
   if (!isNonEmptyString(data.vendorId)) return false;
   if (!isStoredTime(data.updatedAt)) return false;
 
-  // The Combo's own declaration. Its HSN is optional at listing (an empty
-  // string means "not declared" — what create-product stores when none is
-  // sent), so it must be PRESENT and a string, stored trimmed; its GST rate is
+  // The Combo's own declaration. Its HSN must be PRESENT and a string, stored
+  // trimmed, and either "" ("not declared" — what create-product stored before
+  // a Combo HSN was required) or 4, 6 or 8 digits; its GST rate is
   // required at listing and must be on the supported list.
   const combo = data.combo;
   if (!isPlainObject(combo) || !onlyKeys(combo, TAX_COMBO_KEYS)) return false;
   if (typeof combo.hsn !== "string" || normalizeHsn(combo.hsn) !== combo.hsn) return false;
+  if (combo.hsn !== "" && !COMBO_ITEM_HSN_PATTERN.test(combo.hsn)) return false;
   if (!isSupportedGstRate(combo.gstRate)) return false;
 
   // Item declarations, keyed by server-minted item id.
@@ -326,18 +375,99 @@ export function comboLevelTaxOf(product: unknown, taxDoc: unknown): ComboLevelTa
 const isCombo = (product: unknown) => (product as { listingType?: unknown } | null)?.listingType === "set";
 
 /**
- * The GST rate and HSN an INVOICE uses for a product (confirm-order's tax
- * snapshot). A single product: its own public fields, exactly as before. A
- * Combo: its private Combo-level declaration (legacy public copy as a
- * fallback). Item-level declarations are never used for invoice tax.
+ * The GST rate and HSN an INVOICE uses for a SINGLE product (confirm-order's
+ * tax snapshot): its own public fields, exactly as before. A Combo is never
+ * resolved here — it has no "0% fallback": confirm-order resolves it with
+ * resolveComboInvoiceTax (explicit success / refusal), and calling this for a
+ * Combo throws, so no path can turn a missing Combo rate into 0%.
  */
-export function invoiceTaxOf(product: unknown, taxDoc: unknown): { gstRate: number; hsn: string } {
+export function invoiceTaxOf(product: unknown, _taxDoc?: unknown): { gstRate: number; hsn: string } {
   const d = (product ?? {}) as { gstRate?: unknown; hsn?: unknown };
   if (!isCombo(product)) {
     return { gstRate: Number(d.gstRate) || 0, hsn: typeof d.hsn === "string" ? d.hsn : "" };
   }
-  const combo = comboLevelTaxOf(product, taxDoc);
-  return { gstRate: Number(combo.gstRate) || 0, hsn: combo.hsn };
+  throw new Error("invoiceTaxOf: a Combo's invoice tax must be resolved with resolveComboInvoiceTax");
+}
+
+/** Why a Combo's invoice tax could not be resolved (internal; never shown with values). */
+export type ComboInvoiceTaxRefusal =
+  | "not-combo"   // called for a product that is not a Combo
+  | "malformed"   // a private record exists but fails the strict shape check
+  | "vendor"      // the private record belongs to a different seller than the product
+  | "conflict"    // a legacy public copy disagrees with the authoritative rate / HSN
+  | "unresolved"  // a legacy public value can't be compared (wrong type, gstPercent alone)
+  | "no-rate"     // no private record and no supported legacy public gstRate
+  | "no-hsn";     // the Combo-level HSN is missing ("" = not declared) or not 4, 6 or 8 digits
+
+export type ComboInvoiceTax =
+  | { ok: true; gstRate: number; hsn: string; source: "private" | "legacy" }
+  | { ok: false; reason: ComboInvoiceTaxRefusal };
+
+/** Admin-facing refusal text for confirm-order (no tax values in it). */
+export const COMBO_TAX_UNRESOLVED_MESSAGE =
+  "This order contains a Combo Product whose saved GST details are missing or need review, so it can't be confirmed yet. Correct the Combo's tax record, then confirm again.";
+
+/**
+ * The Combo-level GST rate and HSN an INVOICE uses — resolved strictly, as an
+ * explicit success or refusal (never a 0% default). `taxExists` is the
+ * productTaxPrivate snapshot's own answer: a missing document and a present
+ * one are different states.
+ *
+ *   record exists  it must pass isWellFormedProductTaxPrivate (so its Combo
+ *                  rate is on the supported list), belong to the product's
+ *                  seller, and agree with any legacy public copy left on the
+ *                  product (checkLegacyComboTax). Anything else is refused —
+ *                  a malformed record NEVER falls back to legacy fields.
+ *   record absent  the legacy compatibility policy (a Combo listed before
+ *                  Stage 5A, invoiced from its public fields exactly as
+ *                  before): the legacy copies must pass checkLegacyComboTax
+ *                  (hsn a string; gstRate / gstPercent finite; gstPercent
+ *                  equal to gstRate) and the public gstRate must be a
+ *                  supported rate. Otherwise refused.
+ *
+ * Item-level declarations are never used for invoice tax.
+ */
+export function resolveComboInvoiceTax(product: unknown, taxExists: boolean, taxData: unknown): ComboInvoiceTax {
+  if (!isCombo(product) || !isPlainObject(product)) return { ok: false, reason: "not-combo" };
+  const productVendor = typeof product.vendorId === "string" ? product.vendorId : "";
+
+  if (taxExists) {
+    if (!isWellFormedProductTaxPrivate(taxData)) return { ok: false, reason: "malformed" };
+    const doc = parseProductTaxPrivate(taxData);
+    if (!doc || !isSupportedGstRate(doc.combo.gstRate)) return { ok: false, reason: "malformed" };
+    if (!productVendor || doc.vendorId !== productVendor) return { ok: false, reason: "vendor" };
+    const legacy = checkLegacyComboTax(product, doc, productVendor);
+    if (!legacy.ok) return { ok: false, reason: legacy.reason };
+    if (!isValidComboHsn(doc.combo.hsn)) return { ok: false, reason: "no-hsn" };
+    return { ok: true, gstRate: doc.combo.gstRate, hsn: doc.combo.hsn, source: "private" };
+  }
+
+  // No private record: legacy public copy only.
+  const legacy = checkLegacyComboTax(product, null, productVendor);
+  if (!legacy.ok) return { ok: false, reason: legacy.reason };
+  if (!isSupportedGstRate(product.gstRate)) return { ok: false, reason: "no-rate" };
+  if (!isValidComboHsn(product.hsn)) return { ok: false, reason: "no-hsn" };
+  return { ok: true, gstRate: product.gstRate, hsn: normalizeHsn(product.hsn) as string, source: "legacy" };
+}
+
+/** Admin-facing approval refusal for a Combo without a usable Combo-level HSN (no value in it). */
+export const COMBO_HSN_APPROVAL_MESSAGE =
+  "Combo tax details: the seller's Combo HSN code is missing, not 4, 6 or 8 digits, or its tax record needs review. The seller must correct it before the Combo can go on sale.";
+
+/**
+ * Whether a Combo may be approved / unblocked as far as its Combo-level HSN is
+ * concerned: the HSN from the authoritative source — a strictly well-formed
+ * private record when one exists (a malformed one never falls back to the
+ * legacy copy), otherwise the legacy public copy — must be a valid HSN.
+ * Returns the refusal text, or null. A single product: always null.
+ */
+export function comboHsnApprovalError(product: unknown, taxExists: boolean, taxData: unknown): string | null {
+  if (!isCombo(product)) return null;
+  if (taxExists) {
+    if (!isWellFormedProductTaxPrivate(taxData)) return COMBO_HSN_APPROVAL_MESSAGE;
+    return isValidComboHsn((taxData as { combo: { hsn: unknown } }).combo.hsn) ? null : COMBO_HSN_APPROVAL_MESSAGE;
+  }
+  return isValidComboHsn((product as { hsn?: unknown } | null)?.hsn) ? null : COMBO_HSN_APPROVAL_MESSAGE;
 }
 
 export type ComboTaxPlan<T> = {
@@ -441,9 +571,20 @@ export function planComboTax<T>(a: {
  * returned unchanged.
  */
 export function comboEditorView<P extends Record<string, unknown>>(product: P, taxDoc: unknown): P {
+  return editorView(product, taxDoc, false);
+}
+
+function editorView<P extends Record<string, unknown>>(product: P, taxDoc: unknown, withheld: boolean): P {
   if (!isCombo(product)) return product;
-  const parsed = parseProductTaxPrivate(taxDoc);
-  const combo = parsed ? parsed.combo : legacyComboTaxOf(product) ?? { hsn: "", gstRate: null };
+  // A record that was read but fails the strict check — or one the page could
+  // not read at all (withheld) — shows NO declaration: never its incomplete
+  // values, never a legacy copy, never 0% (the page says why). Only a record
+  // CONFIRMED absent (null) falls back to the legacy public copy.
+  const malformed = withheld || displayRecordState(taxDoc) === "malformed";
+  const parsed = malformed ? null : parseProductTaxPrivate(taxDoc);
+  const combo = malformed
+    ? { hsn: "", gstRate: null }
+    : parsed ? parsed.combo : legacyComboTaxOf(product) ?? { hsn: "", gstRate: null };
   const out: Record<string, unknown> = { ...product };
   delete out.comboTaxReview;
   out.hsn = combo.hsn;
@@ -460,14 +601,113 @@ export function comboEditorView<P extends Record<string, unknown>>(product: P, t
   return out as P;
 }
 
+/**
+ * The state of a productTaxPrivate record as a seller PAGE read it. The pages
+ * pass the document's data when it exists and null when it does not (or the
+ * read was refused — firestore.rules make the two indistinguishable in the
+ * browser, a known limitation). Data that was read is judged strictly.
+ */
+function displayRecordState(taxDoc: unknown): "absent" | "valid" | "malformed" {
+  if (taxDoc === null || taxDoc === undefined) return "absent";
+  return classifyStoredProductTax(true, taxDoc).state;
+}
+
+/** Shown to the seller instead of a damaged record's values. */
+export const COMBO_TAX_RECORD_NEEDS_REVIEW_TEXT = "Tax details need review by YOMICO.";
+
+/** True when a seller page read a Combo's private record and it fails the strict check. */
+export function comboTaxRecordNeedsReview(product: unknown, taxDoc: unknown): boolean {
+  return isCombo(product) && displayRecordState(taxDoc) === "malformed";
+}
+
 export type ComboTaxDisplay = {
   isSet: boolean;
+  /** The record was read but is malformed: show COMBO_TAX_RECORD_NEEDS_REVIEW_TEXT, no values. */
+  needsReview: boolean;
+  /** The record could not be read (permission-denied): show COMBO_TAX_RECORD_UNAVAILABLE_TEXT, no values. */
+  unavailable: boolean;
+  /** Any other read failure (e.g. offline): show COMBO_TAX_RECORD_LOAD_FAILED_TEXT, no values. */
+  loadFailed: boolean;
   combo: { hsn: string; gstRate: string };
   items: { name: string; hsn: string; gstRate: string }[];
 };
 
 const NOT_DECLARED = "Not declared";
+const NEEDS_REVIEW = "Needs review";
 const clip = (v: string, n: number) => (v.length > n ? `${v.slice(0, n)}…` : v);
+
+/** Shown to the seller when their Combo's private record could not be read (permission-denied). */
+export const COMBO_TAX_RECORD_UNAVAILABLE_TEXT = "Tax details are unavailable and need checking by YOMICO.";
+/** Shown when the read failed for another reason (e.g. offline). */
+export const COMBO_TAX_RECORD_LOAD_FAILED_TEXT = "Tax details could not be loaded. Please refresh the page.";
+
+/**
+ * What a seller PAGE's browser read of productTaxPrivate/{id} established.
+ *
+ *   found        the document exists and was read (judged strictly later)
+ *   missing      the read SUCCEEDED and the document does not exist — the only
+ *                case where a legacy public copy may be shown
+ *   unavailable  permission-denied. firestore.rules allow the read only when
+ *                resource.data.vendorId is this seller, so a document that
+ *                does not exist, one with no vendorId and one of another
+ *                seller are ALL refused alike: the browser can't tell which.
+ *                Under the current rules a seller's read of a missing record
+ *                is always refused, so "missing" is reached only by a reader
+ *                the rules let see absence (an admin). Nothing is shown as a
+ *                declaration — the legacy public copy is NOT authoritative here.
+ *   failed       any other error (offline, …): nothing is shown.
+ */
+export type SellerTaxRead =
+  | { kind: "found"; data: unknown }
+  | { kind: "missing" }
+  | { kind: "unavailable" }
+  | { kind: "failed" };
+
+/** Run a seller page's read of the private record and classify the outcome (never throws). */
+export async function readSellerComboTax(
+  read: () => Promise<{ exists(): boolean; data(): unknown }>
+): Promise<SellerTaxRead> {
+  try {
+    const snap = await read();
+    return snap.exists() ? { kind: "found", data: snap.data() ?? {} } : { kind: "missing" };
+  } catch (err) {
+    return (err as { code?: unknown } | null)?.code === "permission-denied" ? { kind: "unavailable" } : { kind: "failed" };
+  }
+}
+
+const WITHHELD = "Unavailable";
+
+/** comboTaxDisplayOf for a classified read: a declaration only from a record that was read, or a CONFIRMED missing one. */
+export function comboTaxDisplayForRead(product: unknown, read: SellerTaxRead): ComboTaxDisplay {
+  if (read.kind === "found") return comboTaxDisplayOf(product, read.data);
+  if (read.kind === "missing") return comboTaxDisplayOf(product, null);
+  const base = comboTaxDisplayOf(product, null);
+  if (!base.isSet) return base;
+  return {
+    isSet: true,
+    needsReview: false,
+    unavailable: read.kind === "unavailable",
+    loadFailed: read.kind === "failed",
+    combo: { hsn: WITHHELD, gstRate: WITHHELD },
+    items: base.items.map((i) => ({ name: i.name, hsn: WITHHELD, gstRate: WITHHELD })),
+  };
+}
+
+/** comboEditorView for a classified read: an unreadable record merges NO declaration (not the legacy copy). */
+export function comboEditorViewForRead<P extends Record<string, unknown>>(product: P, read: SellerTaxRead): P {
+  if (read.kind === "found") return editorView(product, read.data, false);
+  if (read.kind === "missing") return editorView(product, null, false);
+  return editorView(product, null, true);
+}
+
+/** Which notice the seller's edit page shows above the form, if any. */
+export function comboTaxEditNotice(product: unknown, read: SellerTaxRead): string | null {
+  if (!isCombo(product)) return null;
+  if (read.kind === "unavailable") return COMBO_TAX_RECORD_UNAVAILABLE_TEXT;
+  if (read.kind === "failed") return COMBO_TAX_RECORD_LOAD_FAILED_TEXT;
+  if (read.kind === "found" && comboTaxRecordNeedsReview(product, read.data)) return COMBO_TAX_RECORD_NEEDS_REVIEW_TEXT;
+  return null;
+}
 
 /**
  * Plain display text of the seller's OWN declarations (seller product view).
@@ -475,14 +715,33 @@ const clip = (v: string, n: number) => (v.length > n ? `${v.slice(0, n)}…` : v
  * review is not available yet (COMBO_TAX_RESPONSIBILITY_NOTICE).
  */
 export function comboTaxDisplayOf(product: unknown, taxDoc: unknown): ComboTaxDisplay {
-  if (!isCombo(product)) return { isSet: false, combo: { hsn: "", gstRate: "" }, items: [] };
-  const parsed = parseProductTaxPrivate(taxDoc);
-  const combo = comboLevelTaxOf(product, taxDoc);
+  if (!isCombo(product)) return { isSet: false, needsReview: false, unavailable: false, loadFailed: false, combo: { hsn: "", gstRate: "" }, items: [] };
   const raw = Array.isArray((product as { setContents?: unknown }).setContents)
     ? ((product as { setContents: unknown[] }).setContents)
     : [];
+  const itemName = (entry: unknown) => {
+    const e = isPlainObject(entry) ? entry : {};
+    return typeof e.name === "string" && e.name.trim() ? clip(e.name.trim(), 200) : "(no name)";
+  };
+  if (displayRecordState(taxDoc) === "malformed") {
+    // Never show a damaged record's (incomplete or unsupported) values as a
+    // declaration, nor a legacy copy in their place, nor 0%.
+    return {
+      isSet: true,
+      needsReview: true,
+      unavailable: false,
+      loadFailed: false,
+      combo: { hsn: NEEDS_REVIEW, gstRate: NEEDS_REVIEW },
+      items: raw.slice(0, 50).map((entry) => ({ name: itemName(entry), hsn: NEEDS_REVIEW, gstRate: NEEDS_REVIEW })),
+    };
+  }
+  const parsed = parseProductTaxPrivate(taxDoc);
+  const combo = comboLevelTaxOf(product, taxDoc);
   return {
     isSet: true,
+    needsReview: false,
+    unavailable: false,
+    loadFailed: false,
     combo: {
       hsn: combo.hsn ? clip(combo.hsn, 20) : NOT_DECLARED,
       gstRate: combo.gstRate !== null ? `${combo.gstRate}%` : NOT_DECLARED,
@@ -492,7 +751,7 @@ export function comboTaxDisplayOf(product: unknown, taxDoc: unknown): ComboTaxDi
       const id = typeof e.itemId === "string" ? e.itemId : "";
       const tax = id && parsed ? parsed.items[id] : undefined;
       return {
-        name: typeof e.name === "string" && e.name.trim() ? clip(e.name.trim(), 200) : "(no name)",
+        name: itemName(entry),
         hsn: tax ? clip(tax.hsn, 20) : NOT_DECLARED,
         gstRate: tax ? `${tax.gstRate}%` : NOT_DECLARED,
       };

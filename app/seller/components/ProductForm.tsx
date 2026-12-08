@@ -1,6 +1,7 @@
 "use client";
 import { MAX_RETURN_DAYS, MIN_RETURN_DAYS } from "@/lib/returnEligibility";
 import { GST_RATE_OPTIONS } from "@/lib/tax/gstRates";
+import { comboHsnInputError, normalizeHsn } from "@/lib/products/comboTax";
 import { useState, useMemo, useEffect, useRef } from "react";
 import { Product } from "@/lib/products/product";
 import { generateSKU, generateSlug } from "@/lib/products/helpers";
@@ -43,6 +44,7 @@ import {
 import {
   PRODUCT_FORM_MONEY_DEFAULTS,
   editTouchesPricing,
+  formValidationView,
   sellerEditPayload,
 } from "@/lib/products/sellerProductEdit";
 import { auth, storage } from "@/lib/firebase";
@@ -56,9 +58,18 @@ interface ProductFormProps {
   vendorId: string;
   vendorName: string;
   product?: Product & { id: string }; // pass to edit an existing product
+  // Editing a Combo whose private tax record the page could not read
+  // (permission-denied): its HSN / GST rate are not shown, not editable here
+  // and NOT sent, so the save keeps the stored declaration unchanged
+  // (lib/products/sellerProductEdit sellerEditPayload).
+  comboTaxWithheld?: boolean;
 }
-export default function ProductForm({ vendorId,vendorName,product: existingProduct,}: ProductFormProps) {
+export default function ProductForm({ vendorId,vendorName,product: existingProduct,comboTaxWithheld = false,}: ProductFormProps) {
   const isEditing = Boolean(existingProduct?.id);
+  // Only ever for an existing Combo (a single product's GST fields are its own).
+  const taxFieldsWithheld =
+    comboTaxWithheld && isEditing &&
+    (existingProduct as { listingType?: unknown } | undefined)?.listingType === "set";
 
   // ==========================================
   // Initial Product
@@ -589,7 +600,8 @@ const handleSubmit = async (
       existingProduct as unknown as Record<string, unknown>,
       sellerEditPayload(
         existingProduct as unknown as Record<string, unknown>,
-        product as unknown as Record<string, unknown>
+        product as unknown as Record<string, unknown>,
+        { comboTaxWithheld }
       )
     );
 
@@ -613,16 +625,37 @@ const handleSubmit = async (
   }
 
   // GST classification is required per product — the seller must pick a slab.
-  if (!GST_RATE_OPTIONS.includes(Number(product.gstRate))) {
+  // (Not for a Combo whose tax fields are withheld: they are not part of this
+  // save, and the server validates the stored Combo rate.)
+  if (!taxFieldsWithheld && !GST_RATE_OPTIONS.includes(Number(product.gstRate))) {
     setError("Select the product's GST rate.");
     return;
+  }
+
+  // A Combo's own HSN: required for a new Combo; a changed one must be 4, 6
+  // or 8 digits — the same rule the server applies (lib/products/comboTax
+  // comboHsnInputError), checked here before any image is uploaded. Not for
+  // a Combo whose tax fields are withheld (they are not sent).
+  if (listingType === "set" && !taxFieldsWithheld) {
+    const hsnError = comboHsnInputError(
+      typeof product.hsn === "string" ? product.hsn : "",
+      isEditing ? normalizeHsn((existingProduct as { hsn?: unknown } | undefined)?.hsn) ?? "" : null
+    );
+    if (hsnError) {
+      setError(hsnError);
+      return;
+    }
   }
 
   // Same price/stock/GST rule the server enforces (lib/products/
   // sellerProductValidation) — checked here too so images are not uploaded
   // for a product the server will refuse. The server remains the authority.
   const moneyCheck = validateSellerProductMoney(
-    product as unknown as Record<string, unknown>
+    formValidationView(
+      product as unknown as Record<string, unknown>,
+      existingProduct as unknown as Record<string, unknown> | undefined,
+      { comboTaxWithheld }
+    )
   );
   if (!moneyCheck.ok) {
     setError(moneyCheck.errors.join("\n"));
@@ -796,7 +829,10 @@ const handleSubmit = async (
         applyListingFields(finalProduct as unknown as Record<string, unknown>, {
           listingType,
           setContents: setContentsPayload,
-        })
+        }),
+        // A Combo whose tax record the page could not read: its HSN / GST
+        // fields are not sent, so the stored declaration is kept unchanged.
+        { comboTaxWithheld }
       );
       const editUser = auth.currentUser;
       if (!editUser) {
@@ -1467,9 +1503,15 @@ className="w-full rounded-lg border p-3"
 </div>
 
 {/* GST rate + HSN — per-product classification (no assumed rate). */}
+{taxFieldsWithheld ? (
+  <p className="md:col-span-2 text-sm text-amber-900">
+    This Combo&apos;s GST rate and HSN code are unavailable here and are not changed when you save.
+  </p>
+) : null}
 <div>
   <label className="block mb-1 font-semibold">GST Rate (%)</label>
   <select
+    disabled={taxFieldsWithheld}
     value={product.gstRate ?? ""}
     onChange={(e) =>
       setProduct({
@@ -1492,6 +1534,7 @@ className="w-full rounded-lg border p-3"
   <label className="block mb-1 font-semibold">HSN / SAC Code</label>
   <input
     type="text"
+    disabled={taxFieldsWithheld}
     value={product.hsn || ""}
     onChange={(e) => setProduct({ ...product, hsn: e.target.value })}
     className="w-full rounded-lg border p-3"

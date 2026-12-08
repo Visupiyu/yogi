@@ -156,12 +156,18 @@ check("13 the edit form keeps each row's itemId and declaration: untouched rows 
 // ---- 14. Invoice tax source (D-e) ----
 const single = { gstRate: 18, hsn: "9405" };
 const singleWithPrivate = ct.invoiceTaxOf(single, { combo: { hsn: "0000", gstRate: 0 } });
-const combo = ct.invoiceTaxOf({ listingType: "set", setContents: [] }, taxDoc);
-const comboLegacy = ct.invoiceTaxOf({ listingType: "set", gstRate: 12, hsn: "6204" }, null);
-const comboNone = ct.invoiceTaxOf({ listingType: "set" }, null);
-check("14 invoice tax: a single product uses its own public gstRate / hsn exactly as before (a private record is ignored); a Combo uses its PRIVATE Combo-level declaration (legacy public copy as fallback, else 0 / \"\"), never an item's",
-  J(singleWithPrivate) === J({ gstRate: 18, hsn: "9405" }) && J(combo) === J({ gstRate: 5, hsn: "6204" }) &&
-    J(comboLegacy) === J({ gstRate: 12, hsn: "6204" }) && J(comboNone) === J({ gstRate: 0, hsn: "" }), J({ singleWithPrivate, combo, comboLegacy, comboNone }));
+const singleNoRate = ct.invoiceTaxOf({ hsn: "9405" });
+const combo = ct.resolveComboInvoiceTax({ listingType: "set", vendorId: "v", setContents: [] }, true, taxDoc);
+const comboLegacy = ct.resolveComboInvoiceTax({ listingType: "set", vendorId: "v", gstRate: 12, hsn: "6204" }, false, undefined);
+const comboNone = ct.resolveComboInvoiceTax({ listingType: "set", vendorId: "v" }, false, undefined);
+let comboViaInvoiceTaxOf = "returned";
+try { ct.invoiceTaxOf({ listingType: "set", gstRate: 12 }, null); } catch { comboViaInvoiceTaxOf = "threw"; }
+check("14 invoice tax: a single product uses its own public gstRate / hsn exactly as before (a private record is ignored; no rate -> 0 as before); a Combo is resolved strictly — its PRIVATE Combo-level declaration, a supported legacy public rate only when no private record exists, otherwise an explicit REFUSAL (never 0%), never an item's; invoiceTaxOf refuses to price a Combo",
+  J(singleWithPrivate) === J({ gstRate: 18, hsn: "9405" }) && J(singleNoRate) === J({ gstRate: 0, hsn: "9405" }) &&
+    J(combo) === J({ ok: true, gstRate: 5, hsn: "6204", source: "private" }) &&
+    J(comboLegacy) === J({ ok: true, gstRate: 12, hsn: "6204", source: "legacy" }) &&
+    J(comboNone) === J({ ok: false, reason: "no-rate" }) && comboViaInvoiceTaxOf === "threw",
+  J({ singleWithPrivate, singleNoRate, combo, comboLegacy, comboNone, comboViaInvoiceTaxOf }));
 
 // ---- 15. Order line shape (Stage 4) + orderTaxPrivate line ----
 const snap = sc.setSnapshotForOrderLine({ listingType: "set", setContents: [{ itemId: ID1, name: "Kurti", qty: 1, description: "Cotton" }, { itemId: ID2, name: "Pant", qty: 1 }] });

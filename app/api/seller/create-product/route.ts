@@ -15,7 +15,7 @@ import { NEW_PRODUCT_MODERATION } from "@/lib/products/visibility";
 import { unknownSellerProductFields } from "@/lib/products/sellerProductFields";
 import { validateListingForCreate } from "@/lib/products/setContents";
 import { setProductsEnabled } from "@/lib/products/setProductsFlag";
-import { PRODUCT_TAX_PRIVATE_COLLECTION, planComboTax } from "@/lib/products/comboTax";
+import { PRODUCT_TAX_PRIVATE_COLLECTION, comboHsnInputError, planComboTax } from "@/lib/products/comboTax";
 
 // ---------------------------------------------------------------------------
 // Server-authoritative product creation.
@@ -152,8 +152,12 @@ export async function POST(request: Request) {
           { status: 400 }
         );
       }
-      if (productFields.hsn !== undefined && typeof productFields.hsn !== "string") {
-        return Response.json({ error: "The Combo's HSN code must be text." }, { status: 400 });
+      // The Combo's own HSN is required at listing and uses the shared 4 / 6 /
+      // 8 digit rule (lib/products/comboTax.ts comboHsnInputError). An absent,
+      // empty or malformed value is refused — never stored as "".
+      const comboHsnError = comboHsnInputError(productFields.hsn, null);
+      if (comboHsnError) {
+        return Response.json({ error: comboHsnError, code: "COMBO_HSN_INVALID" }, { status: 400 });
       }
       comboTaxInput.hsn = productFields.hsn;
       comboTaxInput.gstRate = productFields.gstRate;
