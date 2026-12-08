@@ -459,6 +459,16 @@ Popular Categories
                             {item.name}
                           </h2>
                         </Link>
+                        {/* Combo line (display only): the quantity counts complete Combos;
+                            the items are listed as text, never as separate products. */}
+                        {item.setLabel ? (
+                          <span className="mt-1 inline-block rounded-full bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-700">
+                            {item.setLabel}
+                          </span>
+                        ) : null}
+                        {item.setLabel && item.setSummary ? (
+                          <p className="mt-1 text-xs text-gray-600 break-words">Includes: {item.setSummary}</p>
+                        ) : null}
                         </div>
 
                         <div className="text-right">
@@ -466,6 +476,7 @@ Popular Categories
                         <p className="text-2xl font-bold text-green-700">
                         ₹{Number(item.price).toLocaleString("en-IN")}
                         </p>
+                        {item.setLabel ? <p className="text-xs text-gray-500">per Combo</p> : null}
 
                         </div>
    <div className="flex flex-col gap-2">
@@ -542,7 +553,7 @@ Popular Categories
                           >
                             −
                           </button>
-                          <span className="w-10 text-center font-bold">
+                          <span className="w-10 text-center font-bold" aria-label={item.setLabel ? `${item.qty} ${item.qty === 1 ? "Combo" : "Combos"}` : undefined}>
                             {item.qty}
                           </span>
                           <button

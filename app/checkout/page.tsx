@@ -44,6 +44,7 @@ import {
 import { getEffectiveCommissionRate } from "@/lib/commission";
 import { PAY_ON_DELIVERY_UPI } from "@/lib/upiPayment";
 import { isProductVisible } from "@/lib/products/visibility";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 import { evaluateCoupon } from "@/lib/coupons/couponRules";
 import { customerLoginUrl } from "@/lib/authRedirect";
 import { PRE_ORDER_DELIVERY_SHORT } from "@/lib/deliveryEstimate";
@@ -1079,8 +1080,9 @@ export default function CheckoutPage() {
     // Same publication rule the server enforces (lib/products/visibility.ts):
     // approved for sale AND active !== false. The legacy `approved` boolean is
     // deliberately NOT read — most existing products store approved:false.
-    // UX only; the order routes re-check this server-side.
-    if (!isProductVisible(product)) {
+    // UX only; the order routes re-check this server-side. A set is shown as
+    // orderable only when the server reports the purchase gate ON.
+    if (!isProductVisible(product, { setPurchasable: await fetchSetPurchasable() })) {
       alert(`${name} is currently unavailable.`);
       return false;
     }
@@ -1460,8 +1462,18 @@ Easy Returns
                       <h3 className="font-semibold text-sm line-clamp-1">
                         {item?.name}
                       </h3>
+                      {/* Combo line (display only; the server re-prices and
+                          re-reads the contents). */}
+                      {item?.setLabel ? (
+                        <p className="text-xs font-semibold text-indigo-700">
+                          {item.setLabel}
+                          {item.setSummary ? (
+                            <span className="block font-normal text-gray-600 break-words">Includes: {item.setSummary}</span>
+                          ) : null}
+                        </p>
+                      ) : null}
                       <p className="text-gray-500 text-xs">
-                        Qty: {item?.qty}
+                        Qty: {item?.setLabel ? `${item?.qty} ${Number(item?.qty) === 1 ? "Combo" : "Combos"}` : item?.qty}
                         {item?.size ? ` • ${item.size}` : ""}
                         {item?.color ? ` • ${item.color}` : ""}
                       </p>

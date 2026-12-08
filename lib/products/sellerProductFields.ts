@@ -47,6 +47,12 @@ export const SELLER_PRODUCT_FIELDS = [
   "thumbnail",
   "images",
   "video",
+  // Listing type and set contents (lib/products/setContents.ts): listingType
+  // is chosen at creation and never changed; only a set carries setContents.
+  // Both go through the server routes only — firestore.rules' direct-write
+  // allow-list deliberately does not include them.
+  "listingType",
+  "setContents",
   // Details
   "specifications",
   "variants",
@@ -99,6 +105,8 @@ export const REREVIEW_FIELDS = [
   "images",
   "video",
   "specifications",
+  // What a set contains is part of what the admin approved.
+  "setContents",
 ] as const;
 
 /** JSON with object keys sorted, so key order never reads as a change. */

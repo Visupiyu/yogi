@@ -1,6 +1,8 @@
 "use client";
 
 import { lineReturnDays } from "@/lib/returnEligibility";
+import OrderLineSetContents from "@/components/orders/OrderLineSetContents";
+import { setPresentationOf, setQuantityText } from "@/lib/storefront/setPresentation";
 import { useEffect, useRef, useState } from "react";
 import {
   doc,
@@ -680,6 +682,9 @@ export default function OrderDetailsPage() {
                   </p>
                   <h3 className="text-xl font-bold">{item.name}</h3>
 
+                  {/* Set / combo: the contents recorded on this order line (P2 snapshot). */}
+                  <OrderLineSetContents line={item} />
+
                   {/* Each product tracked on its own. On a multi-seller order
                       these advance independently, so two lines can sit at
                       different stages. */}
@@ -721,7 +726,7 @@ export default function OrderDetailsPage() {
                         {item.vendorName || "-"}
                       </span>
                     </p>
-                    <p>📦 Quantity: {item.qty}</p>
+                    <p>📦 Quantity: {setPresentationOf(item).isSet ? setQuantityText(setPresentationOf(item), Number(item.qty)) : item.qty}</p>
                     {/* Orders placed since variants became selectable carry the
                         full attribute map, covering dimensions size/color could
                         never express (Capacity, RAM, Storage, Processor,

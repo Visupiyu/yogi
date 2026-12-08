@@ -7,6 +7,7 @@ import { db } from "@/lib/firebase";
 import ProductCard from "@/components/ProductCard";
 import { findNodeByName, isTopLevelCategory } from "@/lib/catalog/categoryUtils";
 import { toLegacyProduct, isStorefrontVisible } from "@/lib/products/legacyDisplay";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 
 type Product = {
   id: string;
@@ -18,6 +19,7 @@ type Product = {
   rating?: number;
   createdAt?: any;
   vendorId?: string;
+  setLabel?: string;
 };
 
 export default function CategoryPage() {
@@ -55,9 +57,11 @@ export default function CategoryPage() {
                 : where("subCategoryId", "==", matchedNode.id)
             )
           );
+          // Sets only when the server reports the purchase gate ON (fails closed).
+          const setPurchasable = await fetchSetPurchasable();
           snapshot.forEach((docSnap) => {
             // Admin-blocked products must not appear on the storefront.
-            if (!isStorefrontVisible(docSnap.data())) return;
+            if (!isStorefrontVisible(docSnap.data(), { setPurchasable })) return;
             const legacy = toLegacyProduct(docSnap.id, docSnap.data());
             items.push({
               id: legacy.id,
@@ -69,6 +73,7 @@ export default function CategoryPage() {
               rating: Number((docSnap.data() as any).rating || 0),
               createdAt: (docSnap.data() as any).createdAt,
               vendorId: legacy.vendorId,
+              ...(legacy.setLabel ? { setLabel: legacy.setLabel } : {}),
             });
           });
         }
@@ -268,6 +273,7 @@ export default function CategoryPage() {
                 image={product.image}
                 stock={product.stock}
                 vendorId={product.vendorId}
+                setLabel={product.setLabel}
               />
             ))}
           </div>

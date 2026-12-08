@@ -13,6 +13,18 @@ import { db } from "@/lib/firebase";
 
 import type { Product } from "@/lib/products/product";
 import ProductImage from "@/components/ProductImage";
+import SetContentsList from "@/components/products/SetContentsList";
+import { setBadgeLabel, setDisplayOf } from "@/lib/products/setContentsForm";
+import {
+  COMBO_TAX_RECORD_LOAD_FAILED_TEXT,
+  COMBO_TAX_RECORD_NEEDS_REVIEW_TEXT,
+  COMBO_TAX_RECORD_UNAVAILABLE_TEXT,
+  COMBO_TAX_RESPONSIBILITY_NOTICE,
+  PRODUCT_TAX_PRIVATE_COLLECTION,
+  comboTaxDisplayForRead,
+  readSellerComboTax,
+  type SellerTaxRead,
+} from "@/lib/products/comboTax";
 
 export default function ViewProductPage() {
 
@@ -23,6 +35,15 @@ export default function ViewProductPage() {
 
   const [loading, setLoading] =
     useState(true);
+
+  // Stage 5A: the seller's own Combo tax declarations, from the private
+  // productTaxPrivate/{id} record (readable by this seller and admins only).
+  // The read is classified (lib/products/comboTax readSellerComboTax): only a
+  // record that was read, or one CONFIRMED missing, is ever shown as a
+  // declaration. A refused read (permission-denied — firestore.rules refuse a
+  // missing record and another seller's alike) or a failed one shows none.
+  const [taxRead, setTaxRead] =
+    useState<SellerTaxRead>({ kind: "missing" });
 
   useEffect(() => {
 
@@ -46,6 +67,10 @@ export default function ViewProductPage() {
             ...snap.data(),
             id: snap.id,
           } as Product);
+
+          if (snap.data()?.listingType === "set") {
+            setTaxRead(await readSellerComboTax(() => getDoc(doc(db, PRODUCT_TAX_PRIVATE_COLLECTION, snap.id))));
+          }
 
         }
 
@@ -88,6 +113,9 @@ export default function ViewProductPage() {
     );
 
   }
+
+  const setDisplay = setDisplayOf(product);
+  const taxDisplay = comboTaxDisplayForRead(product, taxRead);
 
   return (
 
@@ -198,6 +226,53 @@ export default function ViewProductPage() {
             {product.description}
 
           </div>
+
+          {/* Combo listing (stored listingType "set"): what one Combo
+              contains. Stock counts complete Combos. */}
+          {setDisplay.isSet ? (
+            <div className="rounded-lg border border-indigo-200 bg-indigo-50 p-4">
+              <p className="mb-2 font-semibold text-indigo-800">{setBadgeLabel(setDisplay)}</p>
+              <SetContentsList display={setDisplay} />
+              <p className="mt-2 text-xs text-gray-600">Stock is the number of complete Combos. Customers buy the complete Combo only.</p>
+            </div>
+          ) : null}
+
+          {/* Stage 5A: the seller's own HSN / GST declarations (private —
+              never shown to customers). No review status is shown: GST
+              classification review is not available yet. */}
+          {taxDisplay.isSet && taxDisplay.loadFailed ? (
+            <div className="rounded-lg border p-4">
+              <p className="mb-2 font-semibold">Your HSN and GST declarations (private)</p>
+              <p className="text-sm">{COMBO_TAX_RECORD_LOAD_FAILED_TEXT}</p>
+            </div>
+          ) : taxDisplay.isSet && taxDisplay.unavailable ? (
+            <div className="rounded-lg border border-amber-300 bg-amber-50 p-4">
+              <p className="mb-2 font-semibold">Your HSN and GST declarations (private)</p>
+              <p className="text-sm font-medium text-amber-900">{COMBO_TAX_RECORD_UNAVAILABLE_TEXT}</p>
+              <p className="mt-2 text-xs text-gray-600">{COMBO_TAX_RESPONSIBILITY_NOTICE}</p>
+            </div>
+          ) : taxDisplay.isSet && taxDisplay.needsReview ? (
+            <div className="rounded-lg border border-amber-300 bg-amber-50 p-4">
+              <p className="mb-2 font-semibold">Your HSN and GST declarations (private)</p>
+              <p className="text-sm font-medium text-amber-900">{COMBO_TAX_RECORD_NEEDS_REVIEW_TEXT}</p>
+              <p className="mt-2 text-xs text-gray-600">{COMBO_TAX_RESPONSIBILITY_NOTICE}</p>
+            </div>
+          ) : taxDisplay.isSet ? (
+            <div className="rounded-lg border p-4">
+              <p className="mb-2 font-semibold">Your HSN and GST declarations (private)</p>
+              <p className="text-sm">
+                Combo: HSN {taxDisplay.combo.hsn} · GST {taxDisplay.combo.gstRate}
+              </p>
+              <ul className="mt-2 space-y-1 text-sm">
+                {taxDisplay.items.map((item, i) => (
+                  <li key={i} className="break-words">
+                    {item.name}: HSN {item.hsn} · GST {item.gstRate}
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-2 text-xs text-gray-600">{COMBO_TAX_RESPONSIBILITY_NOTICE}</p>
+            </div>
+          ) : null}
 
         </div>
 

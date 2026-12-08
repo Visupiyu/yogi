@@ -43,7 +43,21 @@ export type LastUploadDraft = Omit<
   | "views"
   | "sales"
   | "wishlistCount"
+  | "listingType"
+  | "setContents"
 >;
+
+// A set's listing type and contents are never inherited either: every new
+// listing starts as a SINGLE product, and the seller chooses "Set" for it
+// explicitly (lib/products/setContents.ts). Stripped on save AND on load, so
+// a draft saved before this rule cannot carry them over.
+export function withoutSetFields<T extends Record<string, unknown>>(draft: T): T {
+  const { listingType: _listingType, setContents: _setContents, ...rest } = draft as T & {
+    listingType?: unknown;
+    setContents?: unknown;
+  };
+  return rest as T;
+}
 
 interface StoredEnvelope {
   vendorId: string;
@@ -81,7 +95,7 @@ export function saveLastUpload(
   const envelope: StoredEnvelope = {
     vendorId,
     savedAt: Date.now(),
-    product: reusable,
+    product: withoutSetFields(reusable as Record<string, unknown>) as LastUploadDraft,
   };
 
   try {
@@ -121,7 +135,7 @@ export function loadLastUpload(
     // shared browser would start with the first one's product prefilled.
     if (envelope.vendorId !== vendorId) return null;
 
-    return envelope.product;
+    return withoutSetFields(envelope.product as unknown as Record<string, unknown>) as LastUploadDraft;
 
   } catch {
     return null;

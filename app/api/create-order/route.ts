@@ -4,6 +4,7 @@ import { verifyRequestUser } from "@/lib/serverAuth";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 // The one trusted pricing computation, shared with every other server path
 // that needs to know what an order really costs. Not duplicated here.
+import { INTENT_COMBO_ITEMS_FIELD } from "@/lib/products/comboTax";
 import {
   computeOrderPricing,
   type PricedItemInput,
@@ -232,6 +233,12 @@ if (userSnap.exists && userSnap.data()?.status === "Blocked") {
           uid: requester.uid,
           email: requester.email,
           pricing: priced.pricing,
+          // Stage 5A: each Combo line's items with their opaque item ids, from
+          // the same product read as pricing (computeOrderPricing). Kept OFF
+          // pricing.items so it never reaches the order; this collection is
+          // server-only. Copied to orderComboItemsPrivate when the order is
+          // created (lib/onlineOrder.ts). Absent for a single-product cart.
+          ...(priced.comboItems.length > 0 ? { [INTENT_COMBO_ITEMS_FIELD]: priced.comboItems } : {}),
           customerName,
           phone,
           address,

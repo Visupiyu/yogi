@@ -10,7 +10,8 @@
 // one of those pages, this maps a raw Firestore product doc into the shape
 // they already expect.
 
-import { isProductVisible } from "@/lib/products/visibility";
+import { isProductVisible, type VisibilityOptions } from "@/lib/products/visibility";
+import { setBadgeText, setPresentationOf } from "@/lib/storefront/setPresentation";
 
 export type LegacyProductView = {
   id: string;
@@ -47,8 +48,11 @@ export type LegacyProductView = {
 // already calls this also hides products pending review or rejected. A product
 // with no approvalStatus (the pre-gate catalog) is still visible exactly as
 // before.
-export function isStorefrontVisible(data: any): boolean {
-  return isProductVisible(data);
+// `options.setPurchasable` is the server-reported Set purchase gate for a
+// browser surface (lib/storefront/setAvailabilityClient.ts); without it a set
+// stays hidden in the browser.
+export function isStorefrontVisible(data: any, options?: VisibilityOptions): boolean {
+  return isProductVisible(data, options);
 }
 
 export function toLegacyProduct(id: string, data: any): LegacyProductView {
@@ -79,5 +83,8 @@ export function toLegacyProduct(id: string, data: any): LegacyProductView {
     vendorId: data.vendorId || "",
     vendorName: data.vendorName || "",
     brand: data.brand,
+    // Set / combo badge text for cards ("Set of 3 pieces"); absent for a
+    // single product so its view is unchanged.
+    ...(setPresentationOf(data).isSet ? { setLabel: setBadgeText(setPresentationOf(data)) } : {}),
   };
 }

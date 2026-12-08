@@ -4,6 +4,7 @@ import { emitOrderPlacedNotifications } from "@/lib/orderNotifications";
 import { mintNumbers } from "@/lib/humanIds";
 import { applyPointsMovements, pointsLedgerId } from "@/lib/points/pointsLedger";
 import { FieldValue, Timestamp, type Transaction } from "firebase-admin/firestore";
+import { ORDER_COMBO_ITEMS_PRIVATE_COLLECTION, orderComboItemsForOrder } from "@/lib/products/comboTax";
 import type { OrderPricing } from "@/lib/orderPricing";
 import { pointsHoldRef } from "@/lib/rewards/pointsHold";
 import { REWARD_FUNDED_BY_YOMICO } from "@/lib/rewards/redemption";
@@ -63,6 +64,8 @@ export type PaymentIntent = {
   /** Legacy intents only. No longer written: see lib/deliveryEstimate.ts. */
   deliveryDate?: string;
   expectedAmountPaise: number;
+  /** Stage 5A, admin-only order-time Combo items (lib/products/comboTax.ts); read tolerantly. */
+  comboItemsPrivate?: unknown;
 };
 
 export type FinalizeResult =
@@ -255,6 +258,13 @@ export async function finalizeOnlineOrder(params: {
   const orderId = onlineOrderIdFor(razorpayPaymentId);
   const orderRef = db.collection("orders").doc(orderId);
   const pricing = intent.pricing;
+  // Stage 5A: the intent's order-time Combo items, kept only where they still
+  // match the order's own lines (pure; written with the order below).
+  const comboItemLines = orderComboItemsForOrder(
+    intent.comboItemsPrivate,
+    Array.isArray(pricing.items) ? pricing.items : [],
+    (line) => (line as { id?: unknown } | null)?.id
+  );
 
   // Fast path outside the transaction — a repeat callback never re-reads the
   // product catalogue. The authoritative check is repeated inside.
@@ -585,6 +595,16 @@ export async function finalizeOnlineOrder(params: {
         code: intent.couponCode,
         orderId,
         createdAt: Timestamp.now(),
+      });
+    }
+
+    // Stage 5A: what each Combo line contained when it was priced, with its
+    // opaque item ids — admin-only, created atomically with the order.
+    if (comboItemLines.length > 0) {
+      tx.set(db.collection(ORDER_COMBO_ITEMS_PRIVATE_COLLECTION).doc(orderId), {
+        orderId,
+        capturedAt: Timestamp.now(),
+        lines: comboItemLines,
       });
     }
 

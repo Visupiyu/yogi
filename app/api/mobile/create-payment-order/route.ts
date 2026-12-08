@@ -1,3 +1,4 @@
+import { appVersionGate } from "@/lib/customerAppVersion";
 import { effectiveReturnDays } from "@/lib/returnEligibility";
 import Razorpay from "razorpay";
 import { assertRazorpayTestKeyInPreview } from "@/lib/razorpayEnv";
@@ -12,6 +13,20 @@ import {
 import { findVariantById, variantAttributes, effectiveVariantPrice } from "@/lib/products/variantSelection";
 import { isValidOrderQuantity, INVALID_QUANTITY_MESSAGE } from "@/lib/orderQuantity";
 import { isProductVisible } from "@/lib/products/visibility";
+import {
+  COMBO_PRICE_BELOW_MINIMUM_MESSAGE,
+  SET_SNAPSHOT_UNAVAILABLE_MESSAGE,
+  comboLineBelowMinimum,
+  comboPurchaseItemsOf,
+  copySetSnapshot,
+  setSnapshotForOrderLine,
+} from "@/lib/products/setContents";
+import {
+  INTENT_COMBO_ITEMS_FIELD,
+  orderComboItemsLineOf,
+  type OrderComboItemsLine,
+} from "@/lib/products/comboTax";
+import { SET_PURCHASE_UNAVAILABLE_MESSAGE, isSetPurchaseBlocked } from "@/lib/products/setPurchaseGate";
 import {
   SELLER_NOT_APPROVED_MESSAGE,
   findUnapprovedSellers,
@@ -85,6 +100,9 @@ function normalizeProduct(data: FirebaseFirestore.DocumentData) {
     returnDays: effectiveReturnDays(data),
     stock: data.stock,
     active: data.active,
+    // Set snapshot from THIS server read (lib/products/setContents.ts) — no
+    // fields for a single product; ok:false for a set with invalid contents.
+    setSnapshot: setSnapshotForOrderLine(data),
   };
 }
 
@@ -93,6 +111,9 @@ function normalizeProduct(data: FirebaseFirestore.DocumentData) {
 // from the request; any client discount amount is ignored.
 
 export async function POST(request: Request) {
+  // Outdated Customer App builds are told to update (lib/customerAppVersion).
+  const outdated = appVersionGate(request, { mobileOnly: true });
+  if (outdated) return outdated;
   try {
     const requester = await verifyRequestUser(request);
 
@@ -221,9 +242,22 @@ export async function POST(request: Request) {
 
       const product = normalizeProduct(snap.data()!);
 
+      // Combo purchase gate (lib/products/setPurchaseGate.ts, server-only,
+      // OFF by default): an explicit 409 with the Combo message, before the
+      // publication gate and before any points hold, Razorpay order or intent.
+      if (isSetPurchaseBlocked(snap.data())) {
+        return Response.json({ error: SET_PURCHASE_UNAVAILABLE_MESSAGE }, { status: 409 });
+      }
+
       // Publication gate — refused before any Razorpay order is created.
       if (!isProductVisible(snap.data())) {
         return Response.json({ error: `${label} is no longer available.` }, { status: 409 });
+      }
+
+      // A set whose stored contents are missing or invalid is not orderable —
+      // refused here, before any points hold, Razorpay order or intent write.
+      if (!product.setSnapshot.ok) {
+        return Response.json({ error: SET_SNAPSHOT_UNAVAILABLE_MESSAGE }, { status: 409 });
       }
 
       const rawVariants = (snap.data() as { variants?: unknown })?.variants;
@@ -343,8 +377,18 @@ export async function POST(request: Request) {
         savedForLater: false,
         ...(selectedVariants ? { selectedVariants } : {}),
         ...(variantId ? { variantId } : {}),
+        // What the set contained, from the server read above — stored on the
+        // payment intent BEFORE payment and copied verbatim onto the order by
+        // lib/mobileOnlineOrder.ts (never rebuilt from the live product).
+        ...(product.setSnapshot.ok ? copySetSnapshot(product.setSnapshot.fields) : {}),
       };
     });
+
+    // Rs 499 order-time minimum on COMBO lines only (server-computed unit
+    // price) — before any points hold, Razorpay order or intent write.
+    if (items.some(comboLineBelowMinimum)) {
+      return Response.json({ error: COMBO_PRICE_BELOW_MINIMUM_MESSAGE }, { status: 409 });
+    }
 
     const vendorIds = [...new Set(items.map((i) => i.vendorId).filter(Boolean))];
 
@@ -431,6 +475,16 @@ export async function POST(request: Request) {
       );
     }
 
+    // Stage 5A: each Combo line's items with their opaque item ids, from the
+    // same product read the lines' contents were copied from (productSnaps).
+    // Stored on the server-only intent beside — never inside — items, and
+    // copied to the admin-only orderComboItemsPrivate when the order is
+    // created (lib/mobileOnlineOrder.ts). Absent for a single-product cart.
+    const purchasedByProduct = new Map(productIds.map((pid, i) => [pid, comboPurchaseItemsOf(productSnaps[i].data())]));
+    const comboItemLines = items
+      .map((line, i) => orderComboItemsLineOf(i, line.productId, purchasedByProduct.get(line.productId), line))
+      .filter((l): l is OrderComboItemsLine => l !== null);
+
     const intent: MobilePaymentIntent = {
       platform: "mobile",
       uid: requester.uid,
@@ -455,6 +509,7 @@ export async function POST(request: Request) {
       razorpayOrderId: order.id,
       status: "created",
       createdAt: Timestamp.now(),
+      ...(comboItemLines.length > 0 ? { [INTENT_COMBO_ITEMS_FIELD]: comboItemLines } : {}),
     };
 
     try {

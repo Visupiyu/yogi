@@ -199,9 +199,10 @@ async function main() {
   {
     const r = await asAdmin(createdId, { action: "approve" });
     const p = await getP(createdId);
-    record("I  admin approve -> approved:true, active:true, approvalStatus:approved, rejectionReason null, moderatedBy/At set, visible",
+    record("I  admin approve -> approved:true, active:true, approvalStatus:approved, rejectionReason null, moderatedAt set, moderatedBy only in the admin-only companion, visible",
       r.status === 200 && p.approved === true && p.active === true && p.approvalStatus === "approved" && p.rejectionReason === null &&
-      p.moderatedBy === ADMIN_UID && !!p.moderatedAt && isProductVisible(p),
+      !("moderatedBy" in p) && (await db.collection("productModerationPrivate").doc(createdId).get()).get("moderatedBy") === ADMIN_UID &&
+      !!p.moderatedAt && isProductVisible(p),
       `status=${r.status} ${JSON.stringify({ approved: p.approved, active: p.active, approvalStatus: p.approvalStatus })}`);
   }
   {

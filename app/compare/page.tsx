@@ -7,6 +7,8 @@ import ProductImage from "@/components/ProductImage";
 import { doc, getDoc } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { isStorefrontVisible, toLegacyProduct } from "@/lib/products/legacyDisplay";
+import ComboBadge from "@/components/products/ComboBadge";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 
 export default function ComparePage() {
   const [products, setProducts] = useState<any[]>([]);
@@ -35,13 +37,15 @@ export default function ComparePage() {
     // current and complete, and drop products that are no longer on sale. If a
     // read fails the saved snapshot is kept as-is.
     (async () => {
+      // Sets only when the server reports the purchase gate ON (fails closed).
+      const setPurchasable = await fetchSetPurchasable();
       const fresh = await Promise.all(
         saved.map(async (item) => {
           try {
             const snap = await getDoc(doc(db, "products", String(item.id)));
             if (!snap.exists()) return null;
             const data = snap.data();
-            if (!isStorefrontVisible(data)) return null;
+            if (!isStorefrontVisible(data, { setPurchasable })) return null;
             return { ...item, ...toLegacyProduct(snap.id, data) };
           } catch {
             return item;
@@ -138,6 +142,7 @@ export default function ComparePage() {
                   <p className="font-semibold mt-3 break-words">
                     {product.name}
                   </p>
+                  <ComboBadge product={product} />
 
                   <button
                     onClick={() => removeProduct(product.id)}

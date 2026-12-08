@@ -2,8 +2,8 @@ import { verifyRequestUser } from "@/lib/serverAuth";
 import { sellerEmailNotVerified } from "@/lib/sellerEmailVerification";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { isWithinRateLimit } from "@/lib/rateLimit";
-import { findSellerVendor } from "@/lib/sellerBusinessServer";
-import { writeSellerProductEdit } from "@/lib/products/sellerProductUpdate";
+import { checkBulkEditSeller } from "@/lib/products/bulkEditSeller";
+import { readSellerEditContext, writeSellerProductEdit } from "@/lib/products/sellerProductUpdate";
 import { decideEditRow, exportRowFor } from "@/lib/products/bulkEditServer";
 import {
   MAX_CHANGED_ROWS,
@@ -70,21 +70,12 @@ export async function POST(request: Request) {
 
     const db = getAdminDb();
 
-    // ---- seller gate (same as update-product; duplicate records refused) ----
-    const lookup = await findSellerVendor(db, requester.uid);
-    if (lookup.kind !== "ok") {
-      return Response.json(
-        {
-          error:
-            lookup.kind === "duplicate"
-              ? "Your seller account has more than one record. Please contact YOMICO support."
-              : "No seller account found for this login.",
-        },
-        { status: 403 }
-      );
-    }
-    if ((lookup.data as { status?: unknown }).status !== "Approved") {
-      return Response.json({ error: "Your seller account is not approved to change products." }, { status: 403 });
+    // ---- seller gate (lib/products/bulkEditSeller: one Approved vendors record
+    // AND the canonical readSellerApproval check). A read-only answer for
+    // export / check; apply checks again inside every write transaction. ----
+    const seller = await checkBulkEditSeller(db, requester.uid);
+    if (!seller.ok) {
+      return Response.json({ error: seller.error }, { status: 403 });
     }
 
     // ---- export ----
@@ -152,7 +143,11 @@ export async function POST(request: Request) {
         continue;
       }
       const title = typeof existing.title === "string" ? existing.title : "";
-      const decision = decideEditRow(existing, p.values!, p.version);
+      // The same edit rules as the product form, Combo tax privacy included
+      // (lib/products/sellerProductUpdate): a Combo row is judged with its
+      // private tax record. Preview only — apply re-reads it in its transaction.
+      const ctx = await readSellerEditContext(null, db, p.productId, existing, requester.uid);
+      const decision = decideEditRow(existing, p.values!, p.version, ctx);
       if (decision.status === "ready") {
         results.push({ rowNumber: p.rowNumber, productId: p.productId, title, status: "ready", changes: decision.changes, reReview: decision.plan.reReview.length > 0 });
         toApply.push(p);
@@ -177,13 +172,22 @@ export async function POST(request: Request) {
           // a sale, a concurrent edit or a second apply since the check above
           // turns this row into unchanged / stale instead of a blind write.
           const result = await db.runTransaction<EditRowResult>(async (tx) => {
+            // The seller is re-checked HERE, inside the transaction that writes,
+            // before the product is read — never on the request-level answer
+            // above. A block committed since then refuses this row (and every
+            // later row, each re-checking); nothing is written.
+            const sellerNow = await checkBulkEditSeller(db, requester.uid, tx);
+            if (!sellerNow.ok) {
+              return { rowNumber: p.rowNumber, productId: p.productId, status: "error", errors: [sellerNow.error] };
+            }
             const snap = await tx.get(ref);
             const existing = snap.exists ? (snap.data() as Record<string, unknown>) : null;
             if (!existing || existing.vendorId !== requester.uid) {
               return { rowNumber: p.rowNumber, productId: p.productId, status: "error", errors: [NOT_YOURS] };
             }
             const title = typeof existing.title === "string" ? existing.title : "";
-            const decision = decideEditRow(existing, p.values!, p.version);
+            const ctx = await readSellerEditContext(tx, db, p.productId, existing, requester.uid);
+            const decision = decideEditRow(existing, p.values!, p.version, ctx);
             if (decision.status !== "ready") {
               return { rowNumber: p.rowNumber, productId: p.productId, title, status: decision.status, ...("errors" in decision ? { errors: decision.errors } : {}) };
             }

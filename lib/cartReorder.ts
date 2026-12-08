@@ -20,7 +20,7 @@ import {
   findVariantById,
   variantAttributes,
 } from "@/lib/products/variantSelection";
-import { isProductVisible } from "@/lib/products/visibility";
+import { isProductVisible, type VisibilityOptions } from "@/lib/products/visibility";
 import { toLegacyProduct } from "@/lib/products/legacyDisplay";
 
 export type ReorderOrderItem = {
@@ -43,16 +43,19 @@ export type ReorderPlan =
   | { ok: true; product: ReturnType<typeof toLegacyProduct>; options: AddToCartOptions }
   | { ok: false; reason: ReorderSkipReason };
 
+// `options.setPurchasable` is the server-reported Set purchase gate; without
+// it a set cannot be re-ordered (fails closed).
 export function planReorderLine(
   item: ReorderOrderItem,
-  productData: unknown | null
+  productData: unknown | null,
+  options?: VisibilityOptions
 ): ReorderPlan {
   const id = typeof item?.id === "string" ? item.id : "";
   if (!id || !productData || typeof productData !== "object") {
     return { ok: false, reason: "unavailable" };
   }
   const data = productData as Record<string, any>;
-  if (!isProductVisible(data)) return { ok: false, reason: "unavailable" };
+  if (!isProductVisible(data, options)) return { ok: false, reason: "unavailable" };
 
   const variantId =
     typeof item.variantId === "string" && item.variantId ? item.variantId : "";

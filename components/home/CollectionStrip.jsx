@@ -17,7 +17,9 @@ import { db } from "@/lib/firebase";
 import { findNodeByName, isTopLevelCategory } from "@/lib/catalog";
 import { toLegacyProduct } from "@/lib/products/legacyDisplay";
 import { isProductVisible } from "@/lib/products/visibility";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 import ProductImage from "@/components/ProductImage";
+import ComboBadge from "@/components/products/ComboBadge";
 
 async function getProducts(category) {
 
@@ -36,9 +38,11 @@ async function getProducts(category) {
   );
 
   const snapshot = await getDocs(q);
+  // Sets only when the server reports the purchase gate ON (fails closed).
+  const setPurchasable = await fetchSetPurchasable();
 
   return snapshot.docs
-    .filter((doc) => isProductVisible(doc.data()))
+    .filter((doc) => isProductVisible(doc.data(), { setPurchasable }))
     .slice(0, 12)
     .map((doc) => toLegacyProduct(doc.id, doc.data()));
 }
@@ -231,6 +235,7 @@ export default function CollectionStrip({
           >
             {product.name}
           </h3>
+          <ComboBadge product={product} />
 
         </Link>
 

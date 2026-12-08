@@ -1,4 +1,5 @@
 import { readJsonArray } from "@/lib/safeStorage";
+import { setBadgeText, setContentsSummary, setPresentationOf } from "@/lib/storefront/setPresentation";
 
 export interface CartItem {
   id: string;
@@ -25,6 +26,15 @@ export interface CartItem {
   // id+size+color exactly as before.
   variantId?: string;
   attributes?: Record<string, string>;
+
+  // Combo listings (stored listingType "set"): DISPLAY ONLY — "Combo · 3
+  // pieces" and "Kurti × 1, Pant × 1, Dupatta × 1" for the cart line, so the
+  // customer sees that the quantity counts complete Combos. Never sent to or
+  // read by the server: every order path re-reads the product and snapshots
+  // the Combo contents from it (lib/products/setContents.ts). Absent for
+  // single products, so their lines stay byte-identical.
+  setLabel?: string;
+  setSummary?: string;
 }
 
 export interface AddToCartOptions {
@@ -109,6 +119,14 @@ export function buildCartLine(
     ...(options.variantId ? { variantId: options.variantId } : {}),
     ...(options.attributes && Object.keys(options.attributes).length > 0
       ? { attributes: options.attributes }
+      : {}),
+    ...(setPresentationOf(product).isSet
+      ? {
+          setLabel: setBadgeText(setPresentationOf(product)),
+          ...(setContentsSummary(setPresentationOf(product))
+            ? { setSummary: setContentsSummary(setPresentationOf(product)) }
+            : {}),
+        }
       : {}),
   };
 }

@@ -12,6 +12,8 @@ import { productModerationStatus, type ModerationStatus } from "@/lib/products/v
 import type { ModerationAction } from "@/lib/products/moderation";
 import { toast } from "sonner";
 import ProductImage from "@/components/ProductImage";
+import SetContentsList from "@/components/products/SetContentsList";
+import { setBadgeLabel, setDisplayOf, type SetDisplay } from "@/lib/products/setContentsForm";
 
 type Product = {
   id: string;
@@ -28,6 +30,8 @@ type Product = {
   featured?: boolean;
   /** Display only — never an identifier. The document id is the identity. */
   productNumber?: string | null;
+  /** Set / combo contents as the seller submitted them (display only). */
+  setDisplay: SetDisplay;
 };
 
 // ---------------------------------------------------------------------------
@@ -189,6 +193,8 @@ export default function AdminProductsPage() {
             typeof data.rejectionReason === "string" ? data.rejectionReason : null,
           featured: data.featured === true,
           productNumber: typeof data.productNumber === "string" && data.productNumber ? data.productNumber : null,
+          // What a set contains, exactly as stored (lib/products/setContentsForm.ts).
+          setDisplay: setDisplayOf(data),
         });
       });
       setProducts(items);
@@ -604,6 +610,26 @@ export default function AdminProductsPage() {
                   <p className="text-xs text-red-600 mt-1 line-clamp-2">
                     Rejected: {product.rejectionReason}
                   </p>
+                ) : null}
+
+                {/* Set / combo: exactly what the seller says one set contains. */}
+                {product.setDisplay.isSet ? (
+                  <div className="mt-2 rounded-lg border border-indigo-200 bg-indigo-50 p-2">
+                    <p className="text-xs font-bold text-indigo-800">{setBadgeLabel(product.setDisplay)}</p>
+                    {product.setDisplay.contentsChanged && product.moderation === "pending" ? (
+                      <p className="mt-1 text-xs font-medium text-yellow-800">
+                        The seller changed the set contents — review the items below.
+                      </p>
+                    ) : null}
+                    <details className="mt-1" open={product.moderation === "pending"}>
+                      <summary className="cursor-pointer text-xs text-indigo-700">
+                        Set contents ({product.setDisplay.entries.length} {product.setDisplay.entries.length === 1 ? "item" : "items"})
+                      </summary>
+                      <div className="mt-1">
+                        <SetContentsList display={product.setDisplay} compact />
+                      </div>
+                    </details>
+                  </div>
                 ) : null}
 
                 {/* Primary moderation row: Approve / Reject / Unblock (+ Feature). */}

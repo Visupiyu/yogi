@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { getVisibleCatalog } from "@/lib/storefront/catalogScan";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 import ProductCard from "@/components/ProductCard";
 import { toLegacyProduct } from "@/lib/products/legacyDisplay";
 
@@ -54,7 +55,7 @@ export default function ProductRecommendations({
         // The shared, cached, paged read of the visible catalog (the same one the
         // Navbar, homepage and search use) — not a fresh full-collection read on
         // every cart/checkout visit. Already limited to storefront-visible products.
-        const { products } = await getVisibleCatalog();
+        const { products } = await getVisibleCatalog({ setPurchasable: await fetchSetPurchasable() });
         const all: RawProduct[] = products.map(({ id, data }) => ({ id, data }));
 
         // excludeIds captured once from the mount render (the cart/checkout is
@@ -137,6 +138,7 @@ export default function ProductRecommendations({
             image={p.image}
             stock={p.stock}
             vendorId={p.vendorId}
+            setLabel={p.setLabel}
           />
         ))}
       </div>

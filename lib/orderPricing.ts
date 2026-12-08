@@ -19,6 +19,18 @@
 // price shown in the cart and at checkout is the price charged here.
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { effectiveReturnDays } from "@/lib/returnEligibility";
+import {
+  COMBO_PRICE_BELOW_MINIMUM_MESSAGE,
+  SET_SNAPSHOT_UNAVAILABLE_MESSAGE,
+  comboLineBelowMinimum,
+  comboPurchaseItemsOf,
+  copySetSnapshot,
+  setSnapshotForOrderLine,
+  type SetComponent,
+  type SetOrderSnapshot,
+} from "@/lib/products/setContents";
+import { orderComboItemsLineOf, type OrderComboItemsLine } from "@/lib/products/comboTax";
+import { SET_PURCHASE_UNAVAILABLE_MESSAGE, isSetPurchaseBlocked } from "@/lib/products/setPurchaseGate";
 import { isRewardsEligible } from "@/lib/rewards/eligibility";
 import {
   REWARD_HOLD_ACTIVE_MESSAGE,
@@ -99,6 +111,13 @@ export type PricedLineItem = {
   // Pack Size — which size/color alone could never express.
   variantId?: string;
   attributes?: Record<string, string>;
+
+  // Present only when the line's product is a SET (lib/products/setContents.ts
+  // setSnapshotForOrderLine): what the set contained when it was bought,
+  // re-validated and copied from the server-read product. Single-product
+  // lines carry neither field.
+  listingType?: "set";
+  setContents?: SetComponent[];
 };
 
 export type OrderPricing = {
@@ -126,7 +145,15 @@ export type OrderPricing = {
 };
 
 export type PricingResult =
-  | { ok: true; pricing: OrderPricing }
+  | {
+      ok: true;
+      pricing: OrderPricing;
+      // Stage 5A, admin-only: each Combo line's items WITH their opaque item
+      // ids, from the same product read as pricing.items (lineIndex = index in
+      // pricing.items). Deliberately OUTSIDE pricing, so it is never copied
+      // onto an order line; empty for a single-product cart.
+      comboItems: OrderComboItemsLine[];
+    }
   | { ok: false; error: string; status: number };
 
 // Was 999/99 here while the client used 499/49 — a divergence that only
@@ -278,6 +305,8 @@ export async function computeOrderPricing(
   // Also removes a duplicate read: the previous loop fetched the same product
   // document once per cart line.
   const productById = new Map<string, any>();
+  // The set snapshot of each product, from this same server read.
+  const setFieldsById = new Map<string, SetOrderSnapshot | Record<string, never>>();
 
   for (const [productId, totalQty] of qtyByProduct) {
     const snap = await db.collection("products").doc(productId).get();
@@ -292,6 +321,14 @@ export async function computeOrderPricing(
 
     const product: any = snap.data();
 
+    // Set purchase gate (lib/products/setPurchaseGate.ts, OFF by default): a
+    // set is not orderable while it is OFF. Checked BEFORE the publication
+    // gate — which also hides sets then — so the refusal is an explicit 409,
+    // before any stock, order, intent, points-hold or Razorpay write.
+    if (isSetPurchaseBlocked(product)) {
+      return { ok: false, error: SET_PURCHASE_UNAVAILABLE_MESSAGE, status: 409 };
+    }
+
     // Publication gate (lib/products/visibility.ts): not orderable while
     // pending review, rejected or blocked.
     if (!isProductVisible(product)) {
@@ -301,6 +338,17 @@ export async function computeOrderPricing(
         status: 400,
       };
     }
+
+    // Set contents (lib/products/setContents.ts): a product marked "set"
+    // whose stored contents are missing or invalid is not orderable — refused
+    // here, in the pricing pass both web entry points share, so before any
+    // stock, order, intent, points-hold or Razorpay write. Single products
+    // yield no fields and are unaffected.
+    const setSnapshot = setSnapshotForOrderLine(product);
+    if (!setSnapshot.ok) {
+      return { ok: false, error: SET_SNAPSHOT_UNAVAILABLE_MESSAGE, status: 409 };
+    }
+    setFieldsById.set(productId, setSnapshot.fields);
 
     // ---- Strategy 1 invariant: variant products are variant-ordered ONLY ----
     //
@@ -436,7 +484,18 @@ export async function computeOrderPricing(
             attributes: variantAttributes(resolvedVariant),
           }
         : {}),
+      // Set snapshot — nothing at all for a single product. A fresh copy per
+      // line, so two lines of one set never share an array.
+      ...copySetSnapshot(setFieldsById.get(item.id)),
     });
+  }
+
+  // Rs 499 order-time minimum on COMBO lines only (lib/products/setContents.ts
+  // comboLineBelowMinimum), on the server-computed unit price — before any
+  // stock, order, intent, points-hold or Razorpay write. Single lines are not
+  // checked here, so legacy single listings order exactly as before.
+  if (pricedItems.some(comboLineBelowMinimum)) {
+    return { ok: false, error: COMBO_PRICE_BELOW_MINIMUM_MESSAGE, status: 409 };
   }
 
   // Every seller in the cart must be Approved right now (lib/sellerApproval).
@@ -553,8 +612,13 @@ export async function computeOrderPricing(
   // key off, so it must never be client-declared.
   const vendorIds = [...new Set(pricedItems.map((i) => i.vendorId).filter(Boolean))];
 
+  const comboItems = pricedItems
+    .map((line, i) => orderComboItemsLineOf(i, line.id, comboPurchaseItemsOf(productById.get(line.id)), line))
+    .filter((l): l is OrderComboItemsLine => l !== null);
+
   return {
     ok: true,
+    comboItems,
     pricing: {
       items: pricedItems,
       vendorIds,
