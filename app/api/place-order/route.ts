@@ -3,7 +3,8 @@ import { verifyRequestUser } from "@/lib/serverAuth";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { emitOrderPlacedNotifications } from "@/lib/orderNotifications";
 import { computeOrderPricing, type PricedItemInput } from "@/lib/orderPricing";
-import { YOMICO_COMMISSION_AMOUNT, YOMICO_COMMISSION_RATE } from "@/lib/commissionPolicy";
+import { YOMICO_COMMISSION_AMOUNT, YOMICO_COMMISSION_RATE, commissionOrderStamp } from "@/lib/commissionPolicy";
+import { sellerChargesStamp } from "@/lib/sellerCharges";
 import { PAY_ON_DELIVERY_UPI } from "@/lib/upiPayment";
 import { isProductVisible } from "@/lib/products/visibility";
 import { comboPurchaseItemsOf, setSnapshotForOrderLine, setSnapshotKey } from "@/lib/products/setContents";
@@ -511,6 +512,10 @@ export async function POST(request: Request) {
       // monetary value replaced by its server-computed equivalent. Seller
       // orders, analytics, invoices, wallet, payouts and computeVendorShare()
       // all read this exact shape.
+      // ONE trusted server instant for this order: its createdAt AND the instant
+      // its commission rate is decided from (lib/commissionPolicy) — the moment
+      // the server accepts the COD order.
+      const acceptedAt = Timestamp.now();
       tx.set(orderRef, {
         orderNumber,
         paymentNumber,
@@ -538,6 +543,11 @@ export async function POST(request: Request) {
         // Permanently 0% / ₹0 (lib/commissionPolicy.ts), server-stamped.
         commissionRate: YOMICO_COMMISSION_RATE,
         commissionAmount: YOMICO_COMMISSION_AMOUNT,
+        // Commission terms for this order (lib/commissionPolicy): the rate is
+        // fixed now; the amount is settled only once the sale is successful.
+        ...commissionOrderStamp(acceptedAt.toDate(), "cod-order-accepted"),
+        // Seller charges policy (fixed ₹49 courier legs, 0.5% GST TCS), stamped once.
+        ...sellerChargesStamp(),
         couponCode: normalizedCode || "",
         discount: pricing.couponDiscount,
         rewardValue: pricing.rewardValue,
@@ -545,7 +555,7 @@ export async function POST(request: Request) {
         ...(pricing.rewardValue > 0 ? { rewardFundedBy: REWARD_FUNDED_BY_YOMICO } : {}),
         // The coupon is YOMICO's cost too (H3, lib/coupons/couponRules.ts).
         ...couponFundingStamp(pricing.couponDiscount),
-        createdAt: Timestamp.now(),
+        createdAt: acceptedAt,
         paymentAmount: pricing.finalTotal,
 
         // Opts this order into deferred reward crediting. Points are NOT

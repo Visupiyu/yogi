@@ -53,7 +53,7 @@ const getSellerProducts: ToolDefinition = {
 const getSellerSales: ToolDefinition = {
   name: "getSellerSales",
   description:
-    "Get a sales/earnings summary for the signed-in seller: booked orders, and settled (delivered + paid) gross sales, discount share, commission (always ₹0 — YOMICO charges no commission), delivery charges, return deductions and net earnings, plus the withdrawable balance when no day window is given. Use for 'how are my sales', 'how much did I earn' type questions.",
+    "Get a sales/earnings summary for the signed-in seller: booked orders, and settled (delivered + paid) gross sales, discount share, settled commission (charged only once a sale succeeds, net of reversals for returns after settlement — not an estimate), delivery charges, return deductions and net earnings, plus the withdrawable balance when no day window is given. Use for 'how are my sales', 'how much did I earn' type questions.",
   parameters: {
     type: "object",
     properties: {
@@ -108,6 +108,16 @@ const getSellerSales: ToolDefinition = {
       returnDeductions: earnings.returnDeductions,
       returnLogisticsCharges: earnings.returnLogisticsCharges,
       netEarnings: earnings.adjustedEarnings,
+      // ACTUAL settled commission (net of reversals) vs amounts merely HELD:
+      // held money is not payable and is not a deduction.
+      commissionSettledGross: earnings.commissionSettledGross,
+      commissionReversed: earnings.commissionReversed,
+      heldPayoutWindow: earnings.heldPayoutWindow,
+      heldForIssues: earnings.heldForIssues,
+      heldDeliveryReview: earnings.heldDeliveryReview,
+      eligibleEarnings: earnings.eligibleEarnings,
+      nextPayoutDate: earnings.nextPayoutDate,
+      commissionReconciliationPendingOrders: earnings.commissionReconciliationPendingOrders,
       ...(payable
         ? { withdrawableNow: payable.available, paidOut: payable.paidOut, reserved: payable.reserved }
         : {}),

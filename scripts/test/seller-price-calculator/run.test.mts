@@ -21,7 +21,7 @@ import {
   MAX_CALCULATOR_AMOUNT, checkSellingPrice, formatRupees, resolveDeliverySettings, sellerDeliveryDeduction, suggestSellingPrice,
   type DeliverySettings, type PriceResult,
 } from "../../../lib/pricing/sellerPriceCalculator.ts";
-import { YOMICO_COMMISSION_RATE } from "../../../lib/commissionPolicy.ts";
+import { INTRODUCTORY_COMMISSION_RATE, STANDARD_COMMISSION_RATE, commissionTermsAt } from "../../../lib/commissionPolicy.ts";
 import { DEFAULT_DELIVERY_COST } from "../../../lib/deliveryRules.ts";
 import { MIN_SELLING_PRICE } from "../../../lib/products/sellerProductValidation.ts";
 import { FREE_SHIPPING_THRESHOLD, STANDARD_SHIPPING_CHARGE } from "../../../lib/shippingRules.ts";
@@ -44,10 +44,12 @@ const LIVE: DeliverySettings = { freeShippingThreshold: 499, standardShippingCha
 const T600: DeliverySettings = { ...LIVE, freeShippingThreshold: 600 };
 
 const costs = { productCost: 0, packagingCost: 0, otherCosts: 0 };
-const price = (sellingPrice: unknown, settings = LIVE, over: Record<string, unknown> = {}) =>
-  checkSellingPrice({ ...costs, mrp: 5000, sellingPrice, ...over }, settings);
-const suggest = (targetMargin: unknown, settings = LIVE, over: Record<string, unknown> = {}) =>
-  suggestSellingPrice({ ...costs, mrp: 5000, targetMargin, ...over }, settings);
+// The introductory rate (0%) unless a test says otherwise — explicit, so the
+// suite does not change meaning on 2027-04-01.
+const price = (sellingPrice: unknown, settings = LIVE, over: Record<string, unknown> = {}, commissionRate = INTRODUCTORY_COMMISSION_RATE) =>
+  checkSellingPrice({ ...costs, mrp: 5000, sellingPrice, ...over }, settings, { commissionRate });
+const suggest = (targetMargin: unknown, settings = LIVE, over: Record<string, unknown> = {}, commissionRate = INTRODUCTORY_COMMISSION_RATE) =>
+  suggestSellingPrice({ ...costs, mrp: 5000, targetMargin, ...over }, settings, { commissionRate });
 const est = (r: PriceResult) => (r.ok ? r.estimate : null);
 const refused = (r: PriceResult, reason: "invalid" | "no-price", text = /./) =>
   !r.ok && r.reason === reason && !("estimate" in r) && text.test(r.errors.join("\n"));
@@ -71,8 +73,20 @@ check("D8 a cost in paise is kept exactly", sellerDeliveryDeduction(700, { ...T6
   const e = est(a);
   check("A1 ₹499 under the current settings: ₹49 delivery, ₹0 commission, ₹450 before costs, ₹300 costs, ₹150 remaining",
     e?.deliveryDeduction === 49 && e.commission === 0 && e.sellerAmount === 450 && e.sellerCosts === 300 && e.remaining === 150, show(a));
-  check("A2 commission is ₹0 at every price, from YOMICO's own rate",
-    YOMICO_COMMISSION_RATE === 0 && [499, 1234.56, 5000].every((p) => est(price(p))?.commission === 0));
+  check("A2 at the introductory rate commission is ₹0 at every price",
+    INTRODUCTORY_COMMISSION_RATE === 0 && [499, 1234.56, 5000].every((p) => est(price(p))?.commission === 0 && est(price(p))?.commissionRate === 0));
+  check("A2b at the standard 5% rate: ₹499 -> ₹25 (24.95 half up), ₹1,234.56 -> ₹62, ₹5,000 -> ₹250, and the seller amount falls by it",
+    est(price(499, LIVE, {}, 0.05))?.commission === 25 && est(price(1234.56, LIVE, {}, 0.05))?.commission === 62 &&
+    est(price(5000, LIVE, {}, 0.05))?.commission === 250 && est(price(5000, LIVE, {}, 0.05))?.sellerAmount === 5000 - 49 - 250 &&
+    est(price(5000, LIVE, {}, 0.05))?.commissionRate === 0.05);
+  {
+    const rateNow = (iso: string) => commissionTermsAt(new Date(iso)).rate;
+    const auto = (iso: string) => checkSellingPrice({ ...costs, mrp: 5000, sellingPrice: 1000 }, LIVE, { commissionRate: rateNow(iso) });
+    check("A2c the default rate follows the dated policy: 1 Apr 2027 00:00:59 IST -> ₹0, 1 Apr 2027 12:01 AM IST -> ₹50",
+      est(auto("2027-04-01T00:00:59+05:30"))?.commission === 0 && est(auto("2027-04-01T00:01:00+05:30"))?.commission === 50);
+    check("A2d an invalid rate option falls back to the policy rate, never a made-up one",
+      [0.1, -1, "5", NaN].every((r) => { const e = est(checkSellingPrice({ ...costs, mrp: 5000, sellingPrice: 1000 }, LIVE, { commissionRate: r as number })); return e !== null && (e.commissionRate === INTRODUCTORY_COMMISSION_RATE || e.commissionRate === STANDARD_COMMISSION_RATE); }));
+  }
   check("A3 crossing the threshold lowers the seller amount: ₹599 keeps ₹599, ₹600 keeps ₹551, ₹648 equals ₹599",
     est(price(599, T600))?.sellerAmount === 599 && est(price(600, T600))?.sellerAmount === 551 && est(price(648, T600))?.sellerAmount === 599);
   const paise = est(price("999.99", LIVE, { productCost: "0.10", packagingCost: "0.20", otherCosts: "0.30" }));
@@ -105,6 +119,35 @@ check("A9 an MRP of 0 is refused", refused(price(499, LIVE, { mrp: 0 }), "invali
     }
   }
   check("E1 delivery, commission and seller amount equal the real earnings calculation for 40 made-up one-unit orders", wrong.length === 0, wrong.join("; "));
+}
+{
+  // At 5%: the estimate equals the real payout once that order's commission
+  // is SETTLED (the payout maths subtracts the settled amount).
+  const wrong: string[] = [];
+  for (const p of [499, 600, 1299.5, 4999]) {
+    const order = { id: "o5", status: "Delivered", paymentStatus: "Paid", vendorIds: ["s1"], items: [{ id: "p1", vendorId: "s1", price: p, qty: 1 }],
+      total: p, finalTotal: p, deliveryCost: 49, freeDeliveryApplied: p >= 499 };
+    const e = est(price(p, LIVE, {}, 0.05));
+    const seeds = buildSellerOrderSeeds("o5", order).map((so) => ({ ...so, commissionSettlement: { amount: e?.commission, rate: 0.05 } }));
+    const real = computeVendorEarningsBreakdown({ vendorUid: "s1", orders: [order], sellerOrders: seeds });
+    if (!e || Math.abs(e.sellerAmount - real.adjustedEarnings) > 1e-9 || e.commission !== real.commission) wrong.push(`${p}: ${e?.sellerAmount}/${e?.commission} vs ${real.adjustedEarnings}/${real.commission}`);
+  }
+  check("E2 at 5%, the estimate equals the real payout after settlement for 4 made-up orders", wrong.length === 0, wrong.join("; "));
+}
+{
+  // Mode B at 5%: the suggestion meets the target and is the lowest such price.
+  const bad: string[] = [];
+  for (const [cost, target] of [[300, 20], [100, 0], [1000, 35.5], [250, 10]] as const) {
+    const r = suggest(target, LIVE, { productCost: cost }, 0.05);
+    const e = est(r);
+    if (!e) { bad.push(`${cost}/${target}: none`); continue; }
+    const meets = (pr: number) => { const x = est(price(pr, LIVE, { productCost: cost }, 0.05)); return !!x && Math.round(x.marginPercent * 100) >= Math.round(target * 100); };
+    if (!meets(e.sellingPrice)) bad.push(`${cost}/${target}: ${e.sellingPrice} misses`);
+    for (let pr = 499; pr < e.sellingPrice; pr++) if (meets(pr)) { bad.push(`${cost}/${target}: ${pr} < ${e.sellingPrice} also meets`); break; }
+    if (e.commission !== Math.round(e.sellingPrice * 0.05)) bad.push(`${cost}/${target}: commission ${e.commission}`);
+  }
+  check("B-5 at 5%, each suggestion includes commission, meets the target and is the lowest whole-rupee price that does", bad.length === 0, bad.join("; "));
+  check("B-5b at 5% a 95% target can never be met", refused(suggest(95, LIVE, {}, 0.05), "no-price"));
 }
 
 // ---- mode B ----

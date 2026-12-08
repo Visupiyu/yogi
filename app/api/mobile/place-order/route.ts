@@ -1,4 +1,6 @@
 import { appVersionGate } from "@/lib/customerAppVersion";
+import { commissionOrderStamp } from "@/lib/commissionPolicy";
+import { sellerChargesStamp } from "@/lib/sellerCharges";
 import { sendOrderStatusEmail } from "@/lib/orderStatusEmail";
 import { effectiveReturnDays } from "@/lib/returnEligibility";
 import { getAdminDb } from "@/lib/firebaseAdmin";
@@ -663,6 +665,10 @@ export async function POST(request: Request) {
         });
       }
 
+      // ONE trusted server instant for this order: its createdAt AND the instant
+      // its commission rate is decided from (lib/commissionPolicy) — the moment
+      // the server accepts the COD order.
+      const acceptedAt = Timestamp.now();
       tx.set(orderRef, {
         orderNumber,
         paymentNumber,
@@ -686,7 +692,7 @@ export async function POST(request: Request) {
         paymentMethod: "PAY_ON_DELIVERY_UPI",
         paymentStatus: "Pending",
         status: "Pending",
-        createdAt: Timestamp.now(),
+        createdAt: acceptedAt,
         gstAmount,
 
         // ---- Canonical web-schema aliases ----
@@ -756,6 +762,11 @@ export async function POST(request: Request) {
         ...couponFundingStamp(discountAmount),
         commissionRate,
         commissionAmount: 0,
+        // Commission terms for this order (lib/commissionPolicy): the rate is
+        // fixed now; the amount is settled only once the sale is successful.
+        ...commissionOrderStamp(acceptedAt.toDate(), "cod-order-accepted"),
+        // Seller charges policy (fixed ₹49 courier legs, 0.5% GST TCS), stamped once.
+        ...sellerChargesStamp(),
       });
 
       if (comboItemLines.length > 0) {

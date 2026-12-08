@@ -1,5 +1,6 @@
 import { computeVendorShare } from "@/lib/vendorEarnings";
 import { sellerBearsForwardDelivery, splitOrderDeliveryCost } from "@/lib/deliveryRules";
+import { fixedForwardCharge } from "@/lib/sellerCharges";
 import {
   deriveFulfilmentStage,
   itemKeyFor,
@@ -203,6 +204,12 @@ export function buildSellerOrderSeeds(
   // sellers in proportion to their item value (never a full cost per seller).
   // Read from the order's own creation-time snapshot (deliveryCost +
   // freeDeliveryApplied), never from current settings.
+  // An order stamped with the seller-charges policy (lib/sellerCharges): each
+  // seller's shipment costs its seller the fixed ₹49 — ONE package per seller,
+  // never per product, and whether or not the customer paid delivery.
+  const fixed = fixedForwardCharge(order as { sellerChargesPolicy?: unknown } | null | undefined);
+  if (fixed !== null) return seeds.map((seed) => ({ ...seed, sellerDeliveryCharge: fixed }));
+
   const shares = sellerBearsForwardDelivery(order ?? {})
     ? splitOrderDeliveryCost(
         order?.deliveryCost,

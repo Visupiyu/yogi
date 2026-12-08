@@ -1,7 +1,8 @@
 import { verifyRequestUser } from "@/lib/serverAuth";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { Timestamp } from "firebase-admin/firestore";
-import { computeVendorPayable, evaluateWithdrawalRequest } from "@/lib/vendorPayable";
+import { isScheduledPayoutDay, nextScheduledPayoutDate, payoutNow } from "@/lib/payoutEligibility";
+import { computeVendorPayable, evaluateWithdrawalRequest, PAYABLE_LEGACY_RETURN_STATUSES } from "@/lib/vendorPayable";
 import { findUnapprovedSellers } from "@/lib/sellerApproval";
 
 // ---------------------------------------------------------------------------
@@ -97,6 +98,21 @@ export async function POST(request: Request) {
       return Response.json({ error: "Invalid withdrawal id." }, { status: 400 });
     }
 
+    // YOMICO pays sellers only on its payout dates — the 10th, 20th and 30th
+    // (IST; February: its last day) — lib/payoutEligibility. Checked before
+    // anything is read or written, so an off-schedule request changes nothing.
+    const payoutAt = payoutNow();
+    if (!isScheduledPayoutDay(payoutAt)) {
+      return Response.json(
+        {
+          error: `Seller payouts are made only on YOMICO payout dates (10th, 20th and 30th; February: the last day). Next payout date: ${nextScheduledPayoutDate(payoutAt)}.`,
+          code: "NOT_A_PAYOUT_DATE",
+          nextPayoutDate: nextScheduledPayoutDate(payoutAt),
+        },
+        { status: 409 }
+      );
+    }
+
     const db = getAdminDb();
     const withdrawalRef = db.collection("withdrawals").doc(withdrawalId);
 
@@ -173,7 +189,7 @@ export async function POST(request: Request) {
           tx.get(db.collection("vendor_payouts").where("vendorId", "==", vendorUid)),
           tx.get(db.collection("withdrawals").where("vendorId", "==", vendorUid)),
           tx.get(db.collection("itemRequests").where("vendorId", "==", vendorUid)),
-          tx.get(db.collection("returns").where("status", "==", "Refunded")),
+          tx.get(db.collection("returns").where("status", "in", PAYABLE_LEGACY_RETURN_STATUSES)),
           tx.get(db.collection("sellerOrders").where("vendorId", "==", vendorUid)),
         ]);
 
@@ -194,6 +210,7 @@ export async function POST(request: Request) {
         legacyReturns,
         sellerOrders: sellerOrderSnap.docs.map((d) => d.data()),
         excludeWithdrawalId: withdrawalId,
+        now: payoutAt,
       });
 
       // The stored amount, held to the same rule it was created under: a

@@ -9,7 +9,7 @@ import {
   where,
 } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase";
-import { computeVendorEarningsBreakdown } from "@/lib/vendorPayable";
+import { computeVendorEarningsBreakdown, PAYABLE_LEGACY_RETURN_STATUSES } from "@/lib/vendorPayable";
 
 /** A fresh idempotency key for one payout attempt. */
 function newPayoutKey(): string {
@@ -45,7 +45,7 @@ export default function AdminPayoutsPage() {
         getDocs(collection(db, "orders")),
         getDocs(collection(db, "vendor_payouts")),
         getDocs(collection(db, "withdrawals")),
-        getDocs(query(collection(db, "returns"), where("status", "==", "Refunded"))),
+        getDocs(query(collection(db, "returns"), where("status", "in", PAYABLE_LEGACY_RETURN_STATUSES))),
         getDocs(collection(db, "itemRequests")),
         getDocs(collection(db, "sellerOrders")),
       ]);
@@ -121,13 +121,20 @@ export default function AdminPayoutsPage() {
           sellerOrders,
         });
         const sales = breakdown.grossSales;
-        const commission = breakdown.commission; // always ₹0
+        const commission = breakdown.commission; // settled (ledger, net of reversals)
         const deliveryCharges =
           breakdown.sellerDeliveryCharges + breakdown.returnLogisticsCharges;
         const earnings = breakdown.adjustedEarnings;
 
         const paidPayout = paidByVendor[vendor.uid] || 0;
-        const pendingPayout = Math.max(0, earnings - paidPayout);
+        // Only ELIGIBLE earnings are payable (each product past its own hold,
+        // nothing open on it) — never negative. A post-payout shortfall is
+        // shown separately as an internal recovery, not as a negative balance.
+        const pendingPayout = Math.max(0, breakdown.eligibleEarnings - paidPayout);
+        // Same split as lib/vendorPayable: money already PAID that earnings no
+        // longer cover, vs net earnings below zero carried forward (nothing paid).
+        const recoveryOutstanding = Math.min(paidPayout, Math.max(0, paidPayout - earnings));
+        const negativeEarningsCarried = Math.max(0, -earnings);
 
         vendorData.push({
           id: vendorDoc.id,
@@ -136,10 +143,19 @@ export default function AdminPayoutsPage() {
             vendor.storeName || vendor.businessName || vendor.shopName || "Vendor",
           sales,
           commission,
+          commissionSettledGross: breakdown.commissionSettledGross,
+          commissionReversed: breakdown.commissionReversed,
+          commissionReconciliationPendingOrders: breakdown.commissionReconciliationPendingOrders,
           deliveryCharges,
           earnings,
           paidPayout,
           pendingPayout,
+          heldPayoutWindow: breakdown.heldPayoutWindow,
+          heldForIssues: breakdown.heldForIssues,
+          heldDeliveryReview: breakdown.heldDeliveryReview,
+          nextPayoutDate: breakdown.nextPayoutDate,
+          recoveryOutstanding,
+          negativeEarningsCarried,
         });
       });
 
@@ -229,10 +245,11 @@ export default function AdminPayoutsPage() {
                 <tr className="border-b bg-gray-100">
                   <th className="text-left py-4 px-3">Seller</th>
                   <th className="text-left">Sales</th>
-                  <th className="text-left">Commission</th>
+                  <th className="text-left">Commission (settled, net)</th>
                   <th className="text-left">Delivery</th>
-                  <th className="text-left">Earnings</th>
-                  <th className="text-left">Pending</th>
+                  <th className="text-left">Earnings (total)</th>
+                  <th className="text-left">Held (reason)</th>
+                  <th className="text-left">Eligible now</th>
                   <th className="text-left">Paid</th>
                   <th className="text-left">Action</th>
                 </tr>
@@ -245,9 +262,39 @@ export default function AdminPayoutsPage() {
                   >
                     <td className="py-4 px-3">{vendor.shopName}</td>
                     <td>₹{vendor.sales.toLocaleString("en-IN")}</td>
-                    <td>₹{vendor.commission.toLocaleString("en-IN")}</td>
+                    <td>
+                      ₹{vendor.commission.toLocaleString("en-IN")}
+                      {vendor.commissionReversed > 0 && (
+                        <div className="text-xs text-gray-500">
+                          settled ₹{vendor.commissionSettledGross.toLocaleString("en-IN")} − reversed ₹{vendor.commissionReversed.toLocaleString("en-IN")}
+                        </div>
+                      )}
+                      {vendor.commissionReconciliationPendingOrders > 0 && (
+                        <div className="text-xs text-amber-700">
+                          {vendor.commissionReconciliationPendingOrders} order(s) awaiting refund reconciliation — not deducted or credited
+                        </div>
+                      )}
+                    </td>
                     <td>₹{vendor.deliveryCharges.toLocaleString("en-IN")}</td>
-                    <td>₹{vendor.earnings.toLocaleString("en-IN")}</td>
+                    <td>
+                      ₹{vendor.earnings.toLocaleString("en-IN")}
+                      {vendor.negativeEarningsCarried > 0 && (
+                        <div className="text-xs text-amber-700">
+                          Negative earnings carried forward: ₹{vendor.negativeEarningsCarried.toLocaleString("en-IN")} (offset against future earnings)
+                        </div>
+                      )}
+                      {vendor.recoveryOutstanding > 0 && (
+                        <div className="text-xs text-red-700">
+                          Recovery from future earnings: ₹{vendor.recoveryOutstanding.toLocaleString("en-IN")} (internal — not a seller debt)
+                        </div>
+                      )}
+                    </td>
+                    <td className="text-xs">
+                      {vendor.heldPayoutWindow > 0 && <div>Return period: ₹{vendor.heldPayoutWindow.toLocaleString("en-IN")}</div>}
+                      {vendor.heldForIssues > 0 && <div className="text-amber-700">Open issue: ₹{vendor.heldForIssues.toLocaleString("en-IN")}</div>}
+                      {vendor.heldDeliveryReview > 0 && <div className="text-amber-700">Delivery review: ₹{vendor.heldDeliveryReview.toLocaleString("en-IN")}</div>}
+                      {vendor.heldPayoutWindow + vendor.heldForIssues + vendor.heldDeliveryReview === 0 && "—"}
+                    </td>
                     <td className="text-orange-600 font-bold">
                       ₹{vendor.pendingPayout.toLocaleString("en-IN")}
                     </td>

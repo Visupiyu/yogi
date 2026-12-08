@@ -390,8 +390,17 @@ export async function POST(request: Request) {
       // product + seller data read above.
       const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
       const snapshotItems = orderItems.map((it) => {
-        const pid = typeof it?.id === "string" ? it.id : "";
-        const pt = productTax[pid] || { gstRate: 0, hsn: "" };
+        // R1: a COMBO line is matched by the product it was bought as
+        // (lineProductId: productId, else id) — on a mobile line `id` is the
+        // cart document's id, not the product's — and takes the Combo's
+        // resolved declaration, the SAME values orderTaxPrivate records below.
+        // Every Combo in the order was resolved (or the confirmation refused)
+        // above, so a Combo line never reaches the 0% default. Every other
+        // line keeps the existing lookup by `id`, exactly as before.
+        const comboPid = lineProductId(it);
+        const comboTax = comboPid ? comboInvoiceTax[comboPid] : undefined;
+        const pid = comboTax ? comboPid : typeof it?.id === "string" ? it.id : "";
+        const pt = comboTax ?? productTax[pid] ?? { gstRate: 0, hsn: "" };
         const line = computeLineTaxSnapshot(
           Number(it?.price) || 0,
           Number(it?.qty) || 0,

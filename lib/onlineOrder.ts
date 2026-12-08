@@ -1,5 +1,6 @@
 import { getAdminDb } from "@/lib/firebaseAdmin";
-import { YOMICO_COMMISSION_AMOUNT, YOMICO_COMMISSION_RATE } from "@/lib/commissionPolicy";
+import { YOMICO_COMMISSION_AMOUNT, YOMICO_COMMISSION_RATE, commissionOrderStamp } from "@/lib/commissionPolicy";
+import { sellerChargesStamp } from "@/lib/sellerCharges";
 import { emitOrderPlacedNotifications } from "@/lib/orderNotifications";
 import { mintNumbers } from "@/lib/humanIds";
 import { applyPointsMovements, pointsLedgerId } from "@/lib/points/pointsLedger";
@@ -512,6 +513,10 @@ export async function finalizeOnlineOrder(params: {
       }
     }
 
+    // ONE trusted server instant for this order: its createdAt AND the instant
+    // its commission rate is decided from (lib/commissionPolicy) — the moment
+    // the server accepts the order after Razorpay confirmed the payment CAPTURED.
+    const acceptedAt = Timestamp.now();
     tx.set(orderRef, {
       orderNumber,
       paymentNumber,
@@ -543,6 +548,11 @@ export async function finalizeOnlineOrder(params: {
       sellerEarning: capturedRupees + pricing.rewardValue + pricing.couponDiscount,
       commissionRate: YOMICO_COMMISSION_RATE,
       commissionAmount: YOMICO_COMMISSION_AMOUNT,
+      // Commission terms for this order (lib/commissionPolicy): the rate is
+      // fixed now; the amount is settled only once the sale is successful.
+      ...commissionOrderStamp(acceptedAt.toDate(), "online-payment-captured"),
+      // Seller charges policy (fixed ₹49 courier legs, 0.5% GST TCS), stamped once.
+      ...sellerChargesStamp(),
       couponCode: intent.couponCode || "",
       discount: pricing.couponDiscount,
       // The rupee discount applied to this order's PRICE, not the points
@@ -563,7 +573,7 @@ export async function finalizeOnlineOrder(params: {
       ...(pricing.rewardValue > 0 ? { rewardFundedBy: REWARD_FUNDED_BY_YOMICO } : {}),
       // The coupon is YOMICO's cost too (H3, lib/coupons/couponRules.ts).
       ...couponFundingStamp(pricing.couponDiscount),
-      createdAt: Timestamp.now(),
+      createdAt: acceptedAt,
 
       // Opts this order into deferred reward crediting, exactly as
       // app/api/place-order does. Paid is not earned: the points are granted

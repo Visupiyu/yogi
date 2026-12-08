@@ -162,7 +162,25 @@ export default function AdminSupportPage() {
                       )}
                     </td>
                     <td className="max-w-[220px]">{ticket.subject || "-"}</td>
-                    <td>{ticket.category || "-"}</td>
+                    <td>
+                      {ticket.category || "-"}
+                      {ticket.orderRef && (
+                        <p className="text-xs text-gray-500">
+                          Order {ticket.orderRef.orderId} — {ticket.orderRef.productName}
+                          {ticket.payoutHold?.status && (
+                            <>
+                              <br />
+                              Seller payout:{" "}
+                              {ticket.payoutHold.status === "placed" || ticket.payoutHold.status === "already-held" ? (
+                                <a href="/admin/payout-holds" className="text-blue-600 underline">on hold (release in Payout Holds)</a>
+                              ) : (
+                                ticket.payoutHold.status
+                              )}
+                            </>
+                          )}
+                        </p>
+                      )}
+                    </td>
                     <td>
                       <div className="flex flex-col gap-2">
                         <span

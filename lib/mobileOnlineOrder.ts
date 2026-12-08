@@ -9,7 +9,8 @@ import {
   readIntentFinalization,
   type FinalizeResult,
 } from "@/lib/onlineOrder";
-import { YOMICO_COMMISSION_AMOUNT, YOMICO_COMMISSION_RATE } from "@/lib/commissionPolicy";
+import { YOMICO_COMMISSION_AMOUNT, YOMICO_COMMISSION_RATE, commissionOrderStamp } from "@/lib/commissionPolicy";
+import { sellerChargesStamp } from "@/lib/sellerCharges";
 import { couponRedemptionId, couponFundingStamp } from "@/lib/coupons/couponRules";
 import { findUnapprovedSellers } from "@/lib/sellerApproval";
 import {
@@ -363,6 +364,10 @@ export async function finalizeMobileOnlineOrder(params: {
         }
       }
 
+      // ONE trusted server instant for this order: its createdAt AND the instant
+      // its commission rate is decided from (lib/commissionPolicy) — the moment
+      // the server accepts the order after Razorpay confirmed the payment CAPTURED.
+      const acceptedAt = Timestamp.now();
       tx.set(orderRef, {
         orderNumber,
         paymentNumber,
@@ -390,7 +395,7 @@ export async function finalizeMobileOnlineOrder(params: {
         paymentMethod: "ONLINE",
         paymentStatus: "Paid",
         status: "Pending",
-        createdAt: Timestamp.now(),
+        createdAt: acceptedAt,
         gstAmount: intent.gstAmount,
 
         // ---- Canonical web-schema aliases (same as place-order writes) ----
@@ -416,6 +421,11 @@ export async function finalizeMobileOnlineOrder(params: {
         ...couponFundingStamp(Number(intent.discountAmount) || 0),
         commissionRate,
         commissionAmount: YOMICO_COMMISSION_AMOUNT,
+        // Commission terms for this order (lib/commissionPolicy): the rate is
+        // fixed now; the amount is settled only once the sale is successful.
+        ...commissionOrderStamp(acceptedAt.toDate(), "online-payment-captured"),
+        // Seller charges policy (fixed ₹49 courier legs, 0.5% GST TCS), stamped once.
+        ...sellerChargesStamp(),
 
         ...(shortfalls.length > 0 ? { stockShortfall: shortfalls } : {}),
         ...(Object.keys(stockDeductedQty).length > 0 ? { stockDeductedQty } : {}),

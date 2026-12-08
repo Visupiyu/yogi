@@ -18,7 +18,7 @@ import {
 } from "recharts";
 import { db, auth } from "@/lib/firebase";
 import { normalizeOrderForEarnings } from "@/lib/vendorEarnings";
-import { computeEarningsBreakdownByVendor } from "@/lib/vendorPayable";
+import { computeEarningsBreakdownByVendor, PAYABLE_LEGACY_RETURN_STATUSES } from "@/lib/vendorPayable";
 import { onAuthStateChanged, signOut } from "firebase/auth";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
@@ -178,7 +178,7 @@ export default function AdminPage() {
       await Promise.all([
         getDocs(collection(db, "sellerOrders")),
         getDocs(collection(db, "itemRequests")),
-        getDocs(query(collection(db, "returns"), where("status", "==", "Refunded"))),
+        getDocs(query(collection(db, "returns"), where("status", "in", PAYABLE_LEGACY_RETURN_STATUSES))),
       ]);
     const byVendor = computeEarningsBreakdownByVendor({
       orders: orderItems as any[],

@@ -2,9 +2,44 @@ import { getAdminDb } from "@/lib/firebaseAdmin";
 import {
   computeEarningsBreakdownByVendor,
   type VendorEarningsBreakdown,
+  PAYABLE_LEGACY_RETURN_STATUSES,
 } from "@/lib/vendorPayable";
 import { loadVendorPayableBreakdown } from "@/lib/vendorPayableServer";
-import { YOMICO_COMMISSION_AMOUNT, YOMICO_COMMISSION_RATE } from "@/lib/commissionPolicy";
+import { commissionAmount, commissionRateNow, readCommissionTerms } from "@/lib/commissionPolicy";
+import { COMMISSION_LEDGER_COLLECTION, COMMISSION_RECONCILIATION_COLLECTION } from "@/lib/commissionSettlement";
+import { computeVendorShare } from "@/lib/vendorEarnings";
+import type { Firestore } from "firebase-admin/firestore";
+
+/**
+ * Commission from the immutable ledger (lib/commissionSettlementServer):
+ * settled on successful sales, minus reversals for returns after settlement.
+ * This is the only commission YOMICO has actually charged. Optionally limited
+ * to entries written since `cutoff` (ms).
+ */
+async function ledgerCommission(db: Firestore, cutoff?: number) {
+  const snap = await db.collection(COMMISSION_LEDGER_COLLECTION).get();
+  let settled = 0;
+  let reversed = 0;
+  let settlements = 0;
+  for (const d of snap.docs) {
+    const at = (d.get("settledAt") ?? d.get("createdAt"))?.toMillis?.();
+    if (cutoff !== undefined && (!at || at < cutoff)) continue;
+    const amount = Number(d.get("amount")) || 0;
+    if (d.get("kind") === "commission") { settled += amount; settlements += 1; }
+    else if (d.get("kind") === "reversal") reversed += amount;
+  }
+  return { settled, reversed, net: settled - reversed, settlements };
+}
+
+/** ESTIMATE only: what pending (not yet successful) orders would carry at their stamped rate. Never charged yet. */
+function estimatedPendingCommission(order: Record<string, unknown>): number {
+  if (order.commissionStatus !== "pending" || order.status === "Cancelled") return 0;
+  const terms = readCommissionTerms(order.commissionTerms);
+  if (!terms || terms.rate === 0) return 0;
+  const items = Array.isArray(order.items) ? (order.items as { vendorId?: unknown }[]) : [];
+  const vendors = [...new Set(items.map((i) => i?.vendorId).filter((v): v is string => typeof v === "string" && !!v))];
+  return vendors.reduce((sum, v) => sum + commissionAmount(computeVendorShare(order as never, v)?.vendorNetSubtotal ?? 0, terms.rate), 0);
+}
 import type { ToolDefinition } from "@/lib/ai/tools/types";
 
 // These tools are only ever registered for a request whose verified
@@ -37,7 +72,6 @@ const getAdminSalesSummary: ToolDefinition = {
 
     let totalOrders = 0;
     let totalRevenue = 0;
-    let totalCommission = 0;
     const statusCounts: Record<string, number> = {};
 
     for (const doc of snap.docs) {
@@ -50,17 +84,19 @@ const getAdminSalesSummary: ToolDefinition = {
 
       totalOrders += 1;
       totalRevenue += data.total || 0;
-      // Always ₹0 (lib/commissionPolicy.ts) — never summed from legacy order fields.
-      totalCommission += YOMICO_COMMISSION_AMOUNT;
 
       const status = data.status || "Unknown";
       statusCounts[status] = (statusCounts[status] || 0) + 1;
     }
 
+    // SETTLED commission only (the ledger, net of reversals) — never summed
+    // from legacy order fields and never an estimate.
+    const ledger = await ledgerCommission(db, cutoff);
     return {
       totalOrders,
       totalRevenue: Math.round(totalRevenue),
-      totalCommission: Math.round(totalCommission),
+      totalCommission: ledger.net,
+      totalCommissionNote: "Settled commission only (charged on successful sales, net of return reversals).",
       statusCounts,
     };
   },
@@ -69,7 +105,7 @@ const getAdminSalesSummary: ToolDefinition = {
 const getVendorPerformance: ToolDefinition = {
   name: "getVendorPerformance",
   description:
-    "Get settled sales performance (delivered + paid orders) for a specific vendor by their ID, or the top vendors marketplace-wide if no vendor ID is given: gross sales, discount share, commission (always ₹0), seller delivery charges, return deductions and net earnings.",
+    "Get settled sales performance (delivered + paid orders) for a specific vendor by their ID, or the top vendors marketplace-wide if no vendor ID is given: gross sales, discount share, settled commission (net of return reversals), seller delivery charges, return deductions and net earnings.",
   parameters: {
     type: "object",
     properties: {
@@ -97,20 +133,30 @@ const getVendorPerformance: ToolDefinition = {
       returnDeductions: b.returnDeductions,
       returnLogisticsCharges: b.returnLogisticsCharges,
       netEarnings: b.adjustedEarnings,
+      // ACTUAL settled commission (net of reversals) vs amounts merely HELD:
+      // held money is not payable and is not a deduction.
+      commissionSettledGross: b.commissionSettledGross,
+      commissionReversed: b.commissionReversed,
+      heldPayoutWindow: b.heldPayoutWindow,
+      heldForIssues: b.heldForIssues,
+      heldDeliveryReview: b.heldDeliveryReview,
+      eligibleEarnings: b.eligibleEarnings,
+      nextPayoutDate: b.nextPayoutDate,
+      commissionReconciliationPendingOrders: b.commissionReconciliationPendingOrders,
     });
 
     if (vendorId) {
       // Exactly the seller's own payable (same read set and calculation as
       // /api/seller/payable).
       const b = await loadVendorPayableBreakdown(db, vendorId);
-      return { vendorId, ...summarize(b), payable: b.payable, withdrawableNow: b.available };
+      return { vendorId, ...summarize(b), payable: b.payable, withdrawableNow: b.available, recoveryOutstandingInternal: b.recoveryOutstanding, negativeEarningsCarriedInternal: b.negativeEarningsCarried };
     }
 
     const [ordersSnap, sellerOrdersSnap, itemRequestsSnap, refundedReturnsSnap] = await Promise.all([
       db.collection("orders").limit(500).get(),
       db.collection("sellerOrders").get(),
       db.collection("itemRequests").get(),
-      db.collection("returns").where("status", "==", "Refunded").get(),
+      db.collection("returns").where("status", "in", PAYABLE_LEGACY_RETURN_STATUSES).get(),
     ]);
     const byVendor = computeEarningsBreakdownByVendor({
       orders: ordersSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
@@ -131,7 +177,7 @@ const getVendorPerformance: ToolDefinition = {
 
 const getCommissionSummary: ToolDefinition = {
   name: "getCommissionSummary",
-  description: "Get total commission collected by the marketplace. YOMICO charges sellers 0% commission, so this is always ₹0; also returns how many orders the window covers.",
+  description: "Get the commission YOMICO has SETTLED (charged on successful sales, net of reversals for returns after settlement), kept separate from an ESTIMATE of commission on orders not yet successful, plus the rate new orders are stamped with today. Commission excludes GST on commission and TCS.",
   parameters: {
     type: "object",
     properties: {
@@ -147,8 +193,8 @@ const getCommissionSummary: ToolDefinition = {
     const days = typeof args.days === "number" ? args.days : undefined;
     const cutoff = days ? Date.now() - days * 24 * 60 * 60 * 1000 : undefined;
 
-    let totalCommission = 0;
     let orderCount = 0;
+    let estimatedOnPendingOrders = 0;
 
     for (const doc of snap.docs) {
       const data = doc.data();
@@ -158,12 +204,29 @@ const getCommissionSummary: ToolDefinition = {
         if (!createdAtMs || createdAtMs < cutoff) continue;
       }
 
-      // Always ₹0 (lib/commissionPolicy.ts) — never summed from legacy order fields.
-      totalCommission += YOMICO_COMMISSION_AMOUNT;
       orderCount += 1;
+      estimatedOnPendingOrders += estimatedPendingCommission(data);
     }
 
-    return { totalCommission: Math.round(totalCommission), commissionRate: YOMICO_COMMISSION_RATE, orderCount };
+    const ledger = await ledgerCommission(db, cutoff);
+    const now = commissionRateNow();
+    const pendingCases = (await db.collection(COMMISSION_RECONCILIATION_COLLECTION).where("status", "==", "pending").get()).size;
+    return {
+      // SETTLED — actually charged (ledger, net of reversals).
+      totalCommission: ledger.net,
+      settledCommission: ledger.settled,
+      reversedCommission: ledger.reversed,
+      settledSales: ledger.settlements,
+      // ESTIMATE — not charged; only becomes commission if the sale succeeds.
+      estimatedOnPendingOrders,
+      // The rate an order placed NOW is stamped with (policy, IST).
+      commissionRate: now.rate,
+      commissionRateBasis: now.basis,
+      // Completed refunds not yet attributable to a product/seller: no reversal written for them yet.
+      refundReconciliationCasesPending: pendingCases,
+      orderCount,
+      note: "totalCommission is settled commission. estimatedOnPendingOrders is an estimate only. GST on commission and TCS are not included.",
+    };
   },
 };
 

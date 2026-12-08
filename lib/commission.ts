@@ -1,11 +1,13 @@
-import { YOMICO_COMMISSION_RATE } from "@/lib/commissionPolicy";
+import { commissionRateNow } from "@/lib/commissionPolicy";
 
-// YOMICO charges sellers NO commission — see lib/commissionPolicy.ts. The
-// legacy 10% LEGACY_ORDER_COMMISSION_RATE fallback has been removed: an order
-// without a commissionRate is charged ₹0 like every other order.
+// The commission rate a sale placed NOW would be stamped with
+// (lib/commissionPolicy.ts: 0% until 2027-04-01 IST, then 5%). An ESTIMATE for
+// displays only: the rate actually charged is the one stamped on the order
+// when it is placed, and commission is only charged once the sale succeeds
+// (lib/commissionSettlement). No admin setting can change it.
 //
-// Browser-side twin of the server rate, kept for app/checkout/page.tsx. It no
-// longer reads settings/global at all: no admin setting can create commission.
+// Commission is a seller-side matter: the customer checkout does not show or
+// send it.
 export async function getEffectiveCommissionRate(): Promise<number> {
-  return YOMICO_COMMISSION_RATE;
+  return commissionRateNow().rate;
 }

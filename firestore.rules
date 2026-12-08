@@ -710,7 +710,16 @@ service cloud.firestore {
     }
 
     function orderMoneyFieldsUnchanged() {
+      // commissionTerms / commissionStatus / commissionSettledAt: the rate
+      // stamped at placement and its settlement (lib/commissionPolicy,
+      // lib/commissionSettlementServer) are server-only, admins included.
       return unchanged('finalTotal')
+        && unchanged('commissionTerms')
+        && unchanged('commissionStatus')
+        && unchanged('commissionSettledAt')
+        // The seller-charges policy (fixed ₹49 courier legs, GST TCS) stamped
+        // at acceptance (lib/sellerCharges): server-only, admins included.
+        && unchanged('sellerChargesPolicy')
         && unchanged('paymentMethod')
         && (
           unchanged('paymentStatus')
@@ -866,6 +875,20 @@ service cloud.firestore {
           && unchanged('vendorCommission')
           && unchanged('vendorEarning')
           && unchanged('sellerDeliveryCharge')
+          && unchanged('commissionSettlement')
+          && unchanged('commissionReversedTotal')
+          && unchanged('commissionReversedAt')
+          && unchanged('commissionReconciliationPending')
+          && unchanged('commissionReconciliationPendingAmount')
+          && unchanged('commissionCompensatedTotal')
+          && unchanged('payoutHolds')
+          && unchanged('payoutDeliveryConfirmations')
+          && unchanged('refundRestoredValue')
+          && unchanged('logisticsChargesTotal')
+          && unchanged('rtoForwardCharged')
+          && unchanged('tcsSettlement')
+          && unchanged('tcsReversedTotal')
+          && unchanged('tcsCompensatedTotal')
         )
         || (
           isSignedIn()
@@ -880,6 +903,20 @@ service cloud.firestore {
           && unchanged('vendorCommission')
           && unchanged('vendorEarning')
           && unchanged('sellerDeliveryCharge')
+          && unchanged('commissionSettlement')
+          && unchanged('commissionReversedTotal')
+          && unchanged('commissionReversedAt')
+          && unchanged('commissionReconciliationPending')
+          && unchanged('commissionReconciliationPendingAmount')
+          && unchanged('commissionCompensatedTotal')
+          && unchanged('payoutHolds')
+          && unchanged('payoutDeliveryConfirmations')
+          && unchanged('refundRestoredValue')
+          && unchanged('logisticsChargesTotal')
+          && unchanged('rtoForwardCharged')
+          && unchanged('tcsSettlement')
+          && unchanged('tcsReversedTotal')
+          && unchanged('tcsCompensatedTotal')
           && unchanged('confirmedAt')
           && unchanged('deliveryDeadlineAt')
           && unchanged('createdAt')
@@ -1561,11 +1598,14 @@ service cloud.firestore {
       allow read: if isAdmin()
         || ('userEmail' in resource.data && isOwnerEmail(resource.data.userEmail))
         || ('userId' in resource.data && isOwnerUid(resource.data.userId));
-      allow create: if isSignedIn()
-        && request.resource.data.userEmail == request.auth.token.email
-        && (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid)
-        && isValidString('subject', 200)
-        && isValidString('message', 2000);
+      // ONE secure ticket system for the website AND the Customer App: every
+      // ticket is created by app/api/support/tickets (Admin SDK), which
+      // verifies the caller, the order and the order line on the server and
+      // derives the seller itself — so no client can forge an order
+      // reference, a seller identity or a payout-hold outcome. Direct client
+      // creation is closed. DEPLOY ORDER: ship the Customer App build that
+      // posts to the API before deploying this rule.
+      allow create: if false;
 
       // Unchanged, and already sufficient for the "customers cannot modify
       // another customer's ticket" requirement: no customer can update or
@@ -2315,6 +2355,51 @@ service cloud.firestore {
       allow delete: if isSignedIn()
         && resource.data.userId == request.auth.uid;
     }
+    // ---------------------------------------------------------
+    // Commission ledger (lib/commissionSettlementServer): the immutable
+    // record of the commission charged on each successful sale, one entry
+    // per (order, seller). Written ONLY by the server; an admin and the
+    // seller it belongs to may read it.
+    // ---------------------------------------------------------
+
+    match /commissionLedger/{entryId} {
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.vendorId == request.auth.uid);
+      allow write: if false;
+    }
+
+    // Commission refund reconciliation cases (lib/commissionSettlementServer):
+    // completed refunds that could not be attributed to a product and seller.
+    // They may name several candidate sellers and carry every line of the
+    // order, so only admins read them (a seller sees only the pending count
+    // on their own sellerOrders record). Server-only writes.
+    match /commissionReconciliation/{caseId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // Recorded payment-provider reversals of completed refunds, and the
+    // internal record of post-payout shortfalls still to be recovered from a
+    // seller's FUTURE earnings (never a negative seller balance). YOMICO-
+    // internal: admin read only, server-only writes.
+    match /refundReversals/{id} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    // Seller-borne logistics charges (return pickup / replacement delivery /
+    // RTO at courier-invoiced amounts, and their correcting adjustments):
+    // written only by the server (lib/sellerLogisticsServer); the seller
+    // concerned and admins may read them; nobody edits or deletes one.
+    match /sellerLogisticsCharges/{chargeId} {
+      allow read: if isAdmin() || (isSignedIn() && resource.data.vendorId == request.auth.uid);
+      allow write: if false;
+    }
+
+    match /sellerPayoutRecoveries/{vendorId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
     // ---------------------------------------------------------
     // Everything else: default deny
     // ---------------------------------------------------------

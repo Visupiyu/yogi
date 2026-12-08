@@ -65,6 +65,7 @@ export const suites = [
   { name: "pricing", file: "scripts/test/pricing/run.mts", ...fs("firestore"), harness: true },
   // GST-0: one shared GST rate definition (lib/tax/gstRates.ts), no behaviour change.
   { name: "gst-rates-helper", file: "scripts/test/gst-rates/helper.test.mts", emulators: "" },
+  { name: "seller-charges-helper", file: "scripts/test/seller-charges/helper.test.mts", emulators: "" },
   { name: "product-approval-rules", file: "scripts/test/product-approval/rules.test.mts", ...fs("firestore") },
   { name: "product-approval", file: "scripts/test/product-approval/run.mts", ...fs("firestore"), harness: true },
   { name: "reconciliation", file: "scripts/test/reconciliation/run.mts", ...fs("firestore") },
@@ -126,6 +127,18 @@ export const suites = [
   { name: "combo-invoice-tax", file: "scripts/test/combo-invoice-tax/confirm.mts", ...fs("firestore"), harness: true },
   // PR #23 R2: a deleted Combo (stored line listingType "set", product missing) is refused, never 0%.
   { name: "combo-invoice-tax-deleted", file: "scripts/test/combo-invoice-tax/deleted.mts", ...fs("firestore"), harness: true },
+  // R1: mobile Combo lines (line id = cart document) are invoiced at the Combo's resolved rate, agreeing with orderTaxPrivate.
+  { name: "combo-invoice-tax-mobile", file: "scripts/test/combo-invoice-tax/mobile.mts", ...fs("firestore"), harness: true },
+  // R3: orders refused at confirmation for a Combo reason — read-only diagnosis, tracked hold, existing cancel / refund.
+  { name: "combo-confirmation-hold", file: "scripts/test/combo-confirmation-hold/run.mts", ...fs("firestore"), harness: true },
+  // E2E matrix F: a Combo's seller money (seller order, payable, return basis) equals a same-priced single product's.
+  { name: "combo-earnings", file: "scripts/test/combo-earnings/run.mts", ...fs("firestore"), harness: true },
+  // Commission policy: 0% introductory / 5% after a configured end, charged once on successful sales only.
+  { name: "commission-policy-helper", file: "scripts/test/commission-policy/helper.test.mts", emulators: "", harness: true },
+  { name: "commission-policy", file: "scripts/test/commission-policy/run.mts", ...fs("firestore"), harness: true },
+  { name: "commission-policy-rules", file: "scripts/test/commission-policy/rules.test.mts", ...fs("firestore") },
+  { name: "payout-eligibility-helper", file: "scripts/test/payout-eligibility/helper.test.mts", emulators: "", harness: true },
+  { name: "payout-commission", file: "scripts/test/payout-commission/run.mts", ...fs("firestore"), harness: true },
   // Stage 6A: moderation safeguards (approval / unblock requirements, P2, admin-browser lock).
   { name: "stage6a-moderation-helper", file: "scripts/test/stage6a-moderation/helper.test.mts", emulators: "" },
   { name: "stage6a-moderation-rules", file: "scripts/test/stage6a-moderation/rules.test.mts", ...fs("firestore") },

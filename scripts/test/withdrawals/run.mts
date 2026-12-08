@@ -62,6 +62,12 @@ const PROJECT_ID = "demo-yomico-test";
 process.env.GCLOUD_PROJECT = PROJECT_ID;
 process.env.RAZORPAY_KEY_ID = "rzp_test_LOCALHARNESS";
 process.env.RAZORPAY_KEY_SECRET = "test_secret_local_harness";
+// CLOCK (test only; honoured solely on the emulator / demo-* project / not Vercel):
+// a scheduled payout day (20th IST), so the payout-date gate admits settlements.
+process.env.YOMICO_TEST_NOW = "2026-12-20T12:00:00+05:30";
+// FIXTURE: the trusted delivery time the delivery engine records — past every
+// product's payout hold (lib/payoutEligibility) at the pinned clock.
+const DELIVERED_AT = new Date("2026-11-10T10:00:00+05:30");
 
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: any, init?: any) => {
@@ -155,7 +161,7 @@ async function seed() {
     await db.collection("orders").doc(orderId).set({
       userId: CUSTOMER, vendorIds: [uid], items: [{ id: `p_${orderId}`, vendorId: uid, price, qty: 1 }],
       total: price, shippingCharge: 49, finalTotal: price + 49, deliveryCost: 49, freeDeliveryApplied: false,
-      status: "Delivered", paymentStatus: "Paid", paymentMethod: "ONLINE",
+      status: "Delivered", paymentStatus: "Paid", paymentMethod: "ONLINE", deliveredAt: DELIVERED_AT,
     });
     await db.collection("sellerOrders").doc(`${orderId}_${uid}`).set({
       orderId, vendorId: uid, vendorSubtotal: price, vendorCommission: 0, vendorEarning: price, sellerDeliveryCharge: 0,
@@ -417,7 +423,7 @@ try {
     await db.collection("orders").doc("wd_o3").set({
       userId: CUSTOMER, vendorIds: [C], items: [{ id: "p_wd_o3", vendorId: C, price: 100, qty: 1 }],
       total: 100, shippingCharge: 49, finalTotal: 149, deliveryCost: 49, freeDeliveryApplied: false,
-      status: "Delivered", paymentStatus: "Paid", paymentMethod: "ONLINE",
+      status: "Delivered", paymentStatus: "Paid", paymentMethod: "ONLINE", deliveredAt: DELIVERED_AT,
     });
     await db.collection("sellerOrders").doc(`wd_o3_${C}`).set({ orderId: "wd_o3", vendorId: C, vendorSubtotal: 100, vendorCommission: 0, vendorEarning: 100, sellerDeliveryCharge: 0 });
     await db.collection("withdrawals").doc(`${C}_legacy1`).set({ vendorId: C, vendorEmail: `${C}@example.com`, payoutNumber: "PO-C", amount: 20, status: "Pending" });

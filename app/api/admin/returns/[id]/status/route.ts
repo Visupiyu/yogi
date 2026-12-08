@@ -3,6 +3,7 @@ import { getAdminDb } from "@/lib/firebaseAdmin";
 import { isWithinRateLimit } from "@/lib/rateLimit";
 import { isValidDocId } from "@/lib/customerAccount/customerGuards";
 import { applyPointsMovements, pointsLedgerId } from "@/lib/points/pointsLedger";
+import { reverseOrderCommission } from "@/lib/commissionSettlementServer";
 import { FieldValue, Timestamp, type DocumentSnapshot } from "firebase-admin/firestore";
 
 // ---------------------------------------------------------------------------
@@ -36,7 +37,7 @@ const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
 const STATUSES = new Set(["Pending", "Approved", "Rejected", "Refunded"]);
 
 type Outcome =
-  | { kind: "ok"; credited: number; userId: string | null }
+  | { kind: "ok"; credited: number; userId: string | null; orderId: string | null }
   | { kind: "error"; status: number; error: string };
 
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
@@ -135,11 +136,24 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         credited = amount;
       }
 
-      return { kind: "ok", credited, userId };
+      const orderId = typeof data.orderId === "string" && isValidDocId(data.orderId) ? data.orderId : null;
+      return { kind: "ok", credited, userId, orderId };
     });
 
     if (outcome.kind === "error") {
       return Response.json({ error: outcome.error }, { status: outcome.status });
+    }
+
+    // Commission: a legacy return Refunded AFTER the sale's commission was
+    // settled gets its compensating reversal ledger entry (idempotent per
+    // return — Refunded -> Approved -> Refunded reverses once; a no-op before
+    // settlement). If this fails the settlement cron's reconciliation adds it.
+    if (status === "Refunded" && outcome.orderId) {
+      try {
+        await reverseOrderCommission(db, outcome.orderId, { trigger: "legacy-return-refunded", actorUid: requester.uid });
+      } catch (error) {
+        console.error("admin return status: commission reversal failed (cron will reconcile):", error);
+      }
     }
 
     // Customer notification, as the browser helper sent it. Best-effort: the

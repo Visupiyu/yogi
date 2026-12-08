@@ -41,7 +41,6 @@ import {
   calculateShippingCharge,
   getShippingSettings,
 } from "@/lib/shipping";
-import { getEffectiveCommissionRate } from "@/lib/commission";
 import { PAY_ON_DELIVERY_UPI } from "@/lib/upiPayment";
 import { isProductVisible } from "@/lib/products/visibility";
 import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
@@ -117,9 +116,6 @@ export default function CheckoutPage() {
     DEFAULT_FREE_SHIPPING_THRESHOLD
   );
   const [SHIPPING_FEE, setShippingFee] = useState(DEFAULT_SHIPPING_FEE);
-  // Defaults to 0 (no commission) until the live setting loads — matches
-  // YOMICO's zero-commission launch policy; never guess a nonzero charge.
-  const [commissionRate, setCommissionRate] = useState(0);
 
   // One key per COD attempt, held across retries so a resubmit after a
   // network failure reaches /api/place-order with the SAME key and resolves
@@ -138,7 +134,6 @@ export default function CheckoutPage() {
       setFreeShippingThreshold(settings.freeShippingThreshold);
       setShippingFee(settings.standardShippingCharge);
     });
-    getEffectiveCommissionRate().then(setCommissionRate);
 
     const storedItems = readJsonArray("checkoutItems");
     setItems(storedItems);
@@ -230,7 +225,6 @@ export default function CheckoutPage() {
   // add up to the rounded total with no fractional rupee.
   const displayedDiscount =
     discount > 0 ? Math.max(0, total + shipping - payableTotal(total, discount, shipping)) : 0;
-  const commission = Math.round(grandTotal * commissionRate);
 
   // Shipping + delivery date recompute whenever the amount changes, or once
   // the live settings values load in behind the defaults.

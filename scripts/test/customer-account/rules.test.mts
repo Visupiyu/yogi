@@ -250,9 +250,12 @@ await check("M7b the seller can no longer read waiting customers' requests (emai
 });
 
 // ================= tickets / wishlist / returns isolation =================
-await check("D4  tickets: Customer App shape ALLOWED; a ticket naming another uid — DENIED", async () => {
+// One secure ticket system: the Customer App, like the website, now creates
+// tickets only through app/api/support/tickets; a direct client create —
+// even in the customer's own name — is refused.
+await check("D4  tickets: a direct client create is DENIED (Customer App shape and a ticket naming another uid)", async () => {
   const t = { userId: M, customerName: "Mal", userEmail: emailOf(M), subject: "Help", category: "Order", message: "msg", status: "Open", adminReply: "", createdAt: serverTimestamp() };
-  await assertSucceeds(addDoc(collection(Mdb, "tickets"), t));
+  await assertFails(addDoc(collection(Mdb, "tickets"), t));
   await assertFails(addDoc(collection(Mdb, "tickets"), { ...t, userId: A }));
 });
 await check("ISO wishlist: B cannot read A's item or create one in A's name", async () => {

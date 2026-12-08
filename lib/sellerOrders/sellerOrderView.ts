@@ -34,6 +34,7 @@
 // Dependency-free apart from shared pure helpers, so the server loader, the
 // seller pages (types) and the tests share it.
 import { computeVendorShare } from "@/lib/vendorEarnings";
+import { netSettledCommission } from "@/lib/vendorPayable";
 import {
   deriveFulfilmentStage,
   itemKeyFor,
@@ -225,12 +226,19 @@ export function buildSellerOrderSummary(params: {
       companyName: isSoleSeller ? strOrNull(order.deliveryCompanyName) : null,
       partnerName: isSoleSeller ? strOrNull(order.deliveryPartnerName) : null,
     },
-    sellerShare: {
-      rawSubtotal: num(share?.vendorRawSubtotal),
-      netSubtotal: num(share?.vendorNetSubtotal),
-      commission: num(share?.vendorCommission),
-      earning: num(share?.vendorEarning),
-    },
+    // Commission is shown only once SETTLED on the sale (the commission
+    // ledger's amount, mirrored on this seller's own record) — the same
+    // figure the payout maths subtracts (settlement − any reversal for a
+    // return after settlement). Before settlement it is ₹0.
+    sellerShare: (() => {
+      const settled = netSettledCommission(ownRecord);
+      return {
+        rawSubtotal: num(share?.vendorRawSubtotal),
+        netSubtotal: num(share?.vendorNetSubtotal),
+        commission: num(share?.vendorCommission) + settled,
+        earning: Math.max(0, num(share?.vendorEarning) - settled),
+      };
+    })(),
     items,
   };
 }

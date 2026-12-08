@@ -71,6 +71,7 @@ globalThis.fetch = (async (input: any, init?: any) => {
 }) as typeof fetch;
 
 const { getAdminDb } = await import("../../../lib/firebaseAdmin.ts");
+const { commissionRateNow } = await import("../../../lib/commissionPolicy.ts");
 const { ADMIN_EMAIL } = await import("../../../lib/adminConfig.ts");
 const { POST: webPlaceOrder } = await import("../../../app/api/place-order/route.ts");
 const { POST: webCreateOrder } = await import("../../../app/api/create-order/route.ts");
@@ -196,8 +197,11 @@ async function confirm(orderId: string) {
   const res = await confirmOrder(req("http://x/api/confirm-order", { orderId }, ADMIN_UID, "POST", ADMIN_EMAIL));
   return res.status;
 }
+// FIXTURE: delivered (with the trusted delivery time the delivery engine records) 30 days ago —
+// past every product's payout hold (lib/payoutEligibility), so the settled figures are payable.
+const DELIVERED_LONG_AGO = () => Timestamp.fromMillis(Date.now() - 30 * 86_400_000);
 async function deliverAndPay(orderId: string) {
-  await db.collection("orders").doc(orderId).update({ status: "Delivered", paymentStatus: "Paid" });
+  await db.collection("orders").doc(orderId).update({ status: "Delivered", paymentStatus: "Paid", deliveredAt: DELIVERED_LONG_AGO() });
 }
 async function order(orderId: string) { return (await db.collection("orders").doc(orderId).get()).data() as any; }
 async function sellerRecord(orderId: string, vendorId: string) {
@@ -237,9 +241,9 @@ async function main() {
     const so = await sellerRecord(r.orderId, SELLER_A);
     await deliverAndPay(r.orderId);
     const b = await adminBreakdown(SELLER_A);
-    record("1  web COD, paid delivery: customer 200+49=249; commission 0/₹0; seller delivery charge 0; seller payable 200",
+    record("1  web COD, paid delivery: customer 200+49=249; commission 0/₹0; SELLER-CHARGES POLICY (2026-12-09): the seller's shipment still costs the fixed ₹49 even though the customer paid delivery; seller payable 151",
       r.status === 200 && o.finalTotal === 249 && o.shippingCharge === 49 && o.freeDeliveryApplied === false && zeroCommission(o) &&
-      c === 200 && so?.sellerDeliveryCharge === 0 && so?.vendorCommission === 0 && b.adjustedEarnings === 200 && b.commission === 0,
+      c === 200 && so?.sellerDeliveryCharge === 49 && so?.vendorCommission === 0 && b.adjustedEarnings === 151 && b.commission === 0,
       `status=${r.status} finalTotal=${o?.finalTotal} rate=${o?.commissionRate} amount=${o?.commissionAmount} soDelivery=${so?.sellerDeliveryCharge} payable=${b.adjustedEarnings}`);
   }
   await clearAll(); await seed();
@@ -252,7 +256,7 @@ async function main() {
     const so = await sellerRecord(r.orderId, SELLER_A);
     await deliverAndPay(r.orderId);
     const b = await adminBreakdown(SELLER_A);
-    record("2  web online, free delivery, one seller: customer 600; seller delivery charge ₹49 (the whole ONE cost); payable 551",
+    record("2  web online, free delivery, one seller: customer 600; seller delivery charge ₹49 (its ONE shipment, two units in one package); payable 551",
       o.finalTotal === 600 && o.shippingCharge === 0 && o.freeDeliveryApplied === true && o.deliveryCost === 49 && zeroCommission(o) &&
       so?.sellerDeliveryCharge === 49 && b.sellerDeliveryCharges === 49 && b.adjustedEarnings === 551,
       `finalTotal=${o?.finalTotal} soDelivery=${so?.sellerDeliveryCharge} payable=${b.adjustedEarnings}`);
@@ -278,11 +282,11 @@ async function main() {
     const bA = await adminBreakdown(SELLER_A);
     const bB = await adminBreakdown(SELLER_B);
     const sum = (soA?.sellerDeliveryCharge ?? NaN) + (soB?.sellerDeliveryCharge ?? NaN);
-    record(`${p.label}, free delivery, two sellers (₹300 + ₹250): ONE ₹49 split 27 + 22 = ₹49; commission ₹0; payables 273 / 228`,
+    record(`${p.label}, free delivery, two sellers (₹300 + ₹250): TWO shipments, the fixed ₹49 each (49 + 49); commission ₹0; payables 251 / 201`,
       o.finalTotal === 550 && o.freeDeliveryApplied === true && o.deliveryCost === 49 && zeroCommission(o) &&
-      soA?.sellerDeliveryCharge === 27 && soB?.sellerDeliveryCharge === 22 && sum === o.deliveryCost &&
+      soA?.sellerDeliveryCharge === 49 && soB?.sellerDeliveryCharge === 49 && sum === 98 &&
       soA?.vendorCommission === 0 && soB?.vendorCommission === 0 &&
-      bA.adjustedEarnings === 273 && bB.adjustedEarnings === 228 && bA.commission === 0 && bB.commission === 0,
+      bA.adjustedEarnings === 251 && bB.adjustedEarnings === 201 && bA.commission === 0 && bB.commission === 0,
       `status=${r.status} finalTotal=${o?.finalTotal} A=${soA?.sellerDeliveryCharge} B=${soB?.sellerDeliveryCharge} sum=${sum} payable A=${bA.adjustedEarnings} B=${bB.adjustedEarnings}`);
   }
 
@@ -321,10 +325,10 @@ async function main() {
     await clearAll(); await seed();
     const r = await webCod("buyer_s8", [{ id: "p_a200", qty: 1 }]);
     await confirm(r.orderId);
-    await db.collection("orders").doc(r.orderId).update({ commissionRate: 0.1, status: "Delivered", paymentStatus: "Paid" });
+    await db.collection("orders").doc(r.orderId).update({ commissionRate: 0.1, status: "Delivered", paymentStatus: "Paid", deliveredAt: DELIVERED_LONG_AGO() });
     const b = await adminBreakdown(SELLER_A);
-    record("8b a stored order with commissionRate 0.10 still yields seller commission ₹0 and full payable",
-      b.commission === 0 && b.adjustedEarnings === 200, `commission=${b.commission} payable=${b.adjustedEarnings}`);
+    record("8b a stored order with commissionRate 0.10 still yields seller commission ₹0 and full payable (200 − the fixed ₹49 shipment charge = 151)",
+      b.commission === 0 && b.adjustedEarnings === 151, `commission=${b.commission} payable=${b.adjustedEarnings}`);
   }
 
   // ================= 9. Multi-seller rounding =================
@@ -360,8 +364,8 @@ async function main() {
     await confirm(r.orderId);
     const recs = await Promise.all([SELLER_A, SELLER_B, SELLER_C].map((v) => sellerRecord(r.orderId, v)));
     const charges = recs.map((x) => x?.sellerDeliveryCharge);
-    record("9b three equal sellers on one ₹600 free-delivery order: shares 17/16/16, sum = order.deliveryCost (49), never 3 × ₹49",
-      JSON.stringify(charges) === "[17,16,16]" && charges.reduce((a: number, c: number) => a + c, 0) === (await order(r.orderId)).deliveryCost,
+    record("9b three sellers (2 units each) on one ₹600 order: three separate shipments, the fixed ₹49 EACH (49/49/49) — never multiplied by the 2 units in a package",
+      JSON.stringify(charges) === "[49,49,49]",
       JSON.stringify(charges));
   }
 
@@ -378,10 +382,10 @@ async function main() {
     // their full item value; YOMICO's cost is recorded per seller by value
     // (30 / 25, summing to the whole 55) but is NOT deducted.
     const nearly = (a: unknown, b: number) => typeof a === "number" && Math.abs(a - b) < 1e-9;
-    record("10 coupon SAVE10 on the two-seller order (H3): customer 495; order stamped couponFundedBy yomico; sellers bear no coupon (discountShare 0 / 0); YOMICO coupon share 30 / 25 (= 55); commission ₹0; payables 273 / 228",
+    record("10 coupon SAVE10 on the two-seller order (H3): customer 495; order stamped couponFundedBy yomico; sellers bear no coupon (discountShare 0 / 0); YOMICO coupon share 30 / 25 (= 55); commission ₹0; payables 251 / 201 (₹49 per seller shipment)",
       o.finalTotal === 495 && o.couponFundedBy === "yomico" && zeroCommission(o) && bA.discountShare === 0 && bB.discountShare === 0 &&
       nearly(bA.yomicoCouponShare, 30) && nearly(bB.yomicoCouponShare, 25) && nearly(bA.yomicoCouponShare + bB.yomicoCouponShare, o.discount) &&
-      bA.commission === 0 && bB.commission === 0 && bA.adjustedEarnings === 273 && bB.adjustedEarnings === 228,
+      bA.commission === 0 && bB.commission === 0 && bA.adjustedEarnings === 251 && bB.adjustedEarnings === 201,
       `finalTotal=${o?.finalTotal} couponFundedBy=${o?.couponFundedBy} discountShare=${bA.discountShare}/${bB.discountShare} yomico=${bA.yomicoCouponShare}/${bB.yomicoCouponShare} payable=${bA.adjustedEarnings}/${bB.adjustedEarnings}`);
   }
 
@@ -397,13 +401,13 @@ async function main() {
       apiA.breakdown.grossSales - apiA.breakdown.discountShare - apiA.breakdown.commission -
       apiA.breakdown.sellerDeliveryCharges - apiA.breakdown.returnDeductions - apiA.breakdown.returnLogisticsCharges -
       apiA.breakdown.adjustedEarnings) < 1e-9;
-    record("11 wallet: /api/seller/payable payable == available == breakdown.adjustedEarnings (473 = 273 + 200), no commitments yet",
-      apiA.status === 200 && apiA.payable === 473 && apiA.available === 473 && apiA.breakdown?.adjustedEarnings === 473,
+    record("11 wallet: /api/seller/payable payable == available == breakdown.adjustedEarnings (402 = 251 + 151), no commitments yet",
+      apiA.status === 200 && apiA.payable === 402 && apiA.available === 402 && apiA.breakdown?.adjustedEarnings === 402,
       `payable=${apiA.payable} available=${apiA.available}`);
-    record("12 payout report figures (API breakdown): gross 500, seller discount 0, YOMICO coupon share 30 (not deducted), commission 0, delivery 27, net 473 — and they reconcile",
+    record("12 payout report figures (API breakdown): gross 500, seller discount 0, YOMICO coupon share 30 (not deducted), commission 0, delivery 98 (₹49 × 2 shipments), net 402 — and they reconcile",
       apiA.breakdown?.grossSales === 500 && apiA.breakdown?.discountShare === 0 &&
       Math.abs(Number(apiA.breakdown?.yomicoCouponShare) - 30) < 1e-9 && apiA.breakdown?.commission === 0 &&
-      apiA.breakdown?.sellerDeliveryCharges === 27 && recon === true,
+      apiA.breakdown?.sellerDeliveryCharges === 98 && recon === true,
       JSON.stringify(apiA.breakdown));
     record("13 admin payouts (same shared function over ALL collections, as the admin screen loads them) == seller API, for both sellers",
       adminA.adjustedEarnings === apiA.breakdown?.adjustedEarnings && adminA.sellerDeliveryCharges === apiA.breakdown?.sellerDeliveryCharges &&
@@ -412,8 +416,8 @@ async function main() {
       `admin=${adminA.adjustedEarnings} api=${apiA.breakdown?.adjustedEarnings}`);
 
     // Withdrawal uses the same payable: above -> refused, exactly -> accepted, then 0 left.
-    const over = await requestWithdrawal(req("http://x/api/request-withdrawal", { amount: 474, idempotencyKey: key() }, SELLER_A));
-    const exact = await requestWithdrawal(req("http://x/api/request-withdrawal", { amount: 473, idempotencyKey: key() }, SELLER_A));
+    const over = await requestWithdrawal(req("http://x/api/request-withdrawal", { amount: 403, idempotencyKey: key() }, SELLER_A));
+    const exact = await requestWithdrawal(req("http://x/api/request-withdrawal", { amount: 402, idempotencyKey: key() }, SELLER_A));
     const after = await api(SELLER_A);
     const adminAfter = computeVendorPayableBreakdown({
       vendorUid: SELLER_A,
@@ -421,16 +425,16 @@ async function main() {
       payouts: [], withdrawals: (await db.collection("withdrawals").get()).docs.map((d) => ({ id: d.id, ...d.data() })),
       sellerOrders: (await db.collection("sellerOrders").get()).docs.map((d) => d.data()),
     });
-    record("11b withdrawal: ₹474 refused (409), ₹473 accepted; afterwards API payable 0 / reserved 473, admin calc identical",
-      over.status === 409 && exact.status === 200 && after.payable === 0 && after.breakdown?.reserved === 473 &&
-      adminAfter.payable === after.payable && adminAfter.reserved === 473,
+    record("11b withdrawal: ₹403 refused (409), ₹402 accepted; afterwards API payable 0 / reserved 402, admin calc identical",
+      over.status === 409 && exact.status === 200 && after.payable === 0 && after.breakdown?.reserved === 402 &&
+      adminAfter.payable === after.payable && adminAfter.reserved === 402,
       `over=${over.status} exact=${exact.status} after=${after.payable} reserved=${after.breakdown?.reserved}`);
   }
 
   // ================= 15–18. AI tools + admin dashboard use the SAME breakdown =================
   {
     // State from 11/12/13: seller A has the coupon order + a paid-delivery COD
-    // order and a ₹473 reserved withdrawal; seller B has the coupon order.
+    // order and a ₹402 reserved withdrawal; seller B has the coupon order.
     const apiA = await api(SELLER_A);
     const apiB = await api(SELLER_B);
     const sellerCtx = { uid: SELLER_A, email: `${SELLER_A}@example.com`, isAdmin: false };
@@ -439,13 +443,13 @@ async function main() {
 
     const s = (await tool(sellerTools, "getSellerSales").execute({}, sellerCtx)) as any;
     const sWin = (await tool(sellerTools, "getSellerSales").execute({ days: 30 }, sellerCtx)) as any;
-    record("15 AI getSellerSales == seller API breakdown (gross 500, seller discount 0, YOMICO coupon share 30, commission 0, delivery 27, net 473, withdrawable 0); 30-day window same money, no balance",
+    record("15 AI getSellerSales == seller API breakdown (gross 500, seller discount 0, YOMICO coupon share 30, commission 0, delivery 98, net 402, withdrawable 0); 30-day window same money, no balance",
       s.commission === 0 && s.grossSales === apiA.breakdown.grossSales && s.sellerDiscountShare === apiA.breakdown.discountShare &&
       s.yomicoCouponShare === apiA.breakdown.yomicoCouponShare &&
-      s.sellerDeliveryCharges === apiA.breakdown.sellerDeliveryCharges && s.sellerDeliveryCharges === 27 &&
+      s.sellerDeliveryCharges === apiA.breakdown.sellerDeliveryCharges && s.sellerDeliveryCharges === 98 &&
       s.netEarnings === apiA.breakdown.adjustedEarnings && s.withdrawableNow === apiA.available &&
       s.reserved === apiA.breakdown.reserved && s.settledOrders === 2 && s.totalOrders === 2 &&
-      sWin.netEarnings === s.netEarnings && sWin.sellerDeliveryCharges === 27 && !("withdrawableNow" in sWin),
+      sWin.netEarnings === s.netEarnings && sWin.sellerDeliveryCharges === 98 && !("withdrawableNow" in sWin),
       JSON.stringify(s));
 
     const perf = tool(adminTools, "getVendorPerformance");
@@ -453,10 +457,10 @@ async function main() {
     const top = (await perf.execute({}, adminCtx)) as any;
     const topA = top.topVendors.find((v: any) => v.vendorId === SELLER_A);
     const topB = top.topVendors.find((v: any) => v.vendorId === SELLER_B);
-    record("16 AI getVendorPerformance (single vendor + top list) == seller API breakdown for A and B, delivery 27 / 22, commission 0",
-      one.netEarnings === apiA.breakdown.adjustedEarnings && one.payable === apiA.payable && one.sellerDeliveryCharges === 27 &&
+    record("16 AI getVendorPerformance (single vendor + top list) == seller API breakdown for A and B, delivery 98 / 49, commission 0",
+      one.netEarnings === apiA.breakdown.adjustedEarnings && one.payable === apiA.payable && one.sellerDeliveryCharges === 98 &&
       topA?.netEarnings === apiA.breakdown.adjustedEarnings && topB?.netEarnings === apiB.breakdown.adjustedEarnings &&
-      topA?.sellerDeliveryCharges === 27 && topB?.sellerDeliveryCharges === 22 &&
+      topA?.sellerDeliveryCharges === 98 && topB?.sellerDeliveryCharges === 49 &&
       top.topVendors.every((v: any) => v.commission === 0) && one.commission === 0,
       `one=${one.netEarnings}/${one.payable} topA=${topA?.netEarnings} topB=${topB?.netEarnings} api=${apiA.breakdown.adjustedEarnings}/${apiB.breakdown.adjustedEarnings}`);
 
@@ -468,7 +472,9 @@ async function main() {
     const cs = (await tool(adminTools, "getCommissionSummary").execute({}, adminCtx)) as any;
     const ss = (await tool(adminTools, "getAdminSalesSummary").execute({}, adminCtx)) as any;
     record("17 AI commission summaries report ₹0 / 0% even when a legacy order document carries commission 999",
-      cs.totalCommission === 0 && cs.commissionRate === 0 && cs.orderCount > 0 && ss.totalCommission === 0,
+      // Settled commission is 0 here (nothing settled in this fixture); the
+      // rate is the policy's rate for an order placed now (0% until 2027-04-01 IST).
+      cs.totalCommission === 0 && cs.commissionRate === commissionRateNow().rate && cs.orderCount > 0 && ss.totalCommission === 0,
       `commissionSummary=${JSON.stringify(cs)} salesSummary.totalCommission=${ss.totalCommission}`);
 
     // Admin home dashboard: computeEarningsBreakdownByVendor over everything the
@@ -483,10 +489,10 @@ async function main() {
       itemRequests: allItemRequests.docs.map((d) => d.data()),
       legacyReturns: refunded.docs.map((d) => d.data()),
     });
-    record("18 admin dashboard per-vendor figures (computeEarningsBreakdownByVendor) == seller API for A and B, incl. stored delivery 27 / 22, commission 0",
+    record("18 admin dashboard per-vendor figures (computeEarningsBreakdownByVendor) == seller API for A and B, incl. stored delivery 98 / 49, commission 0",
       byVendor[SELLER_A]?.adjustedEarnings === apiA.breakdown.adjustedEarnings &&
       byVendor[SELLER_B]?.adjustedEarnings === apiB.breakdown.adjustedEarnings &&
-      byVendor[SELLER_A]?.sellerDeliveryCharges === 27 && byVendor[SELLER_B]?.sellerDeliveryCharges === 22 &&
+      byVendor[SELLER_A]?.sellerDeliveryCharges === 98 && byVendor[SELLER_B]?.sellerDeliveryCharges === 49 &&
       byVendor[SELLER_A]?.grossSales === apiA.breakdown.grossSales &&
       Object.values(byVendor).every((b: any) => b.commission === 0) && !("" in byVendor),
       JSON.stringify(Object.fromEntries(Object.entries(byVendor).map(([k, v]: any) => [k, v.adjustedEarnings]))));
@@ -503,16 +509,19 @@ async function main() {
     await db.collection("orders").doc(r.orderId).update({ deliveryCost: 99 }); // a later (admin) edit
     const bA = await adminBreakdown(SELLER_A);
     const bB = await adminBreakdown(SELLER_B);
-    record("S1 stored sellerDeliveryCharge is authoritative: changing settings AND the order's deliveryCost afterwards leaves 27 / 22",
-      bA.sellerDeliveryCharges === 27 && bB.sellerDeliveryCharges === 22,
+    record("S1 stored sellerDeliveryCharge is authoritative: changing settings AND the order's deliveryCost afterwards leaves 49 / 49",
+      bA.sellerDeliveryCharges === 49 && bB.sellerDeliveryCharges === 49,
       `A=${bA.sellerDeliveryCharges} B=${bB.sellerDeliveryCharges}`);
 
     // Legacy record (confirmed before the snapshot existed): unchanged recalculation.
     await db.collection("sellerOrders").doc(`${r.orderId}_${SELLER_A}`).update({ sellerDeliveryCharge: (await import("firebase-admin/firestore")).FieldValue.delete() });
     await db.collection("orders").doc(r.orderId).update({ deliveryCost: 49 });
+    const stampedNoSnapshot = await adminBreakdown(SELLER_A);
+    // FIXTURE: a HISTORICAL order predates the seller-charges stamp.
+    await db.collection("orders").doc(r.orderId).update({ sellerChargesPolicy: (await import("firebase-admin/firestore")).FieldValue.delete() });
     const legacy = await adminBreakdown(SELLER_A);
-    record("S2 legacy sellerOrders without a snapshot: previous recalculation from the order (round(49 × 300/550) = 27)",
-      legacy.sellerDeliveryCharges === 27, `A=${legacy.sellerDeliveryCharges}`);
+    record("S2 a record without a snapshot: a stamped order falls back to the fixed ₹49; a HISTORICAL (unstamped) order keeps the previous recalculation from the order (round(49 × 300/550) = 27)",
+      stampedNoSnapshot.sellerDeliveryCharges === 49 && legacy.sellerDeliveryCharges === 27, `stamped=${stampedNoSnapshot.sellerDeliveryCharges} A=${legacy.sellerDeliveryCharges}`);
   }
 
   // ================= Cancellation and paid-state gates (unchanged behaviour) =================
@@ -538,8 +547,8 @@ async function main() {
     await deliverAndPay(r.orderId);
     await db.collection("itemRequests").add({ orderId: r.orderId, vendorId: SELLER_A, type: "return", status: "REFUNDED", item: { unitPrice: 300, qty: 1 } });
     const bA = await adminBreakdown(SELLER_A);
-    record("S4 return of A's item (existing formula): merchandise 300 deducted, delivery share 27 kept -> A payable −27 (existing negative carry)",
-      bA.returnDeductions === 300 && bA.sellerDeliveryCharges === 27 && bA.adjustedEarnings === -27 && bA.commission === 0,
+    record("S4 return of A's item (existing formula): merchandise 300 deducted; the forward ₹49 is kept AND the return pickup costs the seller ₹49 -> A −98 (the existing negative carry)",
+      bA.returnDeductions === 300 && bA.sellerDeliveryCharges === 49 && bA.returnLogisticsCharges === 49 && bA.adjustedEarnings === -98 && bA.commission === 0,
       JSON.stringify(bA));
   }
 

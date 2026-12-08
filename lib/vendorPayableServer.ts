@@ -13,6 +13,7 @@ import {
   type PayableSellerOrder,
   type PayableWithdrawal,
   type VendorPayableBreakdown,
+  PAYABLE_LEGACY_RETURN_STATUSES,
 } from "@/lib/vendorPayable";
 
 export type VendorPayableInputs = {
@@ -37,7 +38,7 @@ export async function loadVendorPayableInputs(
       db.collection("vendor_payouts").where("vendorId", "==", vendorUid).get(),
       db.collection("withdrawals").where("vendorId", "==", vendorUid).get(),
       db.collection("itemRequests").where("vendorId", "==", vendorUid).get(),
-      db.collection("returns").where("status", "==", "Refunded").get(),
+      db.collection("returns").where("status", "in", PAYABLE_LEGACY_RETURN_STATUSES).get(),
       db.collection("sellerOrders").where("vendorId", "==", vendorUid).get(),
     ]);
 
