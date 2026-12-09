@@ -2,6 +2,8 @@
 
 import Link from "next/link";
 import { motion } from "framer-motion";
+import { useEffect, useState } from "react";
+import { DEFAULT_HIDDEN_CATEGORY_IDS, getHiddenCategoryIds } from "@/lib/catalog/categoryVisibility";
 
 // `name` is shown to the user; `categoryName` is the real catalog node
 // name used to resolve products (Men/Women are sub-categories of Fashion
@@ -19,16 +21,40 @@ const categories = [
   { name: "Mobiles", categoryName: "Mobiles", image: "https://cdn-icons-png.flaticon.com/512/545/545245.png", bg: "bg-red-100" },
   { name: "Appliances", categoryName: "Appliances", image: "https://cdn-icons-png.flaticon.com/512/3659/3659898.png", bg: "bg-gray-100" },
   { name: "Books", categoryName: "Books", image: "https://cdn-icons-png.flaticon.com/512/3145/3145765.png", bg: "bg-indigo-100" },
+  { name: "Accessories", categoryName: "Accessories", image: "https://cdn-icons-png.flaticon.com/512/1183/1183672.png", bg: "bg-slate-100" },
+  { name: "Pet Supplies", categoryName: "Pet Supplies", image: "https://cdn-icons-png.flaticon.com/512/616/616408.png", bg: "bg-orange-100" },
+  { name: "Toys", categoryName: "Toys", image: "https://cdn-icons-png.flaticon.com/512/3082/3082060.png", bg: "bg-purple-100" },
   { name: "Sports", categoryName: "Sports", image: "https://cdn-icons-png.flaticon.com/512/857/857455.png", bg: "bg-lime-100" },
   { name: "Health Care", categoryName: "Health Care", image: "https://cdn-icons-png.flaticon.com/512/2966/2966327.png", bg: "bg-teal-100" },
   { name: "Stationery", categoryName: "Stationery", image: "https://cdn-icons-png.flaticon.com/512/3534/3534033.png", bg: "bg-amber-100" },
 ];
 
 export default function CategoryStrip() {
+  const [hiddenIds, setHiddenIds] = useState<string[]>([...DEFAULT_HIDDEN_CATEGORY_IDS]);
+
+  useEffect(() => {
+    let active = true;
+    getHiddenCategoryIds().then((ids) => { if (active) setHiddenIds(ids); }).catch((error) => console.error("Unable to load category visibility", error));
+    return () => { active = false; };
+  }, []);
+
+  const visibleCategories = categories.filter((cat) => {
+    const hidden = new Set(hiddenIds);
+    const rootIds: Record<string, string> = {
+      "Grocery": "GROCERY", "Men": "FASHION", "Women": "FASHION",
+      "Kids Fashion": "KIDS_FASHION", "Beauty": "BEAUTY", "Electronics": "ELECTRONICS",
+      "Furniture": "FURNITURE", "Mobiles": "MOBILES", "Appliances": "APPLIANCES",
+      "Books": "BOOKS", "Sports": "SPORTS", "Health Care": "HEALTH_CARE",
+      "Stationery": "STATIONERY", "Accessories": "ACCESSORIES",
+      "Pet Supplies": "PET_SUPPLIES", "Toys": "TOYS",
+    };
+    return !hidden.has(rootIds[cat.categoryName] || "");
+  });
+
   return (
     <section className="bg-gradient-to-r from-green-50 via-white to-blue-50 border-b border-gray-200">
       <div className="flex items-center justify-center gap-4 py-4 overflow-x-auto scrollbar-hide">
-        {categories.map((cat) => (
+        {visibleCategories.map((cat) => (
           <motion.div
             key={cat.name}
             whileHover={{ y: -4, scale: 1.05 }}
