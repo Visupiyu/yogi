@@ -192,7 +192,16 @@ export default function Home() {
           permanently rendered nothing to every visitor. Re-add once a
           real category (or a proper seasonal-collection tagging
           mechanism) exists to back them, rather than guessing a mapping. */}
-<PromoBanner />
+<PromoBanner
+        badge="MORE TO EXPLORE"
+        title="Discover More on YOMICO"
+        subtitle="Explore accessories, pet supplies, toys and more from independent sellers."
+        image="/yomico-sellers-banner.svg"
+        button1="Explore Products"
+        link1="/search"
+        button2="Browse Stores"
+        link2="/store"
+      />
       <RecommendedProducts />
       <FeaturedProducts />
       <Footer />
