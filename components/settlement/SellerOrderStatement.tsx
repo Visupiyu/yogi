@@ -102,7 +102,7 @@ export default function SellerOrderStatement({ orderId }: { orderId: string }) {
       : []),
     commissionRow(statement, f.commission),
     ...(Number(f.tcs) > 0
-      ? [{ label: "GST TCS (0.5%)", value: `− ${rupees(f.tcs)}`, note: "Tax collected at source on your basic (pre-GST) sale amount, deposited by YOMICO against your GSTIN" }]
+      ? [{ label: "GST TCS (0.5%)", value: `− ${rupees(f.tcs)}`, note: "Tax collected at source on your basic (pre-GST) sale amount, withheld from your earnings for YOMICO to report and deposit against your GSTIN" }]
       : []),
     {
       label: "Seller delivery charge",

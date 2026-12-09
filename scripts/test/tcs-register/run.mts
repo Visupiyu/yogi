@@ -67,7 +67,7 @@ const { POST: createOrderRoute } = await import("../../../app/api/create-order/r
 const { POST: finalizeRoute } = await import("../../../app/api/finalize-online-order/route.ts");
 const { POST: transitionRoute } = await import("../../../app/api/item-request/transition/route.ts");
 const { POST: recordPayoutRoute } = await import("../../../app/api/admin/record-payout/route.ts");
-const { recordTcsRegister, sweepTcsRegister } = await import("../../../lib/commissionSettlementServer.ts");
+const { recordTcsRegister, sweepTcsRegister, loadSellerTcsReconciliation } = await import("../../../lib/commissionSettlementServer.ts");
 const { TCS_REGISTER_COLLECTION: REG, summariseTcsRegister, istPeriod, tcsDepositDueDate } = await import("../../../lib/tax/tcsRegister.ts");
 const { nextScheduledPayoutDate } = await import("../../../lib/payoutEligibility.ts");
 const { itemKeyForOrderIndex, itemRequestId, refundableForOrderIndex } = await import("../../../lib/itemRequests.ts");
@@ -231,10 +231,11 @@ try {
   record("RG1 ONLINE (Razorpay): TCS is ACCOUNTED at confirmation — before delivery, the return window and commission settlement — dated by the month the payment was CAPTURED (IST), not the month it is settled: base ₹2000, CGST ₹5 + SGST ₹5 = ₹10, with the frozen seller GSTIN; nothing before the supply's tax facts exist (not-confirmed); the payout maths are untouched (nothing settled, ₹0 TCS deducted yet)",
     beforeConfirm.reason === "not-confirmed" && c1.status === 200 && r1.length === 1 && coll?.period === istPeriod(new Date(placedAt)) &&
       coll?.collectionEvidence === "online-payment-captured" && coll?.collectedAt?.toDate?.().toISOString() === placedAt &&
-      coll?.status === "recorded" && coll?.basicAmount === 2000 && coll?.amount === 10 && J(coll?.components) === J({ cgst: 5, sgst: 5 }) &&
+      coll?.status === "liability-accrued" && coll?.basis === "liability" && coll?.basicAmount === 2000 && coll?.amount === 10 && J(coll?.components) === J({ cgst: 5, sgst: 5 }) &&
       coll?.sellerGstin === GSTIN_GJ && coll?.paymentMethod === "ONLINE" && led0.length === 0 && p0.tcs === 0,
     J({ before: beforeConfirm.reason, period: coll?.period, placedAt, coll: coll && [coll.basicAmount, coll.amount, coll.components], ledger: led0.length, tcs: p0.tcs }));
 
+  const recon1 = (await loadSellerTcsReconciliation(db, VG)).find((r) => r.orderId === on);
   await Promise.all([recordTcsRegister(db, on), recordTcsRegister(db, on), recordTcsRegister(db, on)]);
   await sweepTcsRegister(db);
   await sweepTcsRegister(db);
@@ -283,6 +284,7 @@ try {
       pBefore.tcs === 0 && pAfter.tcs === 5 && J(heads(await regOf(on))) === J(ledgerHeads(led1, VG)),
     J({ ledger: lg?.tcs, tcs: [pBefore.tcs, pAfter.tcs], reg: heads(await regOf(on)), led: ledgerHeads(led1, VG) }));
 
+  const recon5 = (await loadSellerTcsReconciliation(db, VG)).find((r) => r.orderId === on);
   // =================== Payout: no second deduction ===================
   process.env.YOMICO_TEST_NOW = `${nextScheduledPayoutDate(new Date())}T06:30:00.000Z`;
   const pPay0 = await payable(VG);
@@ -303,6 +305,7 @@ try {
   const led2 = await ledgerOf(on);
   const r7 = await regOf(on);
   const p7 = await payable(VG);
+  const recon7 = (await loadSellerTcsReconciliation(db, VG)).find((r) => r.orderId === on);
   record("RG7 a refund AFTER settlement: the ledger reversal and the register return carry the SAME heads (CGST ₹2.50 + SGST ₹2.50); both now net to ₹0 per head; the seller's TCS is ₹0 — no head is reversed twice",
     r7.filter((r) => r.kind === "return").length === 2 && J(heads(r7)) === J({ cgst: 0, sgst: 0 }) &&
       J(ledgerHeads(led2, VG)) === J({ cgst: 0, sgst: 0 }) && p7.tcs === 0,
@@ -344,11 +347,31 @@ try {
   const gNow = sums.find((s) => s.period === NOW_PERIOD && s.vendorId === VG);
   const pNow = sums.find((s) => s.period === NOW_PERIOD && s.vendorId === VP);
   record("RG10 MONTHLY (GSTR-8) view per seller GSTIN: the month the Pay-on-Delivery customer paid keeps its supply (₹2000, IGST ₹10, due the 10th after); this month carries the later refund and the cancellation as adjustments (Maharashtra seller: supplies ₹1000, returns ₹2000, net −₹1000 FLAGGED negative, IGST −₹5); Gujarat seller nets ₹0; the unapproved seller is listed for review, not counted",
-    istPeriod(paidAt) !== NOW_PERIOD && mPaid?.grossSupplies === 2000 && mPaid?.tcs === 10 && J(mPaid?.components) === J({ igst: 10 }) &&
+    istPeriod(paidAt) !== NOW_PERIOD && mPaid?.grossSupplies === 2000 && mPaid?.tcsLiability === 10 && J(mPaid?.liabilityComponents) === J({ igst: 10 }) &&
       mPaid?.depositDueBy === tcsDepositDueDate(istPeriod(paidAt)) && mPaid?.sellerGstin === GSTIN_MH &&
-      mNow?.grossSupplies === 1000 && mNow?.returns === 2000 && mNow?.netTaxableValue === -1000 && mNow?.negativeNet === true && mNow?.tcs === -5 &&
-      gNow?.netTaxableValue === 0 && gNow?.tcs === 0 && pNow?.tcs === 0 && pNow?.unresolved.length === 1,
-    J({ paid: mPaid && [mPaid.period, mPaid.grossSupplies, mPaid.tcs], now: mNow && [mNow.grossSupplies, mNow.returns, mNow.netTaxableValue, mNow.tcs], g: gNow?.tcs, p: pNow?.unresolved.length }));
+      mNow?.grossSupplies === 1000 && mNow?.returns === 2000 && mNow?.netTaxableValue === -1000 && mNow?.negativeNet === true && mNow?.tcsLiability === -5 &&
+      gNow?.netTaxableValue === 0 && gNow?.tcsLiability === 0 && pNow?.tcsLiability === 0 && pNow?.unresolved.length === 1,
+    J({ paid: mPaid && [mPaid.period, mPaid.grossSupplies, mPaid.tcsLiability], now: mNow && [mNow.grossSupplies, mNow.returns, mNow.netTaxableValue, mNow.tcsLiability], g: gNow?.tcsLiability, p: pNow?.unresolved.length }));
+
+  // =================== Liability vs withheld vs deposited ===================
+  const rcM = await loadSellerTcsReconciliation(db, VM);
+  const rcP = await loadSellerTcsReconciliation(db, VP);
+  const byOrder = (rows: Loose[], id: string) => rows.find((r) => r.orderId === id);
+  const pM = await payable(VM);
+  record("RG11 LIABILITY vs WITHHELD reconcile per order, with every gap visible: online order before settlement -> awaiting-settlement (₹10 owed, ₹0 withheld); after settlement -> matched (₹5/₹5); after the later refund -> matched ₹0; the Pay-on-Delivery order (₹5 net liability, not settled) -> awaiting-settlement and the seller's balance carries ₹0 TCS — never deducted early or twice; the cancelled order -> matched ₹0; the unapproved seller -> unvalued",
+    recon1?.state === "awaiting-settlement" && recon1?.liability === 10 && recon1?.withheld === 0 &&
+      recon5?.state === "matched" && recon5?.liability === 5 && recon5?.withheld === 5 &&
+      recon7?.state === "matched" && recon7?.liability === 0 && recon7?.withheld === 0 &&
+      byOrder(rcM, pod.orderId)?.state === "awaiting-settlement" && byOrder(rcM, pod.orderId)?.liability === 5 && byOrder(rcM, pod.orderId)?.withheld === 0 && pM.tcs === 0 &&
+      byOrder(rcM, can)?.state === "matched" && byOrder(rcM, can)?.liability === 0 &&
+      byOrder(rcP, pend.orderId)?.state === "unvalued",
+    J({ r1: recon1, r5: recon5, r7: recon7, pod: byOrder(rcM, pod.orderId), can: byOrder(rcM, can)?.state, pend: byOrder(rcP, pend.orderId)?.state, pM: pM.tcs }));
+  const everything = await regOf();
+  record("RG12 nothing is mislabelled: no register entry uses the ledger's withheld status \"recorded\" (all valued entries are \"liability-accrued\", basis \"liability\"); every monthly row reports depositStatus \"not-tracked\" and no \"tcs\"/\"deposited\" field; the late Pay-on-Delivery collection is listed for amendment in its month",
+    everything.every((e) => e.status !== "recorded" && e.basis === "liability") && everything.some((e) => e.status === "liability-accrued") &&
+      sums.every((s) => s.depositStatus === "not-tracked" && !("tcs" in s) && !("deposited" in s)) &&
+      (mPaid?.recordedAfterDueDate ?? []).some((x: Loose) => x.orderId === pod.orderId),
+    J({ statuses: [...new Set(everything.map((e) => e.status))], late: mPaid?.recordedAfterDueDate }));
 } catch (error) {
   console.error(error);
   record("harness completed without an exception", false, String((error as Error)?.stack || error));

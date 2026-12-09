@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import { FieldPath, FieldValue, Timestamp, type Firestore, type Transaction } from "firebase-admin/firestore";
 import { computeVendorShare } from "@/lib/vendorEarnings";
-import { istPeriod, tcsCollectionEvent, tcsDepositDueDate, TCS_REGISTER_COLLECTION, type TcsCollectionEvent } from "@/lib/tax/tcsRegister";
+import { istPeriod, reconcileSellerTcs, tcsCollectionEvent, tcsDepositDueDate, TCS_REGISTER_COLLECTION, type TcsCollectionEvent, type TcsRegisterEntry } from "@/lib/tax/tcsRegister";
 import { preGstFactor, readSellerChargesPolicy, TCS_RATE } from "@/lib/sellerCharges";
 import { readTcsClassification, tcsComponentsOn, TCS_CGST_RATE, TCS_IGST_RATE, TCS_SGST_RATE, type TcsComponentAmounts, type TcsComponentRates, type TcsHead, type TcsReviewReason } from "@/lib/tax/tcsClassification";
 import { commissionGstSplit } from "@/lib/commissionPolicy";
@@ -1129,6 +1129,9 @@ export type TcsRegisterResult = {
   unattributedRefunds?: number;
 };
 
+/** The register records a LIABILITY: never the ledger's "recorded" (= withheld from the seller). */
+const liabilityStatus = (s: TcsEntry["status"]) => (s === "recorded" ? "liability-accrued" : s);
+
 const regKey = (key: string) => crypto.createHash("sha256").update(key).digest("hex").slice(0, 16);
 
 export async function recordTcsRegister(db: Firestore, orderId: string, now: Date = new Date()): Promise<TcsRegisterResult> {
@@ -1179,7 +1182,7 @@ export async function recordTcsRegister(db: Firestore, orderId: string, now: Dat
         const t = tcsAtSettlement(order, vendorId, share.vendorEarning)!;
         const period = istPeriod(collection.collectedAt);
         coll = {
-          ...common, ...t, kind: "collection", period,
+          ...common, ...t, status: liabilityStatus(t.status), basis: "liability", kind: "collection", period,
           collectedAt: Timestamp.fromDate(collection.collectedAt), collectionEvidence: collection.evidence,
           // Recorded after that month's GSTR-8 was due: an amendment for the practitioner.
           recordedAfterDueDate: istPeriod(now) > period && now.toISOString().slice(0, 10) > tcsDepositDueDate(period),
@@ -1188,7 +1191,7 @@ export async function recordTcsRegister(db: Firestore, orderId: string, now: Dat
         ids.add(collectionId);
         recorded++;
       }
-      const collRecorded = coll.status === "recorded" && !!coll.components;
+      const collRecorded = (coll.status as string) === "liability-accrued" && !!coll.components;
       const heads = collRecorded ? TCS_HEADS.filter((h) => typeof coll!.components?.[h] === "number") : [];
       const rateOf = (h: TcsHead) => (h === "igst" ? TCS_IGST_RATE : h === "cgst" ? TCS_CGST_RATE : TCS_SGST_RATE);
 
@@ -1256,7 +1259,7 @@ export async function recordTcsRegister(db: Firestore, orderId: string, now: Dat
         const id = `${orderId}__${vendorId}__${regKey(key)}__${done.count}`;
         if (ids.has(id)) continue;
         tx.create(reg.doc(id), {
-          ...common, ...entry, kind, period: nowPeriod, refundKey: key, refundedValue: value,
+          ...common, ...entry, status: liabilityStatus(entry.status), basis: "liability", kind, period: nowPeriod, refundKey: key, refundedValue: value,
           lines: w.lines ?? null, collectionId,
         });
         ids.add(id);
@@ -1305,4 +1308,19 @@ export async function sweepTcsRegister(db: Firestore, now: Date = new Date(), op
     if (page.size < PAGE_SIZE) break;
   }
   return { examined, recorded, failed };
+}
+
+/**
+ * One seller's TCS: register LIABILITY against TCS WITHHELD from them, per
+ * order (lib/tax/tcsRegister reconcileSellerTcs). Server-side, read-only.
+ */
+export async function loadSellerTcsReconciliation(db: Firestore, vendorId: string) {
+  const [regSnap, soSnap] = await Promise.all([
+    db.collection(TCS_REGISTER_COLLECTION).where("vendorId", "==", vendorId).get(),
+    db.collection("sellerOrders").where("vendorId", "==", vendorId).get(),
+  ]);
+  return reconcileSellerTcs(
+    regSnap.docs.map((d) => d.data() as TcsRegisterEntry),
+    soSnap.docs.map((d) => d.data() as never)
+  );
 }

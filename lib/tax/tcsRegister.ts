@@ -22,8 +22,23 @@
 // The register is ACCOUNTING ONLY: lib/vendorPayable never reads it, so it
 // cannot deduct anything from a seller (the seller deduction is unchanged:
 // tcsSettlement on the seller record, written once at commission settlement).
+//
+// THREE DIFFERENT THINGS — never labelled as one another:
+//   LIABILITY  this register: TCS YOMICO owes for the month the payment was
+//              collected (status "liability-accrued"; basis "liability").
+//   WITHHELD   the seller ledger: TCS actually taken from the seller's
+//              earnings (tcsSettlement status "recorded", at settlement,
+//              net of reversals) — lib/vendorPayable netTcs.
+//   DEPOSITED  paid to the Government (GSTR-8 / challan): NOT TRACKED by this
+//              system at all — reports say "not-tracked", never "deposited".
+// reconcileSellerTcs below compares LIABILITY with WITHHELD per order.
+
+import { netTcs, type PayableSellerOrder } from "@/lib/vendorPayable";
 
 import type { TcsComponentAmounts, TcsHead } from "@/lib/tax/tcsClassification";
+
+/** A register entry's status: valued liability, or why it could not be valued. */
+export type TcsLiabilityStatus = "liability-accrued" | "pending-review" | "base-unavailable";
 
 export const TCS_REGISTER_COLLECTION = "tcsRegister";
 
@@ -122,12 +137,13 @@ export type TcsRegisterEntry = {
   orderId: string;
   vendorId: string;
   period: string;
-  status: "recorded" | "pending-review" | "base-unavailable";
+  status: TcsLiabilityStatus;
   basicAmount: number | null;
   amount: number;
   components: TcsComponentAmounts | null;
   sellerGstin?: string;
   reason?: string | null;
+  recordedAfterDueDate?: boolean;
 };
 
 export type TcsMonthlySellerSummary = {
@@ -140,9 +156,13 @@ export type TcsMonthlySellerSummary = {
   returns: number;
   /** grossSupplies − returns — may be NEGATIVE (returns of earlier months' sales). */
   netTaxableValue: number;
-  /** Net TCS per head and in total (collections − returns + reversals). */
-  components: TcsComponentAmounts;
-  tcs: number;
+  /** Net TCS LIABILITY per head and in total (collections − returns + reversals) — NOT what was withheld or deposited. */
+  liabilityComponents: TcsComponentAmounts;
+  tcsLiability: number;
+  /** Deposit with the Government is not recorded anywhere in this system. */
+  depositStatus: "not-tracked";
+  /** Entries for this month recorded AFTER its GSTR-8 due date — need an amendment. */
+  recordedAfterDueDate: { orderId: string; kind: TcsRegisterKind }[];
   negativeNet: boolean;
   /** Entries that could not be valued (pending review / base unavailable): not in the totals. */
   unresolved: { orderId: string; kind: TcsRegisterKind; status: string; reason: string | null; basicAmount: number | null }[];
@@ -151,7 +171,7 @@ export type TcsMonthlySellerSummary = {
 
 /**
  * GSTR-8-style monthly view: per period and seller, net taxable value and net
- * TCS per head. Only "recorded" entries are in the totals; everything else is
+ * TCS LIABILITY per head. Only "liability-accrued" entries are in the totals; everything else is
  * listed as unresolved so nothing is silently dropped or guessed.
  */
 export function summariseTcsRegister(entries: TcsRegisterEntry[], period?: string): TcsMonthlySellerSummary[] {
@@ -162,11 +182,13 @@ export function summariseTcsRegister(entries: TcsRegisterEntry[], period?: strin
     let s = by.get(key);
     if (!s) {
       s = { period: e.period, vendorId: e.vendorId, sellerGstin: "", grossSupplies: 0, returns: 0, netTaxableValue: 0,
-        components: {}, tcs: 0, negativeNet: false, unresolved: [], depositDueBy: tcsDepositDueDate(e.period) };
+        liabilityComponents: {}, tcsLiability: 0, depositStatus: "not-tracked", recordedAfterDueDate: [],
+        negativeNet: false, unresolved: [], depositDueBy: tcsDepositDueDate(e.period) };
       by.set(key, s);
     }
     if (!s.sellerGstin && e.sellerGstin) s.sellerGstin = e.sellerGstin;
-    if (e.status !== "recorded" || e.basicAmount === null) {
+    if (e.recordedAfterDueDate) s.recordedAfterDueDate.push({ orderId: e.orderId, kind: e.kind });
+    if (e.status !== "liability-accrued" || e.basicAmount === null) {
       s.unresolved.push({ orderId: e.orderId, kind: e.kind, status: e.status, reason: e.reason ?? null, basicAmount: e.basicAmount });
       continue;
     }
@@ -175,13 +197,81 @@ export function summariseTcsRegister(entries: TcsRegisterEntry[], period?: strin
     else s.returns = r2(s.returns - sign * e.basicAmount);
     for (const h of TCS_HEADS) {
       const v = e.components?.[h];
-      if (typeof v === "number") s.components[h] = r2((s.components[h] ?? 0) + sign * v);
+      if (typeof v === "number") s.liabilityComponents[h] = r2((s.liabilityComponents[h] ?? 0) + sign * v);
     }
-    s.tcs = r2(s.tcs + sign * e.amount);
+    s.tcsLiability = r2(s.tcsLiability + sign * e.amount);
   }
   for (const s of by.values()) {
     s.netTaxableValue = r2(s.grossSupplies - s.returns);
     s.negativeNet = s.netTaxableValue < 0;
   }
   return [...by.values()].sort((a, b) => (a.period + a.vendorId).localeCompare(b.period + b.vendorId));
+}
+
+export type TcsOrderReconciliation = {
+  orderId: string;
+  vendorId: string;
+  /** Net TCS liability in the register (collections − returns + reversals). */
+  liability: number;
+  /** Net TCS actually withheld from the seller (seller ledger, lib/vendorPayable netTcs). */
+  withheld: number;
+  /** liability − withheld: > 0 = YOMICO owes TCS it has not yet recovered from the seller. */
+  notYetWithheld: number;
+  state:
+    | "matched"
+    | "awaiting-settlement"     // liability recorded; the seller is charged when commission settles
+    | "differs-after-settlement" // settled, but liability ≠ withheld (e.g. mixed-rate rounding) — review
+    | "withheld-without-liability" // charged the seller with no register liability — review
+    | "unvalued";               // pending-review / base-unavailable: nothing valued, nothing withheld
+};
+
+/**
+ * Per order and seller: the TCS LIABILITY in the register against the TCS
+ * WITHHELD from the seller. Never claims anything about deposits. Every gap is
+ * visible: a liability not yet recovered from the seller (YOMICO funds the
+ * deposit until settlement) and any withholding the register cannot explain.
+ */
+export function reconcileSellerTcs(
+  entries: TcsRegisterEntry[],
+  sellerRecords: (PayableSellerOrder & { orderId?: unknown; vendorId?: unknown; commissionSettlement?: unknown })[]
+): TcsOrderReconciliation[] {
+  const key = (o: string, v: string) => `${o}|${v}`;
+  const rows = new Map<string, TcsOrderReconciliation & { valued: boolean; unvalued: boolean; settled: boolean }>();
+  const row = (orderId: string, vendorId: string) => {
+    let r = rows.get(key(orderId, vendorId));
+    if (!r) {
+      r = { orderId, vendorId, liability: 0, withheld: 0, notYetWithheld: 0, state: "matched", valued: false, unvalued: false, settled: false };
+      rows.set(key(orderId, vendorId), r);
+    }
+    return r;
+  };
+  for (const e of entries) {
+    const r = row(e.orderId, e.vendorId);
+    if (e.status !== "liability-accrued") { r.unvalued = true; continue; }
+    r.valued = true;
+    r.liability = r2(r.liability + (e.kind === "return" ? -1 : 1) * e.amount);
+  }
+  for (const so of sellerRecords) {
+    if (typeof so.orderId !== "string" || typeof so.vendorId !== "string") continue;
+    const settled = !!so.commissionSettlement;
+    const withheld = netTcs(so);
+    if (!settled && withheld === 0 && !rows.has(key(so.orderId, so.vendorId))) continue;
+    const r = row(so.orderId, so.vendorId);
+    r.withheld = withheld;
+    r.settled = settled;
+  }
+  const out: TcsOrderReconciliation[] = [];
+  for (const r of rows.values()) {
+    r.notYetWithheld = r2(r.liability - r.withheld);
+    r.state =
+      !r.valued && r.unvalued && r.withheld === 0 ? "unvalued"
+      : Math.abs(r.notYetWithheld) < 0.005 ? "matched"
+      : !r.valued && r.withheld > 0 ? "withheld-without-liability"
+      : !r.settled ? "awaiting-settlement"
+      : "differs-after-settlement";
+    const { valued: _v, unvalued: _u, settled: _s, ...rest } = r;
+    void _v; void _u; void _s;
+    out.push(rest);
+  }
+  return out.sort((a, b) => key(a.orderId, a.vendorId).localeCompare(key(b.orderId, b.vendorId)));
 }
