@@ -42,7 +42,6 @@ export type CatalogProduct = { id: string; data: Record<string, any> };
 export type CatalogScan = { products: CatalogProduct[]; truncated: boolean };
 
 let cached: { at: number; scan: CatalogScan } | null = null;
-let inFlight: Promise<CatalogScan> | null = null;
 
 async function readCatalog(): Promise<CatalogScan> {
   const products: CatalogProduct[] = [];
@@ -75,28 +74,20 @@ async function readCatalog(): Promise<CatalogScan> {
   return { products, truncated };
 }
 
-/** All customer-visible products (cached ~2 min, shared between callers). */
-export function getVisibleCatalog(): Promise<CatalogScan> {
+/** All customer-visible products. Raw catalog scan is cached; visibility is re-read each call. */
+export async function getVisibleCatalog(): Promise<CatalogScan> {
   const hiddenIds = await getHiddenCategoryIds();
-  const scan = cached && Date.now() - cached.at < CACHE_MS
-    ? cached.scan
-    : await readCatalog();
-  if (!cached || Date.now() - cached.at >= CACHE_MS) cached = { at: Date.now(), scan };
+  let scan: CatalogScan;
+  if (cached && Date.now() - cached.at < CACHE_MS) {
+    scan = cached.scan;
+  } else {
+    scan = await readCatalog();
+    cached = { at: Date.now(), scan };
+  }
+
   const visibleProducts = scan.products.filter(({ data }) => {
     const categoryId = typeof data.categoryId === "string" ? data.categoryId : "";
     return !hiddenIds.includes(categoryId);
   });
   return { products: visibleProducts, truncated: scan.truncated };
-
-  /*
-  inFlight = readCatalog()
-    .then((scan) => {
-      cached = { at: Date.now(), scan };
-      return scan;
-    })
-    .finally(() => {
-      inFlight = null;
-    });
-  return inFlight;
-  */
 }
