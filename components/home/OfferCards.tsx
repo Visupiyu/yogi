@@ -16,7 +16,7 @@ const offers = [
     subtitle: "Discover everyday pet essentials and playtime favourites",
     badge: "EXPLORE MORE",
     image: "/yomico-sellers-banner.svg",
-    link: "/category/Pet%20Supplies",
+    link: "/category/Pet Supplies",
   },
 ];
 
