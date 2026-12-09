@@ -1,6 +1,6 @@
 import { doc, getDoc } from "firebase/firestore";
 import type { CatalogNode } from "@/lib/catalog/catalogTree";
-import { findNodeById } from "@/lib/catalog/categoryUtils";
+import { findNodeById, findNodeByName } from "@/lib/catalog/categoryUtils";
 import { db } from "@/lib/firebase";
 
 /**
@@ -50,4 +50,40 @@ export function getRootCategoryId(node: CatalogNode | undefined): string {
     current = parent;
   }
   return current?.id || "";
+}
+
+/**
+ * Resolve a product's category to the top-level category that owns its
+ * storefront visibility. Supports current category IDs and legacy category
+ * display names. Category IDs are preferred because names can be ambiguous.
+ */
+export function getProductRootCategoryId(product: {
+  categoryId?: unknown;
+  category?: unknown;
+}): string {
+  const rawId = typeof product.categoryId === "string" ? product.categoryId.trim() : "";
+  const rawName = typeof product.category === "string" ? product.category.trim() : "";
+
+  const byId = rawId ? findNodeById(rawId) : undefined;
+  if (byId) return getRootCategoryId(byId);
+
+  // Some historical IDs are not present in today's tree but retain the
+  // top-level ID as a stable prefix (for example MOBILES_ANDROID).
+  const candidateId = rawId || rawName;
+  const normalizedId = candidateId.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "");
+  const knownRootIds = new Set(DEFAULT_HIDDEN_CATEGORY_IDS);
+  for (const id of knownRootIds) {
+    if (normalizedId === id || normalizedId.startsWith(`${id}_`)) return id;
+  }
+
+  const byName = rawId ? undefined : (rawName ? findNodeByName(rawName) : undefined);
+  return byName ? getRootCategoryId(byName) : "";
+}
+
+export function isProductInHiddenCategory(
+  product: { categoryId?: unknown; category?: unknown },
+  hiddenCategoryIds: readonly string[]
+): boolean {
+  const rootId = getProductRootCategoryId(product);
+  return rootId !== "" && hiddenCategoryIds.includes(rootId);
 }
