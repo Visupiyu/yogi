@@ -115,14 +115,9 @@ export default function Home() {
       {/* Evergreen YOMICO marketplace banner — not tied to a festival or
           temporary promotion, so it remains suitable after seasonal campaigns. */}
       <PromoBanner
-        badge="ONE MARKETPLACE, MANY SELLERS"
-        title="Discover Independent Sellers"
-        subtitle="Browse stores from sellers on YOMICO and shop across categories in one place."
-        image="/banners/fashion.jpg"
-        button1="Browse Stores"
-        link1="/store"
-        button2="Shop All Products"
-        link2="/search"
+        image="/YOMICO Everyday Essentials Banner.png"
+        alt="YOMICO Everyday Essentials"
+        link="/search"
       />
 
       {/* Coded (no image asset) customer-facing trust/launch banner —
@@ -193,14 +188,9 @@ export default function Home() {
           real category (or a proper seasonal-collection tagging
           mechanism) exists to back them, rather than guessing a mapping. */}
 <PromoBanner
-        badge="MORE TO EXPLORE"
-        title="Discover More on YOMICO"
-        subtitle="Explore accessories, pet supplies, toys and more from independent sellers."
-        image="/banners/grocery.jpg"
-        button1="Explore Products"
-        link1="/search"
-        button2="Browse Stores"
-        link2="/store"
+        image="/YOMICO Everyday Essentials Banner.png"
+        alt="Explore everyday essentials on YOMICO"
+        link="/search"
       />
       <RecommendedProducts />
       <FeaturedProducts />
