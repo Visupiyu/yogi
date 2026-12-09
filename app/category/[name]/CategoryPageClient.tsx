@@ -164,6 +164,17 @@ export default function CategoryPage() {
     );
   }
 
+  if (categoryHidden) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-gray-100 px-4 text-center">
+        <div className="max-w-lg rounded-2xl bg-white p-8 shadow">
+          <h1 className="text-2xl font-bold text-gray-900">Category currently unavailable</h1>
+          <p className="mt-2 text-gray-600">This category is temporarily not displayed on YOMICO.</p>
+        </div>
+      </div>
+    );
+  }
+
   if (error) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center gap-4 px-4 text-center">
