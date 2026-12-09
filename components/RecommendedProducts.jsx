@@ -15,7 +15,7 @@ import { db } from "@/lib/firebase";
 import { findNodeByName, isTopLevelCategory } from "@/lib/catalog";
 import { toLegacyProduct } from "@/lib/products/legacyDisplay";
 import { isProductVisible } from "@/lib/products/visibility";
-import { getHiddenCategoryIds } from "@/lib/catalog/categoryVisibility";
+import { getHiddenCategoryIds, isProductInHiddenCategory } from "@/lib/catalog/categoryVisibility";
 import ProductImage from "@/components/ProductImage";
 
 const collections = [
@@ -62,7 +62,7 @@ async function getCategoryProducts(category) {
   const snapshot = await getDocs(q);
 
   return snapshot.docs
-    .filter((doc) => isProductVisible(doc.data()) && !hiddenCategoryIds.includes(String(doc.data().categoryId || "")))
+    .filter((doc) => isProductVisible(doc.data()) && !isProductInHiddenCategory(doc.data(), hiddenCategoryIds))
     .slice(0, 4)
     .map((doc) => toLegacyProduct(doc.id, doc.data()));
 
