@@ -7,7 +7,7 @@ import { db } from "@/lib/firebase";
 import ProductCard from "@/components/ProductCard";
 import { findNodeByName, isTopLevelCategory } from "@/lib/catalog/categoryUtils";
 import { toLegacyProduct, isStorefrontVisible } from "@/lib/products/legacyDisplay";
-import { DEFAULT_HIDDEN_CATEGORY_IDS, getHiddenCategoryIds } from "@/lib/catalog/categoryVisibility";
+import { getHiddenCategoryIds, getRootCategoryId } from "@/lib/catalog/categoryVisibility";
 
 type Product = {
   id: string;
@@ -47,7 +47,7 @@ export default function CategoryPage() {
         // and sub-categories (Men, Women).
         const matchedNode = findNodeByName(name);
         const hiddenIds = await getHiddenCategoryIds();
-        const isHidden = matchedNode ? hiddenIds.includes(matchedNode.id) : false;
+        const isHidden = matchedNode ? hiddenIds.includes(getRootCategoryId(matchedNode)) : false;
         setCategoryHidden(isHidden);
         const items: Product[] = [];
 
