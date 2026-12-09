@@ -42,6 +42,7 @@ export type CatalogProduct = { id: string; data: Record<string, any> };
 export type CatalogScan = { products: CatalogProduct[]; truncated: boolean };
 
 let cached: { at: number; scan: CatalogScan } | null = null;
+let inFlight: Promise<CatalogScan> | null = null;
 
 async function readCatalog(): Promise<CatalogScan> {
   const products: CatalogProduct[] = [];
@@ -78,11 +79,21 @@ async function readCatalog(): Promise<CatalogScan> {
 export async function getVisibleCatalog(): Promise<CatalogScan> {
   const hiddenIds = await getHiddenCategoryIds();
   let scan: CatalogScan;
+
   if (cached && Date.now() - cached.at < CACHE_MS) {
     scan = cached.scan;
   } else {
-    scan = await readCatalog();
-    cached = { at: Date.now(), scan };
+    if (!inFlight) {
+      inFlight = readCatalog()
+        .then((result) => {
+          cached = { at: Date.now(), scan: result };
+          return result;
+        })
+        .finally(() => {
+          inFlight = null;
+        });
+    }
+    scan = await inFlight;
   }
 
   const visibleProducts = scan.products.filter(({ data }) => {
