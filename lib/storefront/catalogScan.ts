@@ -32,6 +32,7 @@ import {
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { isStorefrontVisible } from "@/lib/products/legacyDisplay";
+import { getHiddenCategoryIds } from "@/lib/catalog/categoryVisibility";
 
 export const CATALOG_PAGE_SIZE = 300;
 export const CATALOG_MAX_PRODUCTS = 10000;
@@ -76,9 +77,18 @@ async function readCatalog(): Promise<CatalogScan> {
 
 /** All customer-visible products (cached ~2 min, shared between callers). */
 export function getVisibleCatalog(): Promise<CatalogScan> {
-  if (cached && Date.now() - cached.at < CACHE_MS) return Promise.resolve(cached.scan);
-  if (inFlight) return inFlight;
+  const hiddenIds = await getHiddenCategoryIds();
+  const scan = cached && Date.now() - cached.at < CACHE_MS
+    ? cached.scan
+    : await readCatalog();
+  if (!cached || Date.now() - cached.at >= CACHE_MS) cached = { at: Date.now(), scan };
+  const visibleProducts = scan.products.filter(({ data }) => {
+    const categoryId = typeof data.categoryId === "string" ? data.categoryId : "";
+    return !hiddenIds.includes(categoryId);
+  });
+  return { products: visibleProducts, truncated: scan.truncated };
 
+  /*
   inFlight = readCatalog()
     .then((scan) => {
       cached = { at: Date.now(), scan };
@@ -88,4 +98,5 @@ export function getVisibleCatalog(): Promise<CatalogScan> {
       inFlight = null;
     });
   return inFlight;
+  */
 }
