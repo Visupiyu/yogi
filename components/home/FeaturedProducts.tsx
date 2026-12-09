@@ -106,7 +106,7 @@ export default function FeaturedProducts() {
       const ranked = fallbackSnapshot.docs
         .filter((doc) => {
           const data = doc.data();
-          return isProductVisible(data) && Number(data.stock || 0) > 0;
+          return isProductVisible(data) && belongsToVisibleCategory(data) && Number(data.stock || 0) > 0;
         })
         .map((doc) => {
           const data = doc.data();
