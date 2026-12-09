@@ -32,6 +32,7 @@ import {
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { isStorefrontVisible } from "@/lib/products/legacyDisplay";
+import { getHiddenCategoryIds, isProductInHiddenCategory } from "@/lib/catalog/categoryVisibility";
 
 export const CATALOG_PAGE_SIZE = 300;
 export const CATALOG_MAX_PRODUCTS = 10000;
@@ -74,18 +75,29 @@ async function readCatalog(): Promise<CatalogScan> {
   return { products, truncated };
 }
 
-/** All customer-visible products (cached ~2 min, shared between callers). */
-export function getVisibleCatalog(): Promise<CatalogScan> {
-  if (cached && Date.now() - cached.at < CACHE_MS) return Promise.resolve(cached.scan);
-  if (inFlight) return inFlight;
+/** All customer-visible products. Raw catalog scan is cached; visibility is re-read each call. */
+export async function getVisibleCatalog(): Promise<CatalogScan> {
+  const hiddenIds = await getHiddenCategoryIds();
+  let scan: CatalogScan;
 
-  inFlight = readCatalog()
-    .then((scan) => {
-      cached = { at: Date.now(), scan };
-      return scan;
-    })
-    .finally(() => {
-      inFlight = null;
-    });
-  return inFlight;
+  if (cached && Date.now() - cached.at < CACHE_MS) {
+    scan = cached.scan;
+  } else {
+    if (!inFlight) {
+      inFlight = readCatalog()
+        .then((result) => {
+          cached = { at: Date.now(), scan: result };
+          return result;
+        })
+        .finally(() => {
+          inFlight = null;
+        });
+    }
+    scan = await inFlight;
+  }
+
+  const visibleProducts = scan.products.filter(({ data }) => {
+    return !isProductInHiddenCategory(data, hiddenIds);
+  });
+  return { products: visibleProducts, truncated: scan.truncated };
 }

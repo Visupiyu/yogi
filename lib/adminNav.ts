@@ -36,6 +36,7 @@ export const ADMIN_NAV: readonly AdminNavItem[] = [
   { href: "/admin/support", label: "Support", icon: "🎫" },
   { href: "/admin/reviews", label: "Reviews", icon: "⭐" },
   { href: "/admin/settings", label: "Settings", icon: "⚙️" },
+  { href: "/admin/categories", label: "Categories", icon: "🗂️" },
 ];
 
 /** `pathname` is `href` itself or a page below it ("/admin/delivery/x"), never a sibling ("/admin/delivery-companies"). */

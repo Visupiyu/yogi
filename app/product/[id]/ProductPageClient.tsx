@@ -25,6 +25,7 @@ import {
   legacySizeColor,
 } from "@/lib/products/variantSelection";
 import { findNodeById } from "@/lib/catalog/categoryUtils";
+import { getHiddenCategoryIds, isProductInHiddenCategory } from "@/lib/catalog/categoryVisibility";
 import { specificationFieldsFor, specificationLabel } from "@/lib/catalog/specificationLabels";
 import { customerLoginUrl } from "@/lib/authRedirect";
 import { PRE_ORDER_DELIVERY_TEXT } from "@/lib/deliveryEstimate";
@@ -186,7 +187,7 @@ const [quantity, setQuantity] = useState(1);
 
           // Pending review, rejected or blocked: not a customer product. No
           // product view, no view count, no recently-viewed entry.
-          if (!isProductVisible(productData)) {
+          if (!isProductVisible(productData) || isProductInHiddenCategory(productData, await getHiddenCategoryIds())) {
             setUnavailable(true);
             return;
           }

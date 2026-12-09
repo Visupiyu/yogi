@@ -1,33 +1,23 @@
 "use client";
 
-import Link from "next/link";
 import Image from "next/image";
-import { motion } from "framer-motion";
+import Link from "next/link";
 
 export default function HeroSlider() {
   return (
-    <div className="relative w-full aspect-[3/1] min-h-[220px] max-h-[420px] overflow-hidden rounded-2xl bg-[#fff8e9]">
+    <Link
+      href="/search"
+      aria-label="Explore the YOMICO Fall Fashion Sale"
+      className="relative block w-full aspect-[16/5] min-h-[150px] max-h-[420px] overflow-hidden rounded-2xl bg-[#f5f3ef] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-orange-500"
+    >
       <Image
-        src="/gujarati-new-year-2083.png"
-        alt="Nutan Varshabhinandan 2083 – YOMICO"
+        src="/YOMICO Fall Fashion Sale Banner.png"
+        alt="YOMICO Fall Fashion Sale"
         fill
         priority
-        sizes="100vw"
-        className="object-cover object-center"
+        sizes="(max-width: 768px) 100vw, 1280px"
+        className="object-contain"
       />
-
-      <motion.div
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        transition={{ duration: 0.5 }}
-        className="absolute inset-0 z-10 pointer-events-none"
-      >
-        <Link
-          href="/store"
-          aria-label="Shop Now"
-          className="absolute left-[56%] top-[68%] h-[15%] w-[19%] pointer-events-auto rounded-full"
-        />
-      </motion.div>
-    </div>
+    </Link>
   );
 }

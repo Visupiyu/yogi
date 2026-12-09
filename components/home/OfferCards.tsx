@@ -1,61 +1,51 @@
 "use client";
 
+import Image from "next/image";
 import Link from "next/link";
-import { PRODUCT_IMAGE_PLACEHOLDER } from "@/lib/productImage";
 
 const offers = [
   {
-    title: "Latest Smartphones",
-    subtitle: "Up to 40% OFF",
-    badge: "🔥 HOT DEAL",
-    image: "/offers/mobiles.jpg",
-    link: "/category/Mobiles",
+    title: "Accessories",
+    subtitle: "Mobile, computer and camera accessories and parts",
+    badge: "NEW CATEGORY",
+    image: "/categories/accessories.jpg",
+    link: "/category/Accessories",
   },
   {
-    title: "Smart Home Appliances",
-    subtitle: "Modern Living Starts Here",
-    badge: "⚡ LIMITED OFFER",
-    image: "/offers/appliances.jpg",
-    link: "/category/Appliances",
+    title: "Pet Supplies & Toys",
+    subtitle: "Discover everyday pet essentials and playtime favourites",
+    badge: "EXPLORE MORE",
+    image: "/categories/pet-supplies.jpg",
+    link: "/category/Pet Supplies",
   },
 ];
 
 export default function OfferCards() {
   return (
-   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
       {offers.map((offer) => (
         <Link
           key={offer.title}
-          href={`/category/${encodeURIComponent(
-            offer.link.replace("/category/", "")
-          )}`}
-          className="block"
+          href={offer.link}
+          className="group relative block h-[170px] overflow-hidden rounded-3xl shadow-lg transition-all duration-300 hover:shadow-2xl"
         >
-          <div className="relative overflow-hidden rounded-3xl h-[170px] shadow-xl hover:shadow-2xl group transition-all duration-300">
-            <img
-              src={offer.image}
-              alt={offer.title}
-              onError={(e) => {
-                e.currentTarget.src = PRODUCT_IMAGE_PLACEHOLDER;
-              }}
-              className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition duration-500"
-            />
-            {/* darker gradient so white text is readable */}
-            <div className="absolute inset-0 bg-gradient-to-r from-black/80 via-black/45 to-transparent" />
-
-            <div className="relative z-10 h-full flex flex-col justify-center p-4 text-white">
-             <span className="inline-block bg-yellow-400 text-black px-3 py-1 rounded-full text-xs font-bold mb-3 w-fit">
-  {offer.badge}
-</span>
-              <h2 className="text-2xl font-bold mb-1">{offer.title}</h2>
-              <p className="text-sm font-semibold mb-3">{offer.subtitle}</p>
-              <span className="bg-gradient-to-r from-green-600 to-blue-600 hover:from-green-500 hover:to-blue-500 text-white px-5 py-3 rounded-xl font-semibold w-fit shadow-lg transition">
-  Shop Now →
-</span>
-<div className="absolute top-4 right-4 bg-red-600 text-white px-3 py-1 rounded-full text-xs font-bold shadow-lg">
-  SAVE BIG
-</div>
-            </div>
+          <Image
+            src={offer.image}
+            alt={offer.title}
+            fill
+            sizes="(max-width: 768px) 100vw, 50vw"
+            className="object-cover transition duration-500 group-hover:scale-105"
+          />
+          <div className="absolute inset-0 bg-gradient-to-r from-black/80 via-black/45 to-transparent" />
+          <div className="relative z-10 flex h-full flex-col justify-center p-4 text-white">
+            <span className="mb-3 inline-block w-fit rounded-full bg-yellow-400 px-3 py-1 text-xs font-bold text-black">
+              {offer.badge}
+            </span>
+            <h2 className="mb-1 text-2xl font-bold">{offer.title}</h2>
+            <p className="mb-3 text-sm font-semibold">{offer.subtitle}</p>
+            <span className="w-fit rounded-xl bg-gradient-to-r from-green-600 to-blue-600 px-5 py-3 font-semibold text-white shadow-lg transition group-hover:from-green-500 group-hover:to-blue-500">
+              Shop Now →
+            </span>
           </div>
         </Link>
       ))}
