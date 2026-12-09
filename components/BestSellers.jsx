@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { collection, getDocs, query, orderBy, limit } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { isProductVisible } from "@/lib/products/visibility";
+import { getHiddenCategoryIds } from "@/lib/catalog/categoryVisibility";
 import ProductCard from "./ProductCard";
 import { motion } from "framer-motion";
 
@@ -22,9 +23,10 @@ async function fetchBestSellers() {
     limit(BEST_SELLERS_LIMIT * 4)
   );
   const snapshot = await getDocs(q);
+  const hiddenCategoryIds = await getHiddenCategoryIds();
 
   return snapshot.docs
-    .filter((doc) => isProductVisible(doc.data()))
+    .filter((doc) => isProductVisible(doc.data()) && !hiddenCategoryIds.includes(String(doc.data().categoryId || "")))
     .slice(0, BEST_SELLERS_LIMIT)
     .map((doc) => ({
       ...doc.data(),
