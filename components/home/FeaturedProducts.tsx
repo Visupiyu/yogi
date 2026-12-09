@@ -13,7 +13,7 @@ import {
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { isProductVisible } from "@/lib/products/visibility";
-import { getHiddenCategoryIds } from "@/lib/catalog/categoryVisibility";
+import { getHiddenCategoryIds, isProductInHiddenCategory } from "@/lib/catalog/categoryVisibility";
 
 type Product = {
   id: string;
@@ -65,7 +65,7 @@ export default function FeaturedProducts() {
     try {
       const hiddenCategoryIds = await getHiddenCategoryIds();
       const belongsToVisibleCategory = (data: Record<string, any>) =>
-        !hiddenCategoryIds.includes(typeof data.categoryId === "string" ? data.categoryId : "");
+        !isProductInHiddenCategory(data, hiddenCategoryIds);
 
       // Admin-curated Featured products always take priority — set via
       // the real ★ Featured toggle in app/admin/products, untouched here.
