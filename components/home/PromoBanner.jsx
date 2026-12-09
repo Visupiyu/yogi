@@ -3,17 +3,6 @@
 import Link from "next/link";
 import Image from "next/image";
 
-type PromoBannerProps = {
-  badge?: string;
-  title?: string;
-  subtitle?: string;
-  image?: string;
-  button1?: string;
-  button2?: string;
-  link1?: string;
-  link2?: string;
-};
-
 export default function PromoBanner({
   badge = "YOMICO MARKETPLACE",
   title = "Discover more. Shop everything in one place.",
@@ -23,7 +12,7 @@ export default function PromoBanner({
   button2 = "Browse Stores",
   link1 = "/store",
   link2 = "/store",
-}: PromoBannerProps) {
+}) {
   return (
     <section className="mx-auto max-w-7xl px-3 py-5 sm:px-4 sm:py-7">
       <div className="relative isolate min-h-[270px] overflow-hidden rounded-2xl bg-[#14213d] shadow-lg sm:min-h-[300px] lg:min-h-[340px]">
