@@ -1,4 +1,6 @@
 import { doc, getDoc } from "firebase/firestore";
+import type { CatalogNode } from "@/lib/catalog/catalogTree";
+import { findNodeById } from "@/lib/catalog/categoryUtils";
 import { db } from "@/lib/firebase";
 
 /**
@@ -37,4 +39,15 @@ export function isCategoryVisible(
   hiddenCategoryIds: readonly string[]
 ): boolean {
   return !hiddenCategoryIds.includes(categoryId);
+}
+
+/** Resolve any nested category to its top-level visibility owner. */
+export function getRootCategoryId(node: CatalogNode | undefined): string {
+  let current = node;
+  while (current?.parentId) {
+    const parent = findNodeById(current.parentId);
+    if (!parent) break;
+    current = parent;
+  }
+  return current?.id || "";
 }
