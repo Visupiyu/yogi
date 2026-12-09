@@ -179,11 +179,13 @@ export default function Home() {
       )}
 
       <TrendingProducts />
-      <CollectionStrip
-  title="⚡ Electronics Collection"
-  category="Electronics"
-  viewAll="/category/Electronics"
-/>
+      {!hiddenCategoryIds.includes("ELECTRONICS") ? (
+        <CollectionStrip
+          title="⚡ Electronics Collection"
+          category="Electronics"
+          viewAll="/category/Electronics"
+        />
+      ) : null}
       <BestSellers />
       {/* "Gifts" and "Home Essentials" CollectionStrips removed — neither
           is a real category in lib/catalog/catalogTree.ts, so both
