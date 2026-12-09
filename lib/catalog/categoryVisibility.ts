@@ -67,16 +67,20 @@ export function getProductRootCategoryId(product: {
   const byId = rawId ? findNodeById(rawId) : undefined;
   if (byId) return getRootCategoryId(byId);
 
-  // Some historical IDs are not present in today's tree but retain the
-  // top-level ID as a stable prefix (for example MOBILES_ANDROID).
-  const candidateId = rawId || rawName;
-  const normalizedId = candidateId.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "");
-  const knownRootIds = new Set(DEFAULT_HIDDEN_CATEGORY_IDS);
-  for (const id of knownRootIds) {
-    if (normalizedId === id || normalizedId.startsWith(`${id}_`)) return id;
+  const knownRootIds = new Set<string>(DEFAULT_HIDDEN_CATEGORY_IDS);
+  for (const candidate of [rawId, rawName]) {
+    if (!candidate) continue;
+    const normalized = candidate.toUpperCase()
+      .replace(/[^A-Z0-9]+/g, "_")
+      .replace(/^_|_$/g, "");
+    for (const id of knownRootIds) {
+      if (normalized === id || normalized.startsWith(`${id}_`)) return id;
+    }
   }
 
-  const byName = rawId ? undefined : (rawName ? findNodeByName(rawName) : undefined);
+  // Prefer the categoryId when it resolves; otherwise allow the legacy
+  // category display name to identify a top-level or nested catalog node.
+  const byName = rawName ? findNodeByName(rawName) : undefined;
   return byName ? getRootCategoryId(byName) : "";
 }
 
