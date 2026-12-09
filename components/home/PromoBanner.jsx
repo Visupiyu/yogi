@@ -2,204 +2,65 @@
 
 import Link from "next/link";
 import Image from "next/image";
-import { motion } from "framer-motion";
+
+type PromoBannerProps = {
+  badge?: string;
+  title?: string;
+  subtitle?: string;
+  image?: string;
+  button1?: string;
+  button2?: string;
+  link1?: string;
+  link2?: string;
+};
 
 export default function PromoBanner({
-
-  // Generic wording only: there is no sale start/end or promotion logic
-  // behind this banner, so it must not promise a % off or a time limit.
-  badge = "⚡ ELECTRONICS",
-
-  title = "Electronics Deals",
-
-  subtitle =
-    "Shop great deals on smartphones, laptops, accessories & more.",
-
-  image = "/banners/electronics-banner.png",
-
+  badge = "YOMICO MARKETPLACE",
+  title = "Discover more. Shop everything in one place.",
+  subtitle = "Explore products from independent sellers across the categories you love.",
+  image = "/banners/fashion.jpg",
   button1 = "Shop Collection",
-
-  button2 = "View Offers",
-
-  link1 = "/category/Electronics",
-
-  // No dedicated offers/deals page exists anywhere in the app — /offers
-  // 404'd. /store is the same general "browse everything" destination
-  // already used for "View All" elsewhere on the homepage.
+  button2 = "Browse Stores",
+  link1 = "/store",
   link2 = "/store",
-
-}) {
-
+}: PromoBannerProps) {
   return (
-    <section className="max-w-7xl mx-auto px-4 py-8">
-
-  <div
-    className="
-    relative
-    overflow-hidden
-    rounded-3xl
-    bg-gradient-to-r
-    from-blue-900
-    via-blue-700
-    to-orange-500
-    shadow-2xl
-    "
-  >
-
-    {/* Background Pattern */}
-
-    <div className="absolute inset-0 opacity-10">
-
-      <div className="w-full h-full bg-[radial-gradient(circle_at_top_right,white_2px,transparent_2px)] bg-[length:28px_28px]" />
-
-    </div>
-
-    <div
-      
- className="
-relative
-grid
-grid-cols-1
-lg:grid-cols-2
-items-center
-px-8
-py-8
-lg:px-12
-lg:py-10
-"
->
-
-      {/* LEFT */}
-<div className="max-w-xl">
-      <div>
-
-        <span
-          className="
-          inline-block
-          bg-yellow-400
-          text-black
-          px-4
-          py-2
-          rounded-full
-          text-sm
-          font-bold
-          shadow-lg
-          "
-        >
-          {badge}
-        </span>
-
-        <h2
-          className="
-          mt-5
-          text-4xl md:text-5xl xl:text-6xl
-          font-extrabold
-          text-white
-          leading-tight
-          "
-        >
-          {title}
-        </h2>
-
-        <p
-          className="
-          mt-5
-          text-white/90
-          text-lg
-          max-w-xl
-          "
-        >
-          {subtitle}
-        </p>
-
-        <div className="mt-8 flex flex-wrap gap-4">
-
-          <Link
-            href={link1}
-            className="
-            px-7
-            py-3
-            rounded-2xl
-            bg-white
-            text-blue-700
-            font-bold
-            hover:scale-105
-            transition
-            "
-          >
-            {button1}
-          </Link>
-
-          <Link
-            href={link2}
-            className="
-            px-7
-            py-3
-            rounded-2xl
-            border-2
-            border-white
-            text-white
-            font-bold
-            hover:bg-white
-            hover:text-blue-700
-            transition
-            "
-          >
-            {button2}
-          </Link>
-
+    <section className="mx-auto max-w-7xl px-3 py-5 sm:px-4 sm:py-7">
+      <div className="relative isolate min-h-[270px] overflow-hidden rounded-2xl bg-[#14213d] shadow-lg sm:min-h-[300px] lg:min-h-[340px]">
+        <Image
+          src={image}
+          alt=""
+          fill
+          sizes="(max-width: 768px) 100vw, 1280px"
+          className="object-cover object-center"
+        />
+        <div className="absolute inset-0 bg-gradient-to-r from-[#101b36]/95 via-[#101b36]/75 to-[#101b36]/15" />
+        <div className="relative z-10 flex min-h-[270px] max-w-2xl flex-col justify-center px-6 py-8 text-white sm:min-h-[300px] sm:px-10 lg:min-h-[340px] lg:px-14">
+          <span className="w-fit rounded-full border border-white/35 bg-white/10 px-3 py-1 text-[10px] font-bold uppercase tracking-[0.18em] text-orange-200 backdrop-blur-sm sm:text-xs">
+            {badge}
+          </span>
+          <h2 className="mt-4 max-w-xl text-2xl font-extrabold leading-tight sm:text-3xl lg:text-5xl">
+            {title}
+          </h2>
+          <p className="mt-3 max-w-lg text-sm leading-relaxed text-white/90 sm:text-base">
+            {subtitle}
+          </p>
+          <div className="mt-6 flex flex-wrap gap-3">
+            <Link
+              href={link1}
+              className="rounded-full bg-[#f97316] px-5 py-3 text-sm font-bold text-white shadow-md transition hover:bg-[#ea580c]"
+            >
+              {button1}
+            </Link>
+            <Link
+              href={link2}
+              className="rounded-full border border-white/80 bg-white/10 px-5 py-3 text-sm font-bold text-white backdrop-blur-sm transition hover:bg-white hover:text-[#14213d]"
+            >
+              {button2}
+            </Link>
+          </div>
         </div>
-
       </div>
-      <div className="mt-8 flex flex-wrap gap-5 text-white text-sm font-medium">
-
-  </div>
-</div>
-
-      {/* RIGHT */}
-
-<div className="relative flex justify-center items-center">
-
-  {/* Glow */}
-
-  <div
-    className="
-    absolute
-    w-72
-    h-72
-    rounded-full
-    bg-white/20
-    blur-3xl
-    "
-  />
-
-  <motion.div
-    animate={{ y: [0, -10, 0] }}
-    transition={{
-      repeat: Infinity,
-      duration: 3,
-    }}
-    className="relative w-full h-[280px] lg:h-[320px]"
-  >
-
-    <Image
-      src={image}
-      alt={title}
-      fill
-      sizes="(max-width:1024px) 100vw, 50vw"
-      className="object-contain object-center"
-      priority
-    />
-
-  </motion.div>
-
-</div>
-
-    </div>
-
-  </div>
-
-</section>
-
+    </section>
   );
 }
