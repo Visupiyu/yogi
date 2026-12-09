@@ -32,7 +32,7 @@ import {
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { isStorefrontVisible } from "@/lib/products/legacyDisplay";
-import { getHiddenCategoryIds } from "@/lib/catalog/categoryVisibility";
+import { getHiddenCategoryIds, isProductInHiddenCategory } from "@/lib/catalog/categoryVisibility";
 
 export const CATALOG_PAGE_SIZE = 300;
 export const CATALOG_MAX_PRODUCTS = 10000;
@@ -97,8 +97,7 @@ export async function getVisibleCatalog(): Promise<CatalogScan> {
   }
 
   const visibleProducts = scan.products.filter(({ data }) => {
-    const categoryId = typeof data.categoryId === "string" ? data.categoryId : "";
-    return !hiddenIds.includes(categoryId);
+    return !isProductInHiddenCategory(data, hiddenIds);
   });
   return { products: visibleProducts, truncated: scan.truncated };
 }
