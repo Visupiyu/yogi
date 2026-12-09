@@ -3,6 +3,8 @@ import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { isProductVisible } from "@/lib/products/visibility";
+import { catalogTree } from "@/lib/catalog/catalogTree";
+import { findNodeById, findNodeByName } from "@/lib/catalog/categoryUtils";
 import { toLegacyProduct } from "@/lib/products/legacyDisplay";
 import { absoluteUrl, jsonLdString, productJsonLd, truncateText } from "@/lib/seo";
 import ProductPageClient from "./ProductPageClient";
@@ -22,6 +24,38 @@ type Loaded =
   | { kind: "missing" }
   | { kind: "unknown" };
 
+const DEFAULT_HIDDEN_CATEGORY_IDS = ["APPLIANCES", "BOOKS", "MOBILES", "FURNITURE", "ELECTRONICS", "KIDS_FASHION"] as const;
+
+function productRootCategoryId(data: Record<string, unknown>): string {
+  const categoryId = typeof data.categoryId === "string" ? data.categoryId.trim() : "";
+  const categoryName = typeof data.category === "string" ? data.category.trim() : "";
+  const node = categoryId ? findNodeById(categoryId, catalogTree) : undefined;
+  let current = node || (categoryName ? findNodeByName(categoryName, catalogTree) : undefined);
+  while (current?.parentId) {
+    const parent = findNodeById(current.parentId, catalogTree);
+    if (!parent) break;
+    current = parent;
+  }
+  if (current) return current.id;
+  for (const candidate of [categoryId, categoryName]) {
+    const normalized = candidate.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "");
+    for (const id of DEFAULT_HIDDEN_CATEGORY_IDS) {
+      if (normalized === id || normalized.startsWith(id + "_")) return id;
+    }
+  }
+  return "";
+}
+
+async function isCategoryHidden(data: Record<string, unknown>): Promise<boolean> {
+  const settings = await getAdminDb().collection("settings").doc("categoryVisibility").get();
+  const configured = settings.exists ? settings.data()?.hiddenCategoryIds : undefined;
+  const hiddenIds = Array.isArray(configured) && configured.every((id) => typeof id === "string")
+    ? configured as string[]
+    : [...DEFAULT_HIDDEN_CATEGORY_IDS];
+  const rootId = productRootCategoryId(data);
+  return rootId !== "" && hiddenIds.includes(rootId);
+}
+
 const load = cache(async (rawId: string): Promise<Loaded> => {
   const id = (rawId || "").trim();
   if (!id || id.length > 200 || id.includes("/")) return { kind: "missing" };
@@ -29,7 +63,7 @@ const load = cache(async (rawId: string): Promise<Loaded> => {
     const snap = await getAdminDb().collection("products").doc(id).get();
     if (!snap.exists) return { kind: "missing" };
     const data = snap.data() as Record<string, unknown>;
-    if (!isProductVisible(data)) return { kind: "missing" };
+    if (!isProductVisible(data) || await isCategoryHidden(data)) return { kind: "missing" };
     return { kind: "ok", product: toLegacyProduct(snap.id, data) };
   } catch (error) {
     console.error("product page: server read failed:", error);
