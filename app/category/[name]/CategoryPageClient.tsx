@@ -7,6 +7,7 @@ import { db } from "@/lib/firebase";
 import ProductCard from "@/components/ProductCard";
 import { findNodeByName, isTopLevelCategory } from "@/lib/catalog/categoryUtils";
 import { toLegacyProduct, isStorefrontVisible } from "@/lib/products/legacyDisplay";
+import { DEFAULT_HIDDEN_CATEGORY_IDS, getHiddenCategoryIds } from "@/lib/catalog/categoryVisibility";
 
 type Product = {
   id: string;
@@ -28,6 +29,7 @@ export default function CategoryPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [retryKey, setRetryKey] = useState(0);
+  const [categoryHidden, setCategoryHidden] = useState(false);
   const [sortBy, setSortBy] = useState("default");
   const [priceFilter, setPriceFilter] = useState("all");
   const [brandFilter, setBrandFilter] = useState("all");
@@ -44,9 +46,12 @@ export default function CategoryPage() {
         // and field first. Supports both top-level categories (Fashion)
         // and sub-categories (Men, Women).
         const matchedNode = findNodeByName(name);
+        const hiddenIds = await getHiddenCategoryIds();
+        const isHidden = matchedNode ? hiddenIds.includes(matchedNode.id) : false;
+        setCategoryHidden(isHidden);
         const items: Product[] = [];
 
-        if (matchedNode) {
+        if (matchedNode && !isHidden) {
           const snapshot = await getDocs(
             query(
               collection(db, "products"),
@@ -144,6 +149,17 @@ export default function CategoryPage() {
     return (
       <div className="min-h-screen flex items-center justify-center">
         Loading Products...
+      </div>
+    );
+  }
+
+  if (categoryHidden) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-gray-100 px-4 text-center">
+        <div className="max-w-lg rounded-2xl bg-white p-8 shadow">
+          <h1 className="text-2xl font-bold text-gray-900">Category currently unavailable</h1>
+          <p className="mt-2 text-gray-600">This category is temporarily not displayed on YOMICO.</p>
+        </div>
       </div>
     );
   }
