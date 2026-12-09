@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { getAdminDb } from "@/lib/firebaseAdmin";
-import { reconcileCommissionReversals, settleDueCommissions } from "@/lib/commissionSettlementServer";
+import { reconcileCommissionReversals, settleDueCommissions, sweepTcsRegister } from "@/lib/commissionSettlementServer";
 import { snapshotSellerRecoveries } from "@/lib/payoutRecoveryServer";
 
 // ---------------------------------------------------------------------------
@@ -12,6 +12,9 @@ import { snapshotSellerRecoveries } from "@/lib/payoutRecoveryServer";
 //
 // Auth: `Authorization: Bearer $CRON_SECRET` (what Vercel Cron sends). With no
 // CRON_SECRET configured every request is refused.
+//
+// Also records the GST TCS register (lib/tax/tcsRegister) — TCS accounted in
+// the month the customer's payment was collected, separate from settlement.
 //
 // Then RECONCILES reversals: any return completed after settlement whose
 // compensating reversal entry is missing (a refund route's post-commit call
@@ -48,7 +51,11 @@ export async function GET(request: Request) {
     const reversals = await reconcileCommissionReversals(getAdminDb(), now);
     // Internal record of post-payout shortfalls (never a negative seller balance).
     const recoveries = await snapshotSellerRecoveries(getAdminDb(), now);
-    const summary = { ...settlement, reversals, recoveries };
+    // GST TCS register (accounting only, dated by the payment month): records
+    // Pay-on-Delivery payments verified since the last run, cancellations and
+    // anything a post-commit call missed (lib/tax/tcsRegister).
+    const tcsRegister = await sweepTcsRegister(getAdminDb(), now);
+    const summary = { ...settlement, reversals, recoveries, tcsRegister };
     console.log("cron/settle-commission:", JSON.stringify(summary));
     return Response.json({ success: true, ...summary });
   } catch (error) {

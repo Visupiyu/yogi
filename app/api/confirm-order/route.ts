@@ -1,4 +1,5 @@
 import { sendOrderStatusEmail } from "@/lib/orderStatusEmail";
+import { recordTcsRegister } from "@/lib/commissionSettlementServer";
 import { verifyRequestUser } from "@/lib/serverAuth";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { Timestamp } from "firebase-admin/firestore";
@@ -553,6 +554,15 @@ export async function POST(request: Request) {
       await emitSellerOrderNotifications(db, confirmedSnap.data());
     } catch (error) {
       console.error("confirm-order: seller notification failed:", error);
+    }
+
+    // GST TCS register: an ONLINE order's payment was already collected, so its
+    // TCS is accounted now, dated by the payment month (lib/tax/tcsRegister).
+    // Best-effort, after the commit; the daily sweep records anything missed.
+    try {
+      await recordTcsRegister(db, outcome.orderId);
+    } catch (error) {
+      console.error("confirm-order: TCS register failed:", error);
     }
 
     // Customer "confirmed" email — after the commit, once per order, never

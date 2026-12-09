@@ -1,4 +1,7 @@
+import crypto from "crypto";
 import { FieldPath, FieldValue, Timestamp, type Firestore, type Transaction } from "firebase-admin/firestore";
+import { computeVendorShare } from "@/lib/vendorEarnings";
+import { istPeriod, tcsCollectionEvent, tcsDepositDueDate, TCS_REGISTER_COLLECTION, type TcsCollectionEvent } from "@/lib/tax/tcsRegister";
 import { preGstFactor, readSellerChargesPolicy, TCS_RATE } from "@/lib/sellerCharges";
 import { readTcsClassification, tcsComponentsOn, TCS_CGST_RATE, TCS_IGST_RATE, TCS_SGST_RATE, type TcsComponentAmounts, type TcsComponentRates, type TcsHead, type TcsReviewReason } from "@/lib/tax/tcsClassification";
 import { commissionGstSplit } from "@/lib/commissionPolicy";
@@ -594,11 +597,32 @@ export function reversalWork(state: Pick<RefundState, "order" | "irDocs" | "lega
   return { plans, toOpen };
 }
 
+/**
+ * Every refund path calls this after its own commit (before settlement it is a
+ * no-op for commission). It also records the refund in the GST TCS register
+ * in the month it happens — best-effort: a failure is logged and the daily
+ * sweep records it; it never affects the commission result.
+ */
 export async function reverseOrderCommission(
   db: Firestore,
   orderId: string,
   ctx: { trigger: ReversalTrigger; actorUid: string | null },
   now: Date = new Date()
+): Promise<ReverseResult> {
+  const result = await reverseOrderCommissionInTx(db, orderId, ctx, now);
+  try {
+    await recordTcsRegister(db, orderId, now);
+  } catch (error) {
+    console.error("tcs register after refund failed:", orderId, error);
+  }
+  return result;
+}
+
+async function reverseOrderCommissionInTx(
+  db: Firestore,
+  orderId: string,
+  ctx: { trigger: ReversalTrigger; actorUid: string | null },
+  now: Date
 ): Promise<ReverseResult> {
   const ledger = db.collection(COMMISSION_LEDGER_COLLECTION);
   return db.runTransaction(async (tx): Promise<ReverseResult> => {
@@ -1081,4 +1105,204 @@ export async function recordProviderRefundReversal(
   if (!recorded.ok) return recorded;
   const reversal = await reverseOrderCommission(db, input.orderId, { trigger: "provider-refund-reversed", actorUid: actor.uid }, now);
   return { ...recorded, reversal };
+}
+
+// ---------------------------------------------------------------------------
+// GST TCS COLLECTION REGISTER (lib/tax/tcsRegister) — TCS ACCOUNTED in the
+// month YOMICO collected the customer's payment, independent of payout
+// eligibility, the return window and commission settlement. Accounting only:
+// nothing here is read by the payout maths, so it never deducts from a seller
+// (the seller deduction stays the settlement's tcsSettlement — unchanged).
+//
+// One transaction per order; deterministic ids (tx.create), so retries,
+// concurrent calls and the daily sweep never record anything twice. Entries are
+// append-only: a later change (a refund, a reversed refund, a cancellation) is
+// a NEW entry in the month it is recorded; nothing already recorded is edited.
+// Classification, rates and heads come ONLY from the frozen order snapshot.
+// ---------------------------------------------------------------------------
+
+export type TcsRegisterResult = {
+  recorded: number;
+  reason?: "not-found" | "not-stamped" | "not-collected" | "not-confirmed" | "nothing-new";
+  collection?: TcsCollectionEvent;
+  /** Completed refunds not yet attributed to a seller: recorded once an admin resolves them. */
+  unattributedRefunds?: number;
+};
+
+const regKey = (key: string) => crypto.createHash("sha256").update(key).digest("hex").slice(0, 16);
+
+export async function recordTcsRegister(db: Firestore, orderId: string, now: Date = new Date()): Promise<TcsRegisterResult> {
+  const reg = db.collection(TCS_REGISTER_COLLECTION);
+  return db.runTransaction(async (tx): Promise<TcsRegisterResult> => {
+    const [state, regSnap] = await Promise.all([
+      readRefundState(tx, db, orderId),
+      tx.get(reg.where("orderId", "==", orderId)),
+    ]);
+    if (!state.exists) return { recorded: 0, reason: "not-found" };
+    const order = state.order as Doc & PayableOrder;
+    // Historical orders (no seller-charges stamp) carry no TCS — as settlement.
+    if (!readSellerChargesPolicy(order)) return { recorded: 0, reason: "not-stamped" };
+    const collection = tcsCollectionEvent(order);
+    if (!collection.collected) return { recorded: 0, reason: "not-collected", collection };
+    // The supply's tax facts exist only once the order is confirmed (snapshot).
+    if (!order.taxSnapshot) return { recorded: 0, reason: "not-confirmed", collection };
+
+    const existing = regSnap.docs.map((d) => ({ id: d.id, data: d.data() as Doc }));
+    const ids = new Set(existing.map((e) => e.id));
+    const refunds = classifyCompletedRefunds(order, state.irDocs, state.legacyDocs, state.cases.map(asCase), refundAdjustments(state).restored);
+    const at = Timestamp.fromDate(now);
+    const nowPeriod = istPeriod(now);
+    const cancelled = order.status === "Cancelled";
+    const sellers = (order.taxSnapshot as Doc | undefined)?.sellers as Record<string, Doc> | undefined;
+    let recorded = 0;
+
+    for (const vendorId of vendorsOf(order)) {
+      const share = computeVendorShare(order as never, vendorId);
+      if (!share) continue;
+      const mine = existing.filter((e) => e.data.vendorId === vendorId);
+      const snap = sellers?.[vendorId] ?? {};
+      const cls = classificationFor(order, vendorId);
+      const common = {
+        orderId, vendorId,
+        sellerGstin: typeof snap.gstin === "string" ? snap.gstin : "",
+        sellerStateCode: cls?.sellerStateCode ?? null,
+        deliveryStateCode: cls?.deliveryStateCode ?? null,
+        paymentMethod: collection.method,
+        rate: TCS_RATE,
+        recordedAt: at,
+      };
+
+      // 1. COLLECTION — dated by the payment event, whatever the date of recording.
+      const collectionId = `${orderId}__${vendorId}__collection`;
+      let coll = mine.find((e) => e.id === collectionId)?.data as (Doc & TcsEntry) | undefined;
+      if (!coll) {
+        const t = tcsAtSettlement(order, vendorId, share.vendorEarning)!;
+        const period = istPeriod(collection.collectedAt);
+        coll = {
+          ...common, ...t, kind: "collection", period,
+          collectedAt: Timestamp.fromDate(collection.collectedAt), collectionEvidence: collection.evidence,
+          // Recorded after that month's GSTR-8 was due: an amendment for the practitioner.
+          recordedAfterDueDate: istPeriod(now) > period && now.toISOString().slice(0, 10) > tcsDepositDueDate(period),
+        } as Doc & TcsEntry;
+        tx.create(reg.doc(collectionId), coll);
+        ids.add(collectionId);
+        recorded++;
+      }
+      const collRecorded = coll.status === "recorded" && !!coll.components;
+      const heads = collRecorded ? TCS_HEADS.filter((h) => typeof coll!.components?.[h] === "number") : [];
+      const rateOf = (h: TcsHead) => (h === "igst" ? TCS_IGST_RATE : h === "cgst" ? TCS_CGST_RATE : TCS_SGST_RATE);
+
+      // Net returned so far, per head and per refund key.
+      const netHeads: TcsComponentAmounts = {};
+      const byKey = new Map<string, { value: number; heads: TcsComponentAmounts; count: number }>();
+      for (const e of mine) {
+        if (e.data.kind !== "return" && e.data.kind !== "return-reversal") continue;
+        const sign = e.data.kind === "return" ? 1 : -1;
+        const k = String(e.data.refundKey ?? "");
+        const cur = byKey.get(k) ?? { value: 0, heads: {}, count: 0 };
+        cur.value = r2(cur.value + sign * (Number(e.data.refundedValue) || 0));
+        cur.count++;
+        for (const h of TCS_HEADS) {
+          const v = (e.data.components as TcsComponentAmounts | null | undefined)?.[h];
+          if (typeof v === "number") {
+            cur.heads[h] = r2((cur.heads[h] ?? 0) + sign * v);
+            netHeads[h] = r2((netHeads[h] ?? 0) + sign * v);
+          }
+        }
+        byKey.set(k, cur);
+      }
+
+      // 2. RETURNS — what SHOULD be returned now, per refund key.
+      const want = new Map<string, { value: number; lines: RefundLine[] | null }>();
+      for (const r of refunds.attributed.filter((a) => a.vendorId === vendorId)) {
+        want.set(r.key, { value: r2(r.refundedValue), lines: r.lines });
+      }
+      if (cancelled) {
+        // A cancelled order made no supply: everything not already returned goes back.
+        const others = [...want.values()].reduce((s, w) => s + w.value, 0);
+        want.set("order-cancelled", { value: r2(Math.max(0, share.vendorEarning - others)), lines: null });
+      }
+      for (const k of byKey.keys()) if (!want.has(k)) want.set(k, { value: 0, lines: null });
+
+      for (const [key, w] of want) {
+        const done = byKey.get(key) ?? { value: 0, heads: {}, count: 0 };
+        const delta = r2(w.value - done.value);
+        if (Math.abs(delta) < 0.005) continue;
+        const kind = delta > 0 ? "return" : "return-reversal";
+        const value = Math.abs(delta);
+        const factor = (w.lines && w.lines.length ? preGstFactor(order as Doc, vendorId, w.lines) : null) ?? preGstFactor(order as Doc, vendorId);
+        const basicAmount = factor === null ? null : r2(value * factor);
+        let entry: TcsEntry;
+        if (!collRecorded) {
+          entry = { rate: TCS_RATE, basicAmount, amount: 0, status: coll.status === "base-unavailable" ? "base-unavailable" : "pending-review",
+            supplyType: (coll.supplyType as TcsEntry["supplyType"]) ?? null, components: null, reason: (coll.reason as TcsEntry["reason"]) ?? null };
+        } else if (basicAmount === null) {
+          entry = { rate: TCS_RATE, basicAmount: null, amount: 0, status: "base-unavailable", supplyType: coll.supplyType ?? null, components: null, reason: null };
+        } else {
+          const components: TcsComponentAmounts = {};
+          for (const h of heads) {
+            const target = r2(basicAmount * rateOf(h));
+            // A return never gives back more than is still recorded under the
+            // head; a reversal never restores more than this refund returned.
+            const room = kind === "return"
+              ? r2((coll.components![h] ?? 0) - (netHeads[h] ?? 0))
+              : r2(done.heads[h] ?? 0);
+            components[h] = r2(Math.min(target, Math.max(0, room)));
+            netHeads[h] = r2((netHeads[h] ?? 0) + (kind === "return" ? 1 : -1) * components[h]!);
+          }
+          entry = { rate: TCS_RATE, basicAmount, amount: r2(heads.reduce((s, h) => s + (components[h] ?? 0), 0)),
+            status: "recorded", supplyType: coll.supplyType ?? null, components, reason: null };
+        }
+        const id = `${orderId}__${vendorId}__${regKey(key)}__${done.count}`;
+        if (ids.has(id)) continue;
+        tx.create(reg.doc(id), {
+          ...common, ...entry, kind, period: nowPeriod, refundKey: key, refundedValue: value,
+          lines: w.lines ?? null, collectionId,
+        });
+        ids.add(id);
+        recorded++;
+      }
+    }
+    return { recorded, ...(recorded === 0 ? { reason: "nothing-new" as const } : {}), collection,
+      ...(refunds.unattributed.length ? { unattributedRefunds: refunds.unattributed.length } : {}) };
+  });
+}
+
+/**
+ * Daily safety net (the settle-commission cron): records every paid order whose
+ * register is incomplete — a Pay-on-Delivery payment verified by an admin, a
+ * confirmation whose post-commit call failed, a cancellation. Refunds are
+ * recorded as they happen (reverseOrderCommission). Idempotent.
+ */
+export async function sweepTcsRegister(db: Firestore, now: Date = new Date(), opts: { maxOrders?: number; timeBudgetMs?: number } = {}) {
+  const maxOrders = opts.maxOrders ?? 2000;
+  const budget = opts.timeBudgetMs ?? 120_000;
+  const startedAt = Date.now();
+  let examined = 0, recorded = 0, failed = 0, cursor: string | null = null;
+  while (examined < maxOrders && Date.now() - startedAt < budget) {
+    let q = db.collection("orders").where("paymentStatus", "==", "Paid").orderBy(FieldPath.documentId()).limit(PAGE_SIZE);
+    if (cursor) q = q.startAfter(cursor);
+    const page = await q.get();
+    if (page.empty) break;
+    for (const doc of page.docs) {
+      examined++;
+      const o = doc.data();
+      if (!o.taxSnapshot || !readSellerChargesPolicy(o)) continue;
+      // Settled orders get their refunds through reverseOrderCommission; only
+      // an incomplete register needs the full transaction.
+      if (o.commissionStatus === "settled" && o.status !== "Cancelled") {
+        const have = await db.collection(TCS_REGISTER_COLLECTION).where("orderId", "==", doc.id).where("kind", "==", "collection").get();
+        if (have.size >= vendorsOf(o as PayableOrder).length) continue;
+      }
+      try {
+        recorded += (await recordTcsRegister(db, doc.id, now)).recorded;
+      } catch (error) {
+        failed++;
+        console.error("tcs register: order failed:", doc.id, error);
+      }
+    }
+    cursor = page.docs[page.docs.length - 1].id;
+    if (page.size < PAGE_SIZE) break;
+  }
+  return { examined, recorded, failed };
 }

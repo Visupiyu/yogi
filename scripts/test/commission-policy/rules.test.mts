@@ -190,6 +190,15 @@ await check("R20 PR #24: the order's immutable tax snapshot (seller GST evidence
   }
   await assertSucceeds(updateDoc(doc(admin(), "orders", "o20"), { adminNote: "tax checked" }));
 });
+await check("R21 PR #24: the GST TCS register is SERVER-ONLY — no seller, customer or admin browser can read, create, edit or delete an entry", async () => {
+  await env.withSecurityRulesDisabled((ctx) => setDoc(doc(ctx.firestore(), "tcsRegister", "o1__sellerA__collection"), {
+    kind: "collection", orderId: "o1", vendorId: A, period: "2026-12", amount: 10, components: { cgst: 5, sgst: 5 } }));
+  for (const who of [as(A), as("buyer1"), admin()]) {
+    await assertFails(getDoc(doc(who, "tcsRegister", "o1__sellerA__collection")));
+    await assertFails(updateDoc(doc(who, "tcsRegister", "o1__sellerA__collection"), { amount: 0 }));
+    await assertFails(setDoc(doc(who, "tcsRegister", "o1__sellerA__x"), { kind: "return", orderId: "o1", vendorId: A, amount: 10 }));
+  }
+});
 await check("R15 the seller can still save their own shipping detail after the new protections (existing behaviour)", () =>
   assertSucceeds(updateDoc(doc(as(A), "sellerOrders", "o1_sellerA"), { trackingNumber: "TRK2" })));
 

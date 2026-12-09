@@ -69,6 +69,7 @@ export const suites = [
   // PR #24: seller GST evidence, validated delivery state, GST TCS heads.
   { name: "tcs-classification-helper", file: "scripts/test/tcs-classification/helper.test.mts", emulators: "" },
   { name: "invoice-seller-helper", file: "scripts/test/invoice-seller/helper.test.mts", emulators: "" },
+  { name: "tcs-register-helper", file: "scripts/test/tcs-register/helper.test.mts", emulators: "" },
   { name: "product-approval-rules", file: "scripts/test/product-approval/rules.test.mts", ...fs("firestore") },
   { name: "product-approval", file: "scripts/test/product-approval/run.mts", ...fs("firestore"), harness: true },
   { name: "reconciliation", file: "scripts/test/reconciliation/run.mts", ...fs("firestore") },
@@ -143,6 +144,7 @@ export const suites = [
   { name: "payout-eligibility-helper", file: "scripts/test/payout-eligibility/helper.test.mts", emulators: "", harness: true },
   { name: "payout-commission", file: "scripts/test/payout-commission/run.mts", ...fs("firestore"), harness: true },
   { name: "order-tax-snapshot", file: "scripts/test/order-tax-snapshot/run.mts", ...fs("firestore"), harness: true },
+  { name: "tcs-register", file: "scripts/test/tcs-register/run.mts", ...fs("firestore"), harness: true },
   // Stage 6A: moderation safeguards (approval / unblock requirements, P2, admin-browser lock).
   { name: "stage6a-moderation-helper", file: "scripts/test/stage6a-moderation/helper.test.mts", emulators: "" },
   { name: "stage6a-moderation-rules", file: "scripts/test/stage6a-moderation/rules.test.mts", ...fs("firestore") },
