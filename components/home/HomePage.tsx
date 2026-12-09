@@ -103,18 +103,17 @@ export default function Home() {
   <HeroSlider />
 </section>
 
-      {/* Navratri festive banner — reuses the existing reusable PromoBanner
-          component (same one used for the Electronics deals banner further down)
-          instead of a new bespoke banner. Replaces the former 15 August /
-          Independence Day launch banner in this slot. */}
-      {/* Diwali festive banner */}
+      {/* Evergreen YOMICO marketplace banner — not tied to a festival or
+          temporary promotion, so it remains suitable after seasonal campaigns. */}
       <PromoBanner
-        badge="DIWALI SPECIAL"
-        title="Celebrate Diwali with YOMICO"
-        subtitle="Shop festive favourites across the store."
-        image="/diwali-artwork.png"
-        button1="Explore Offers"
+        badge="ONE MARKETPLACE, MANY SELLERS"
+        title="Discover Independent Sellers"
+        subtitle="Browse stores from sellers on YOMICO and shop across categories in one place."
+        image="/yomico-sellers-banner.svg"
+        button1="Browse Stores"
         link1="/store"
+        button2="Shop All Products"
+        link2="/search"
       />
 
       {/* Coded (no image asset) customer-facing trust/launch banner —
