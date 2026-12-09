@@ -112,7 +112,7 @@ function record(name: string, pass: boolean, detail = "") {
 }
 const J = JSON.stringify;
 
-const COLLECTIONS = ["orders", "sellerOrders", "products", ct.PRODUCT_TAX_PRIVATE_COLLECTION, ct.ORDER_TAX_PRIVATE_COLLECTION,
+const COLLECTIONS = ["orders", "addresses", "sellerOrders", "products", ct.PRODUCT_TAX_PRIVATE_COLLECTION, ct.ORDER_TAX_PRIVATE_COLLECTION,
   ct.ORDER_COMBO_ITEMS_PRIVATE_COLLECTION, "counters", "paymentIntents", "cart", "coupons", "couponRedemptions", "rateLimits", "settings",
   "users", "notifications", "deliveryJobs", "unmatchedPayments", "vendors", "vendors_public", "audit_logs", "adminLogs", "orderEmails",
   "rewardTransactions", "vendor_payouts", "withdrawals", "itemRequests", "returns", LEDGER, CASES, REFUND_REVERSAL_COLLECTION, SELLER_RECOVERY_COLLECTION, "tickets", SELLER_LOGISTICS_COLLECTION];
@@ -148,12 +148,24 @@ const post = (url: string, body: unknown, token: string) => new Request(url, {
 });
 const out = async (res: Response) => ({ status: res.status, body: (await res.json().catch(() => ({}))) as Loose });
 const BODY = { customerName: "Test Buyer", phone: "9898989898", address: "1 Test Road" };
+/**
+ * FIXTURE: the buyer's own saved address (Gujarat), which checkout sends by id
+ * since PR #24 — the server resolves it and freezes the validated delivery
+ * state that the GST TCS classification uses (sellers here are registered in
+ * Maharashtra, so their sales are inter-state: IGST 0.5%).
+ */
+async function savedAddress(uid: string) {
+  const id = `addr_${uid}`;
+  await db.collection("addresses").doc(id).set({ userId: uid, type: "Home", fullName: "Test Buyer", phone: "9898989898",
+    addressLine1: "1 Test Road", addressLine2: "", landmark: "", city: "Surat", state: "Gujarat", pincode: "395001", isDefault: true });
+  return id;
+}
 let n = 0;
 async function webCod(uid: string, productId: string | { id: string; qty: number }[], qty = 1) {
   const idempotencyKey = `ckey${++n}x${Date.now()}`;
   // The customer profile a refund credits (the refund routes update, never create, it).
   await db.collection("users").doc(uid).set({ email: `${uid}@example.com`, rewardPoints: 0 }, { merge: true });
-  const r = await out(await webPlaceOrder(post("http://x/api/place-order", { ...BODY, paymentMethod: "PAY_ON_DELIVERY_UPI", idempotencyKey, items: Array.isArray(productId) ? productId : [{ id: productId, qty }] }, tok(uid))));
+  const r = await out(await webPlaceOrder(post("http://x/api/place-order", { ...BODY, addressId: await savedAddress(uid), paymentMethod: "PAY_ON_DELIVERY_UPI", idempotencyKey, items: Array.isArray(productId) ? productId : [{ id: productId, qty }] }, tok(uid))));
   if (r.status !== 200) throw new Error(`web COD failed ${r.status} ${J(r.body)}`);
   return `${uid}_${idempotencyKey}`;
 }
@@ -269,7 +281,7 @@ function installRazorpayFake() {
 const hmac = (secret: string, data: string) => crypto.createHmac("sha256", secret).update(data).digest("hex");
 async function createIntent(uid: string) {
   await db.collection("users").doc(uid).set({ email: `${uid}@example.com`, rewardPoints: 0 }, { merge: true });
-  const r = await out(await createOrderRoute(post("http://x/api/create-order", { ...BODY, items: [{ id: "s1", qty: 1 }] }, tok(uid))));
+  const r = await out(await createOrderRoute(post("http://x/api/create-order", { ...BODY, addressId: await savedAddress(uid), items: [{ id: "s1", qty: 1 }] }, tok(uid))));
   if (r.status !== 200 || !r.body.id) throw new Error(`create-order failed ${r.status} ${J(r.body)}`);
   return { rzpOrderId: String(r.body.id), amount: Number(r.body.amount) };
 }
@@ -773,7 +785,8 @@ try {
 
   // =================== G 5% GST-inclusive commission + 0.5% TCS at settlement ===================
   const VG = "vendor_g";
-  await db.collection("vendors").add({ uid: VG, status: "Approved", kycStatus: "Approved", businessName: VG });
+  await db.collection("vendors").add({ uid: VG, status: "Approved", kycStatus: "Approved", businessName: VG,
+    taxProfile: { gstStatus: "REGISTERED", gstin: "27AAPFU0939F1ZV" }, taxVerificationStatus: "VERIFIED" });
   await db.collection("products").doc("ga").set({ ...single("Lamp"), vendorId: VG, vendorName: VG, sellingPrice: 1180 });
   const oG = await webCod("buyer_g", [{ id: "ga", qty: 2 }]);
   await confirm(oG);

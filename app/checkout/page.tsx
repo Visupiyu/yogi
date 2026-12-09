@@ -693,6 +693,10 @@ export default function CheckoutPage() {
           // balance and the amount itself.
           redeemPoints: appliedPoints > 0,
           paymentMethod: "PAY_ON_DELIVERY_UPI",
+          // The SELECTED saved address: the server resolves it from this
+          // customer's own address book and takes the delivery details from
+          // it (the flattened fields below are ignored when it is present).
+          addressId: selectedAddress?.id,
           customerName: deliveryName,
           phone: deliveryPhone,
           address: deliveryAddress,
@@ -863,7 +867,10 @@ export default function CheckoutPage() {
         // Delivery details are user input, not money. The server stores them
         // with the priced intent so finalisation — and the webhook, which has
         // no session at all — can build the order without the browser
-        // supplying anything financial afterwards.
+        // supplying anything financial afterwards. The selected saved
+        // address is resolved and snapshotted on the server (the flattened
+        // fields are ignored when addressId is present).
+        addressId: selectedAddress?.id,
         customerName: deliveryName,
         phone: deliveryPhone,
         address: deliveryAddress,

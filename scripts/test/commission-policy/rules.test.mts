@@ -169,6 +169,27 @@ await check("R19 seller charges (fixed ₹49 courier policy, GST TCS) are server
     await assertFails(updateDoc(doc(who, "sellerOrders", "o1_sellerA"), { sellerDeliveryCharge: 0 }));
   }
 });
+await check("R20 PR #24: the order's immutable tax snapshot (seller GST evidence, TCS classification) and its server-validated delivery address are server-only — no admin browser can alter, add or remove them; the customer and the seller cannot write them; an unrelated admin note still saves", async () => {
+  const TAX = { capturedAt: new Date(0), items: [], sellers: { [A]: { gstin: "24AAPFU0939F1ZV", tcs: { status: "classified", supplyType: "intra-state" } } },
+    delivery: { status: "validated", stateCode: "24" } };
+  const ADDR = { source: "saved-address", addressId: "addr1", state: "Gujarat", stateCode: "24" };
+  await env.withSecurityRulesDisabled((ctx) => setDoc(doc(ctx.firestore(), "orders", "o20"), {
+    userId: "buyer1", vendorIds: [A], status: "Confirmed", paymentMethod: "COD", paymentStatus: "Pending", finalTotal: 999, total: 999,
+    items: [{ id: "p1", vendorId: A, price: 999, qty: 1 }], commissionTerms: TERMS, commissionStatus: "pending", adminNote: "",
+    taxSnapshot: TAX, deliveryAddress: ADDR,
+  }));
+  await assertFails(updateDoc(doc(admin(), "orders", "o20"), { "taxSnapshot.sellers": { [A]: { gstin: "27AAPFU0939F1ZV", tcs: { status: "classified", supplyType: "inter-state" } } } }));
+  await assertFails(updateDoc(doc(admin(), "orders", "o20"), { taxSnapshot: deleteField() }));
+  await assertFails(updateDoc(doc(admin(), "orders", "o20"), { "deliveryAddress.stateCode": "27" }));
+  await assertFails(updateDoc(doc(admin(), "orders", "o20"), { deliveryAddress: deleteField() }));
+  await assertFails(updateDoc(doc(admin(), "orders", "o1"), { deliveryAddress: ADDR })); // adding one to an order that has none
+  await assertFails(updateDoc(doc(admin(), "orders", "o1"), { taxSnapshot: TAX }));
+  for (const who of [as("buyer1"), as(A)]) {
+    await assertFails(updateDoc(doc(who, "orders", "o20"), { "deliveryAddress.stateCode": "27" }));
+    await assertFails(updateDoc(doc(who, "orders", "o20"), { "taxSnapshot.delivery.stateCode": "27" }));
+  }
+  await assertSucceeds(updateDoc(doc(admin(), "orders", "o20"), { adminNote: "tax checked" }));
+});
 await check("R15 the seller can still save their own shipping detail after the new protections (existing behaviour)", () =>
   assertSucceeds(updateDoc(doc(as(A), "sellerOrders", "o1_sellerA"), { trackingNumber: "TRK2" })));
 

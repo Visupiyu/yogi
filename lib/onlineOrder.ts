@@ -60,6 +60,12 @@ export type PaymentIntent = {
   customerName: string;
   phone: string;
   address: string;
+  /**
+   * The server-resolved saved address (lib/orders/deliveryAddress), frozen
+   * when the payment started; the order is built from THIS copy. Absent on
+   * intents created without an addressId.
+   */
+  deliveryAddress?: unknown;
   couponCode: string | null;
   redeemPoints: boolean;
   /** Legacy intents only. No longer written: see lib/deliveryEstimate.ts. */
@@ -68,6 +74,12 @@ export type PaymentIntent = {
   /** Stage 5A, admin-only order-time Combo items (lib/products/comboTax.ts); read tolerantly. */
   comboItemsPrivate?: unknown;
 };
+
+/** A payment intent's address snapshot, as the create-order route wrote it. */
+function isSavedAddressSnapshot(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === "object" && (v as { source?: unknown }).source === "saved-address" &&
+    typeof (v as { addressId?: unknown }).addressId === "string";
+}
 
 export type FinalizeResult =
   | { kind: "created"; orderId: string; finalTotal: number }
@@ -523,6 +535,9 @@ export async function finalizeOnlineOrder(params: {
       customerName: intent.customerName,
       phone: intent.phone,
       address: intent.address,
+      // The intent's immutable address snapshot — never re-read from the
+      // customer's (editable) address book at finalisation.
+      ...(isSavedAddressSnapshot(intent.deliveryAddress) ? { deliveryAddress: intent.deliveryAddress } : {}),
       userEmail: intent.email,
       userId: intent.uid,
       vendorIds: pricing.vendorIds,

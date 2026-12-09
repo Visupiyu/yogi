@@ -145,7 +145,7 @@ function record(name: string, pass: boolean, detail = "") {
 }
 const J = JSON.stringify;
 
-const COLLECTIONS = ["orders", "sellerOrders", "products", ct.PRODUCT_TAX_PRIVATE_COLLECTION, ct.ORDER_TAX_PRIVATE_COLLECTION,
+const COLLECTIONS = ["orders", "addresses", "sellerOrders", "products", ct.PRODUCT_TAX_PRIVATE_COLLECTION, ct.ORDER_TAX_PRIVATE_COLLECTION,
   ct.ORDER_COMBO_ITEMS_PRIVATE_COLLECTION, "counters", "paymentIntents", "cart", "coupons", "couponRedemptions", "rateLimits", "settings",
   "users", "notifications", "deliveryJobs", "unmatchedPayments", "vendors", "vendors_public", "audit_logs", "adminLogs", "orderEmails",
   "rewardTransactions", "vendor_payouts", "withdrawals", "itemRequests", "returns", LEDGER, CASES];
@@ -181,12 +181,24 @@ const post = (url: string, body: unknown, token: string) => new Request(url, {
 });
 const out = async (res: Response) => ({ status: res.status, body: (await res.json().catch(() => ({}))) as Loose });
 const BODY = { customerName: "Test Buyer", phone: "9898989898", address: "1 Test Road" };
+/**
+ * FIXTURE: the buyer's own saved address (Gujarat), which checkout sends by id
+ * since PR #24 — the server resolves it and freezes the validated delivery
+ * state that the GST TCS classification uses (sellers here are registered in
+ * Maharashtra, so their sales are inter-state: IGST 0.5%).
+ */
+async function savedAddress(uid: string) {
+  const id = `addr_${uid}`;
+  await db.collection("addresses").doc(id).set({ userId: uid, type: "Home", fullName: "Test Buyer", phone: "9898989898",
+    addressLine1: "1 Test Road", addressLine2: "", landmark: "", city: "Surat", state: "Gujarat", pincode: "395001", isDefault: true });
+  return id;
+}
 let n = 0;
 async function webCod(uid: string, productId: string | { id: string; qty: number }[], qty = 1) {
   const idempotencyKey = `ckey${++n}x${Date.now()}`;
   // The customer profile a refund credits (the refund routes update, never create, it).
   await db.collection("users").doc(uid).set({ email: `${uid}@example.com`, rewardPoints: 0 }, { merge: true });
-  const r = await out(await webPlaceOrder(post("http://x/api/place-order", { ...BODY, paymentMethod: "PAY_ON_DELIVERY_UPI", idempotencyKey, items: Array.isArray(productId) ? productId : [{ id: productId, qty }] }, tok(uid))));
+  const r = await out(await webPlaceOrder(post("http://x/api/place-order", { ...BODY, addressId: await savedAddress(uid), paymentMethod: "PAY_ON_DELIVERY_UPI", idempotencyKey, items: Array.isArray(productId) ? productId : [{ id: productId, qty }] }, tok(uid))));
   if (r.status !== 200) throw new Error(`web COD failed ${r.status} ${J(r.body)}`);
   return `${uid}_${idempotencyKey}`;
 }
@@ -341,11 +353,11 @@ try {
   const tcsIntro = r2(lIntro.reduce((a, l) => a + (Number(l.tcs?.amount) || 0), 0));
   const lWeb = lIntro.find((l) => l.orderId === oIntro);
   const lMob = lIntro.find((l) => l.orderId === oMob);
-  record("C3 0% introductory sales (web COD + mobile online) settled after the window: one ledger entry each, rate 0, amount Rs 0 (GST split Rs 0 + Rs 0), basis introductory (placed 2027-01-15 IST); order marked settled; NO commission is deducted. GST TCS applies whatever the rate: the web sale's Rs 999 incl. 18% -> basic Rs 846.61 -> TCS Rs 4.23. The MOBILE sale's tax snapshot has no HSN (existing confirm-order lookup by the cart line id records it as 0% GST), so its TCS is NOT guessed: status base-unavailable, Rs 0 — never 0.5% of the GST-inclusive price",
+  record("C3 0% introductory sales (web COD + mobile online) settled after the window: one ledger entry each, rate 0, amount Rs 0 (GST split Rs 0 + Rs 0), basis introductory (placed 2027-01-15 IST); order marked settled; NO commission is deducted. GST TCS applies whatever the rate: the web sale's Rs 999 incl. 18% -> basic Rs 846.61 -> TCS Rs 4.23. The MOBILE sale has no validated delivery address (the Customer App is not updated in PR #24) and its tax snapshot has no HSN (the known mobile GST/HSN defect), so its TCS is NOT guessed: status pending-review (delivery-state-missing), Rs 0 — never 0.5% of the GST-inclusive price",
     sIntro.settled && sMob.settled && lIntro.length === 2 && lIntro.every((l) => l.rate === 0 && l.amount === 0 && l.basis === "introductory" && l.placedOnIst === "2027-01-15" &&
       l.gstOnCommission?.taxableValue === 0 && l.gstOnCommission?.gst === 0) &&
       lWeb?.tcs?.status === "recorded" && lWeb?.tcs?.basicAmount === 846.61 && lWeb?.tcs?.amount === 4.23 &&
-      lMob?.tcs?.status === "base-unavailable" && lMob?.tcs?.amount === 0 && lMob?.tcs?.basicAmount === null &&
+      lMob?.tcs?.status === "pending-review" && lMob?.tcs?.reason === "delivery-state-missing" && lMob?.tcs?.amount === 0 && lMob?.tcs?.basicAmount === null &&
       (await getOrder(oIntro)).commissionStatus === "settled" && pS2.commission === pS1.commission && pS2.tcs === r2(pS1.tcs + tcsIntro) &&
       r2(pS1.payable - pS2.payable) === tcsIntro && tcsIntro === 4.23,
     J({ lIntro: lIntro.map((l) => [l.orderId === oMob ? "mobile" : "web", l.rate, l.amount, l.commissionableValue, l.tcs?.status, l.tcs?.amount]), payable: [pS1.payable, pS2.payable], tcs: tcsIntro }));

@@ -1,5 +1,6 @@
 import { FieldPath, FieldValue, Timestamp, type Firestore, type Transaction } from "firebase-admin/firestore";
-import { preGstFactor, readSellerChargesPolicy, tcsOn, TCS_RATE } from "@/lib/sellerCharges";
+import { preGstFactor, readSellerChargesPolicy, TCS_RATE } from "@/lib/sellerCharges";
+import { readTcsClassification, tcsComponentsOn, TCS_CGST_RATE, TCS_IGST_RATE, TCS_SGST_RATE, type TcsComponentAmounts, type TcsComponentRates, type TcsHead, type TcsReviewReason } from "@/lib/tax/tcsClassification";
 import { commissionGstSplit } from "@/lib/commissionPolicy";
 import { sellerOrderRecordId } from "@/lib/sellerOrderRecord";
 import { returnWindowEndsAt } from "@/lib/returnEligibility";
@@ -60,7 +61,11 @@ import type { PayableItemRequest, PayableLegacyReturn, PayableOrder } from "@/li
 //   gstOnCommission — the 5% commission is GST-INCLUSIVE: each entry's amount
 //     is split into taxable value + 18% GST (lib/commissionPolicy
 //     commissionGstSplit). Nothing is added on top; YOMICO pays that GST.
-//   tcs — 0.5% GST TCS on the seller's basic (pre-GST) amount, for orders
+//   tcs — 0.5% GST TCS on the seller's basic (pre-GST) amount, split into
+//     CGST 0.25% + SGST/UTGST 0.25% (intra-state) or IGST 0.5% (inter-state)
+//     by the classification frozen in the order's taxSnapshot at
+//     confirmation (lib/tax/tcsClassification); unclassified -> status
+//     "pending-review", nothing deducted. For orders
 //     stamped with the seller-charges policy (lib/sellerCharges): recorded on
 //     the settlement entry, reversed on a later refund's reversal entry and
 //     re-recorded on a compensating entry — never more than was recorded. The
@@ -343,7 +348,8 @@ export async function settleOrderCommission(db: Firestore, orderId: string, now:
       });
       tx.update(sellerSnaps.get(e.vendorId)!.ref, {
         commissionSettlement: { amount: e.amount, rate: e.rate, ledgerId: ledgerRefs[i].id, settledAt: at },
-        ...(tcs ? { tcsSettlement: { amount: tcs.amount, basicAmount: tcs.basicAmount, rate: tcs.rate, status: tcs.status, ledgerId: ledgerRefs[i].id, settledAt: at } } : {}),
+        ...(tcs ? { tcsSettlement: { amount: tcs.amount, basicAmount: tcs.basicAmount, rate: tcs.rate, status: tcs.status,
+          supplyType: tcs.supplyType ?? null, components: tcs.components ?? null, reason: tcs.reason ?? null, ledgerId: ledgerRefs[i].id, settledAt: at } } : {}),
       });
     });
     tx.update(orderRef, { commissionStatus: "settled", commissionSettledAt: at });
@@ -381,15 +387,58 @@ export type ReverseResult = {
   reason?: "not-found" | "not-settled" | "settlement-missing" | "nothing-to-reverse";
 };
 
-type TcsEntry = { rate: number; basicAmount: number | null; amount: number; status: "recorded" | "base-unavailable" };
+/**
+ * One ledger entry's GST TCS. `amount` is the combined TCS and always equals
+ * the sum of `components` (CGST + SGST/UTGST, or IGST). "pending-review":
+ * the order's frozen classification could not decide the tax heads (missing,
+ * unapproved or inconsistent GST / delivery evidence) — nothing is deducted
+ * and the base is kept for the review. "base-unavailable": the pre-GST base
+ * could not be read from the tax snapshot.
+ */
+type TcsEntry = {
+  rate: number;
+  basicAmount: number | null;
+  amount: number;
+  status: "recorded" | "base-unavailable" | "pending-review";
+  supplyType?: "intra-state" | "inter-state" | null;
+  components?: TcsComponentAmounts | null;
+  reason?: TcsReviewReason | "classification-missing" | null;
+};
 const r2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+const TCS_HEADS: TcsHead[] = ["cgst", "sgst", "utgst", "igst"];
+
+/** The order's frozen TCS classification for one seller (validated), or a review reason. */
+function classificationFor(order: Doc, vendorId: string) {
+  const sellers = (order.taxSnapshot as Doc | undefined)?.sellers as Record<string, Doc> | undefined;
+  const c = readTcsClassification(sellers?.[vendorId]?.tcs);
+  return c ?? null;
+}
 
 /** TCS for a settlement entry; null for an order not stamped with the seller-charges policy. */
 function tcsAtSettlement(order: Doc, vendorId: string, commissionableValue: number): TcsEntry | null {
   if (!readSellerChargesPolicy(order)) return null;
   const factor = preGstFactor(order, vendorId);
-  if (factor === null) return { rate: TCS_RATE, basicAmount: null, amount: 0, status: "base-unavailable" };
-  return { ...tcsOn(commissionableValue, factor), status: "recorded" };
+  const basicAmount = factor === null ? null : r2(Math.max(0, commissionableValue) * factor);
+  const c = classificationFor(order, vendorId);
+  if (!c || c.status !== "classified") {
+    return { rate: TCS_RATE, basicAmount, amount: 0, status: "pending-review", supplyType: null, components: null,
+      reason: c ? c.reason : "classification-missing" };
+  }
+  if (basicAmount === null) return { rate: TCS_RATE, basicAmount: null, amount: 0, status: "base-unavailable", supplyType: c.supplyType, components: null, reason: null };
+  const t = tcsComponentsOn(basicAmount, c.components as TcsComponentRates);
+  return { rate: TCS_RATE, basicAmount, amount: t.amount, status: "recorded", supplyType: c.supplyType, components: t.components, reason: null };
+}
+
+/** Per-head sum over entries. */
+function sumComponents(entries: (TcsEntry | null | undefined)[]): TcsComponentAmounts {
+  const out: TcsComponentAmounts = {};
+  for (const e of entries) {
+    for (const h of TCS_HEADS) {
+      const v = Number(e?.components?.[h]);
+      if (Number.isFinite(v) && v !== 0) out[h] = r2((out[h] ?? 0) + v);
+    }
+  }
+  return out;
 }
 
 /**
@@ -404,37 +453,81 @@ function tcsBookFor(state: Pick<RefundState, "order" | "ledger">, vendorId: stri
   const settlement = mine.find((l) => l.data.kind === "commission");
   const settledTcs = settlement?.data.tcs as TcsEntry | null | undefined;
   const recorded = !!settledTcs && settledTcs.status === "recorded" && settledTcs.amount > 0;
-  const sum = (kind: string) => mine.filter((l) => l.data.kind === kind)
-    .reduce((a, l) => a + (Number((l.data.tcs as TcsEntry | null | undefined)?.amount) || 0), 0);
-  let reversed = sum("reversal");
-  let compensated = sum("reversal-compensation");
+  // The settled split. An entry recorded before components existed has none:
+  // its whole amount is then one unsplit pool (reversed as a total only).
+  const settledParts: TcsComponentAmounts = recorded && settledTcs!.components ? { ...settledTcs!.components } : {};
+  const split = Object.keys(settledParts).length > 0;
+  const entriesOf = (kind: string) => mine.filter((l) => l.data.kind === kind).map((l) => l.data.tcs as TcsEntry | null | undefined);
+  let reversed = entriesOf("reversal").reduce((a, t) => a + (Number(t?.amount) || 0), 0);
+  let compensated = entriesOf("reversal-compensation").reduce((a, t) => a + (Number(t?.amount) || 0), 0);
+  const reversedParts = sumComponents(entriesOf("reversal"));
+  const compensatedParts = sumComponents(entriesOf("reversal-compensation"));
   const byId = new Map(mine.map((l) => [l.id, l.data]));
   const fresh = new Map<string, TcsEntry>();
+  const heads = () => TCS_HEADS.filter((h) => settledParts[h] !== undefined);
   return {
     recorded,
     reversedTotal: () => r2(reversed),
     compensatedTotal: () => r2(compensated),
+    /**
+     * TCS given back on a refund: the refunded lines' pre-GST value from the
+     * ORIGINAL snapshot, at the ORIGINAL heads and rates (never the seller's
+     * current profile), each head capped at what is still recorded under it.
+     */
     reverse(lines: { lineIndex: number; qty: number }[], refundedValue: number): TcsEntry | null {
       if (!recorded) return null;
       const order = state.order as Doc;
       const factor = preGstFactor(order, vendorId, lines) ?? preGstFactor(order, vendorId);
-      if (factor === null) return { rate: TCS_RATE, basicAmount: null, amount: 0, status: "base-unavailable" };
-      const t = tcsOn(refundedValue, factor);
-      const room = r2(settledTcs!.amount - reversed + compensated);
-      const amount = r2(Math.min(t.amount, Math.max(0, room)));
+      if (factor === null) return { rate: TCS_RATE, basicAmount: null, amount: 0, status: "base-unavailable", supplyType: settledTcs!.supplyType ?? null, components: null, reason: null };
+      const basicAmount = r2(Math.max(0, refundedValue) * factor);
+      if (!split) {
+        const room = r2(settledTcs!.amount - reversed + compensated);
+        const amount = r2(Math.min(r2(basicAmount * TCS_RATE), Math.max(0, room)));
+        reversed += amount;
+        return { rate: TCS_RATE, basicAmount, amount, status: "recorded", supplyType: null, components: null, reason: null };
+      }
+      const rates: TcsComponentRates = {};
+      for (const h of heads()) rates[h] = h === "igst" ? TCS_IGST_RATE : h === "cgst" ? TCS_CGST_RATE : TCS_SGST_RATE;
+      const want = tcsComponentsOn(basicAmount, rates).components;
+      const components: TcsComponentAmounts = {};
+      let amount = 0;
+      for (const h of heads()) {
+        const room = r2((settledParts[h] ?? 0) - (reversedParts[h] ?? 0) + (compensatedParts[h] ?? 0));
+        const v = r2(Math.min(want[h] ?? 0, Math.max(0, room)));
+        components[h] = v;
+        reversedParts[h] = r2((reversedParts[h] ?? 0) + v);
+        amount += v;
+      }
+      amount = r2(amount);
       reversed += amount;
-      return { ...t, amount, status: "recorded" };
+      return { rate: TCS_RATE, basicAmount, amount, status: "recorded", supplyType: settledTcs!.supplyType ?? null, components, reason: null };
     },
     compensate(compensatesLedgerId: string, valueRestored: number): TcsEntry | null {
       if (!recorded) return null;
       const target = (fresh.get(compensatesLedgerId) ?? byId.get(compensatesLedgerId)?.tcs) as TcsEntry | null | undefined;
       const refunded = Number(byId.get(compensatesLedgerId)?.refundedValue) || 0;
-      if (!target || target.status !== "recorded" || !(target.amount > 0) || refunded <= 0) return { rate: TCS_RATE, basicAmount: 0, amount: 0, status: "recorded" };
+      const zero: TcsEntry = { rate: TCS_RATE, basicAmount: 0, amount: 0, status: "recorded", supplyType: settledTcs!.supplyType ?? null, components: split ? {} : null, reason: null };
+      if (!target || target.status !== "recorded" || !(target.amount > 0) || refunded <= 0) return zero;
       const share = Math.min(1, Math.max(0, valueRestored) / refunded);
-      const room = r2(reversed - compensated);
-      const amount = r2(Math.min(r2(target.amount * share), Math.max(0, room)));
+      const basicAmount = r2((target.basicAmount ?? 0) * share);
+      if (!split || !target.components) {
+        const room = r2(reversed - compensated);
+        const amount = r2(Math.min(r2(target.amount * share), Math.max(0, room)));
+        compensated += amount;
+        return { ...zero, basicAmount, amount, components: split ? {} : null };
+      }
+      const components: TcsComponentAmounts = {};
+      let amount = 0;
+      for (const h of heads()) {
+        const room = r2((reversedParts[h] ?? 0) - (compensatedParts[h] ?? 0));
+        const v = r2(Math.min(r2((target.components[h] ?? 0) * share), Math.max(0, room)));
+        components[h] = v;
+        compensatedParts[h] = r2((compensatedParts[h] ?? 0) + v);
+        amount += v;
+      }
+      amount = r2(amount);
       compensated += amount;
-      return { rate: TCS_RATE, basicAmount: r2((target.basicAmount ?? 0) * share), amount, status: "recorded" };
+      return { ...zero, basicAmount, amount, components };
     },
   };
 }

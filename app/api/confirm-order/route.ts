@@ -4,6 +4,7 @@ import { getAdminDb } from "@/lib/firebaseAdmin";
 import { Timestamp } from "firebase-admin/firestore";
 import { mintNumbers } from "@/lib/humanIds";
 import { computeLineTaxSnapshot } from "@/lib/sellerTax";
+import { classifyTcs, deliveryStateEvidence, sellerGstEvidence, type SellerGstEvidence, type TcsClassification } from "@/lib/tax/tcsClassification";
 import {
   ORDER_COMBO_ITEMS_PRIVATE_COLLECTION,
   ORDER_TAX_PRIVATE_COLLECTION,
@@ -318,21 +319,25 @@ export async function POST(request: Request) {
           tx.get(db.collection("vendors").where("uid", "==", vid).limit(1))
         )
       );
+      // Per seller, frozen here: the seller's ADMIN-APPROVED GST registration
+      // (the one GSTIN on their verified tax profile — "" unless approved),
+      // its state from the GSTIN, and the GST TCS classification against the
+      // order's server-validated delivery state (lib/tax/tcsClassification).
+      // Missing / unapproved / inconsistent evidence is recorded as such and
+      // its TCS goes to review — nothing is guessed. A later profile edit or
+      // address edit never changes this record.
+      const delivery = deliveryStateEvidence(order as Record<string, unknown>);
       const sellerTaxByVendor: Record<
         string,
-        { gstStatus: string; gstin: string }
+        { gstStatus: string; gstin: string; gstEvidence: SellerGstEvidence; tcs: TcsClassification }
       > = {};
       vendorQuerySnaps.forEach((qs, i) => {
-        const d = (qs.docs[0]?.data() || {}) as {
-          taxProfile?: { gstStatus?: unknown; gstin?: unknown };
-        };
+        const evidence = sellerGstEvidence(qs.docs[0]?.data() as Record<string, unknown> | undefined);
         sellerTaxByVendor[vendorIds[i]] = {
-          gstStatus:
-            typeof d.taxProfile?.gstStatus === "string"
-              ? d.taxProfile.gstStatus
-              : "UNKNOWN",
-          gstin:
-            typeof d.taxProfile?.gstin === "string" ? d.taxProfile.gstin : "",
+          gstStatus: evidence.gstStatus,
+          gstin: evidence.gstin,
+          gstEvidence: evidence,
+          tcs: classifyTcs(evidence, delivery),
         };
       });
 
@@ -422,6 +427,8 @@ export async function POST(request: Request) {
         ),
         items: snapshotItems,
         sellers: sellerTaxByVendor,
+        // The validated delivery location the TCS classification used.
+        delivery,
       };
 
       // Stage 5A: the ITEM-level declarations of every Combo line, frozen at

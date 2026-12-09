@@ -5,6 +5,7 @@ import { emitOrderPlacedNotifications } from "@/lib/orderNotifications";
 import { computeOrderPricing, type PricedItemInput } from "@/lib/orderPricing";
 import { YOMICO_COMMISSION_AMOUNT, YOMICO_COMMISSION_RATE, commissionOrderStamp } from "@/lib/commissionPolicy";
 import { sellerChargesStamp } from "@/lib/sellerCharges";
+import { ADDRESS_ID_PATTERN, resolveDeliveryAddress, type DeliveryAddressSnapshot } from "@/lib/orders/deliveryAddress";
 import { PAY_ON_DELIVERY_UPI } from "@/lib/upiPayment";
 import { isProductVisible } from "@/lib/products/visibility";
 import { comboPurchaseItemsOf, setSnapshotForOrderLine, setSnapshotKey } from "@/lib/products/setContents";
@@ -172,16 +173,36 @@ export async function POST(request: Request) {
       variantId: typeof i?.variantId === "string" ? i.variantId : undefined,
     }));
 
-    const customerName = typeof body.customerName === "string" ? body.customerName.trim() : "";
-    const phone = typeof body.phone === "string" ? body.phone.trim() : "";
-    const address = typeof body.address === "string" ? body.address.trim() : "";
-
-    if (!customerName || !address) {
-      return Response.json({ error: "Fill all checkout fields" }, { status: 400 });
+    // Delivery address. The checkout sends the id of the customer's SAVED
+    // address; the server resolves it below (after the idempotent fast path,
+    // so a retry is never refused over a later address edit) from the
+    // customer's own address book, and derives the name, phone, address and
+    // GST delivery state from it — any of those fields in the request are
+    // then ignored (lib/orders/deliveryAddress).
+    //
+    // A request WITHOUT an addressId (a checkout page loaded before this
+    // change) keeps the previous behaviour — the typed fields, exactly as
+    // validated before — but records no validated delivery state, so the
+    // order's GST TCS classification goes to review instead of being guessed.
+    const addressIdInput = body.addressId;
+    if (addressIdInput !== undefined && addressIdInput !== null &&
+        (typeof addressIdInput !== "string" || !ADDRESS_ID_PATTERN.test(addressIdInput))) {
+      return Response.json({ error: "Please choose a delivery address." }, { status: 400 });
     }
+    const addressId: string | null = typeof addressIdInput === "string" ? addressIdInput : null;
 
-    if (!/^\d{10}$/.test(phone)) {
-      return Response.json({ error: "Enter valid 10 digit phone number" }, { status: 400 });
+    let customerName = typeof body.customerName === "string" ? body.customerName.trim() : "";
+    let phone = typeof body.phone === "string" ? body.phone.trim() : "";
+    let address = typeof body.address === "string" ? body.address.trim() : "";
+
+    if (!addressId) {
+      if (!customerName || !address) {
+        return Response.json({ error: "Fill all checkout fields" }, { status: 400 });
+      }
+
+      if (!/^\d{10}$/.test(phone)) {
+        return Response.json({ error: "Enter valid 10 digit phone number" }, { status: 400 });
+      }
     }
 
     const rawCode = typeof body.couponCode === "string" ? body.couponCode.trim() : "";
@@ -212,6 +233,19 @@ export async function POST(request: Request) {
         { error: "Your account has been blocked. Please contact support." },
         { status: 403 }
       );
+    }
+
+    // The saved address, owned by THIS customer, validated on the server.
+    let deliveryAddress: DeliveryAddressSnapshot | null = null;
+    if (addressId) {
+      const resolved = await resolveDeliveryAddress(db, requester, addressId);
+      if (!resolved.ok) {
+        return Response.json({ error: resolved.error }, { status: resolved.status });
+      }
+      deliveryAddress = resolved.address;
+      customerName = deliveryAddress.fullName;
+      phone = deliveryAddress.phone;
+      address = deliveryAddress.formatted;
     }
 
     // Reward points: the request carries only a boolean. Eligibility, the
@@ -522,6 +556,9 @@ export async function POST(request: Request) {
         customerName,
         phone,
         address,
+        // Immutable, server-validated delivery address (absent on a legacy
+        // request that sent no addressId).
+        ...(deliveryAddress ? { deliveryAddress } : {}),
         userEmail: requester.email,
         userId: requester.uid,
         vendorIds: pricing.vendorIds,

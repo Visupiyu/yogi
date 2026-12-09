@@ -66,6 +66,8 @@ export const suites = [
   // GST-0: one shared GST rate definition (lib/tax/gstRates.ts), no behaviour change.
   { name: "gst-rates-helper", file: "scripts/test/gst-rates/helper.test.mts", emulators: "" },
   { name: "seller-charges-helper", file: "scripts/test/seller-charges/helper.test.mts", emulators: "" },
+  // PR #24: seller GST evidence, validated delivery state, GST TCS heads.
+  { name: "tcs-classification-helper", file: "scripts/test/tcs-classification/helper.test.mts", emulators: "" },
   { name: "product-approval-rules", file: "scripts/test/product-approval/rules.test.mts", ...fs("firestore") },
   { name: "product-approval", file: "scripts/test/product-approval/run.mts", ...fs("firestore"), harness: true },
   { name: "reconciliation", file: "scripts/test/reconciliation/run.mts", ...fs("firestore") },
@@ -139,6 +141,7 @@ export const suites = [
   { name: "commission-policy-rules", file: "scripts/test/commission-policy/rules.test.mts", ...fs("firestore") },
   { name: "payout-eligibility-helper", file: "scripts/test/payout-eligibility/helper.test.mts", emulators: "", harness: true },
   { name: "payout-commission", file: "scripts/test/payout-commission/run.mts", ...fs("firestore"), harness: true },
+  { name: "order-tax-snapshot", file: "scripts/test/order-tax-snapshot/run.mts", ...fs("firestore"), harness: true },
   // Stage 6A: moderation safeguards (approval / unblock requirements, P2, admin-browser lock).
   { name: "stage6a-moderation-helper", file: "scripts/test/stage6a-moderation/helper.test.mts", emulators: "" },
   { name: "stage6a-moderation-rules", file: "scripts/test/stage6a-moderation/rules.test.mts", ...fs("firestore") },

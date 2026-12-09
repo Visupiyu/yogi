@@ -720,6 +720,11 @@ service cloud.firestore {
         // The seller-charges policy (fixed ₹49 courier legs, GST TCS) stamped
         // at acceptance (lib/sellerCharges): server-only, admins included.
         && unchanged('sellerChargesPolicy')
+        // The immutable tax snapshot frozen at confirmation (seller GST
+        // evidence, GST TCS classification) and the server-validated delivery
+        // address it was classified against: server-only, admins included.
+        && unchanged('taxSnapshot')
+        && unchanged('deliveryAddress')
         && unchanged('paymentMethod')
         && (
           unchanged('paymentStatus')
