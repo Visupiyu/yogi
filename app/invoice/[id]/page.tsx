@@ -7,6 +7,7 @@ import { doc, getDoc } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase";
 import { onAuthStateChanged } from "firebase/auth";
 import Invoice from "@/components/invoice/Invoice";
+import { invoiceSellerGstin } from "@/lib/invoiceSeller";
 import LoadErrorState from "@/components/LoadErrorState";
 import { customerLoginUrl } from "@/lib/authRedirect";
 
@@ -106,5 +107,7 @@ export default function InvoicePage() {
     );
   }
 
-  return <Invoice order={state.order} type="customer" />;
+  // The seller GSTIN comes ONLY from the order's frozen tax snapshot
+  // (lib/invoiceSeller): never from the seller's current profile.
+  return <Invoice order={{ ...state.order, vendorGST: invoiceSellerGstin(state.order) }} type="customer" />;
 }

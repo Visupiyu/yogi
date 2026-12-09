@@ -68,6 +68,7 @@ export const suites = [
   { name: "seller-charges-helper", file: "scripts/test/seller-charges/helper.test.mts", emulators: "" },
   // PR #24: seller GST evidence, validated delivery state, GST TCS heads.
   { name: "tcs-classification-helper", file: "scripts/test/tcs-classification/helper.test.mts", emulators: "" },
+  { name: "invoice-seller-helper", file: "scripts/test/invoice-seller/helper.test.mts", emulators: "" },
   { name: "product-approval-rules", file: "scripts/test/product-approval/rules.test.mts", ...fs("firestore") },
   { name: "product-approval", file: "scripts/test/product-approval/run.mts", ...fs("firestore"), harness: true },
   { name: "reconciliation", file: "scripts/test/reconciliation/run.mts", ...fs("firestore") },

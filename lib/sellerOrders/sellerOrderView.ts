@@ -34,6 +34,7 @@
 // Dependency-free apart from shared pure helpers, so the server loader, the
 // seller pages (types) and the tests share it.
 import { computeVendorShare } from "@/lib/vendorEarnings";
+import { invoiceSellerGstin } from "@/lib/invoiceSeller";
 import { netSettledCommission } from "@/lib/vendorPayable";
 import {
   deriveFulfilmentStage,
@@ -91,6 +92,12 @@ export type SellerOrderSummary = {
 
 export type SellerOrderDetail = SellerOrderSummary & {
   invoiceNumber: string | null;
+  /**
+   * THIS seller's admin-approved GSTIN as frozen in the order's tax snapshot
+   * at confirmation (lib/invoiceSeller) — for their invoice. Never another
+   * seller's, never the current editable profile; null when not recorded.
+   */
+  sellerGstin: string | null;
   confirmedAt: string | null;
   deliveryDeadlineAt: string | null;
   deliveredAt: string | null;
@@ -114,7 +121,7 @@ export const SELLER_ORDER_SUMMARY_KEYS = [
 ] as const;
 export const SELLER_ORDER_DETAIL_KEYS = [
   ...SELLER_ORDER_SUMMARY_KEYS,
-  "invoiceNumber", "confirmedAt", "deliveryDeadlineAt", "deliveredAt", "customer", "shipping", "cancellable",
+  "invoiceNumber", "sellerGstin", "confirmedAt", "deliveryDeadlineAt", "deliveredAt", "customer", "shipping", "cancellable",
 ] as const;
 export const SELLER_ORDER_ITEM_KEYS = [
   "itemKey", "productId", "name", "image", "qty", "price", "lineTotal", "size", "color",
@@ -263,6 +270,7 @@ export function buildSellerOrderDetail(params: {
   return {
     ...summary,
     invoiceNumber: strOrNull(order.invoiceNumber),
+    sellerGstin: invoiceSellerGstin(order, params.vendorUid),
     confirmedAt: toIso(ownRecord?.confirmedAt ?? order.confirmedAt),
     deliveryDeadlineAt: toIso(ownRecord?.deliveryDeadlineAt ?? order.deliveryDeadlineAt),
     deliveredAt: toIso(order.deliveredAt),

@@ -70,6 +70,7 @@ const { POST: confirmRoute } = await import("../../../app/api/confirm-order/rout
 const { POST: createOrderRoute } = await import("../../../app/api/create-order/route.ts");
 const { POST: finalizeRoute } = await import("../../../app/api/finalize-online-order/route.ts");
 const { POST: transitionRoute } = await import("../../../app/api/item-request/transition/route.ts");
+const { GET: sellerOrderRoute } = await import("../../../app/api/seller/orders/[orderId]/route.ts");
 const { itemKeyForOrderIndex, itemRequestId, refundableForOrderIndex } = await import("../../../lib/itemRequests.ts");
 const { loadVendorPayableBreakdown } = await import("../../../lib/vendorPayableServer.ts");
 const { settleOrderCommission, reverseOrderCommission, REFUND_REVERSAL_COLLECTION } = await import("../../../lib/commissionSettlementServer.ts");
@@ -117,6 +118,10 @@ const deliver = async (orderId: string, at: Date) =>
 const ledgerOf = async (orderId: string) => (await db.collection(LEDGER).where("orderId", "==", orderId).get()).docs.map((d) => ({ id: d.id, ...d.data() } as Loose));
 const sellerOrder = async (orderId: string, v: string) => (await db.collection("sellerOrders").doc(`${orderId}_${v}`).get()).data() as Loose;
 const payable = async (v: string) => loadVendorPayableBreakdown(db, v) as Promise<Loose>;
+/** The seller's own order view — exactly what the seller invoice page loads. */
+const sellerView = async (v: string, orderId: string) => out(await sellerOrderRoute(
+  new Request(`http://x/api/seller/orders/${orderId}`, { headers: { authorization: `Bearer ${tok(v)}` } }),
+  { params: Promise.resolve({ orderId }) }));
 
 // A body the browser could forge: none of it may reach an order placed with an addressId.
 const FORGED = { customerName: "Mallory", phone: "9000000000", address: "999 Forged Lane, Mumbai, Maharashtra" };
@@ -292,6 +297,13 @@ try {
   await vgRef.update({ "taxProfile.gstin": GSTIN_MH, "taxProfile.gstRegistrationState": "Maharashtra", taxVerificationStatus: "PENDING" });
   await db.collection("addresses").doc("addr_b1_gj").update({ state: "Maharashtra" });
   const snap2 = (await getOrder(own.orderId)).taxSnapshot;
+  // Invoices read the frozen GSTIN — checked WHILE the seller's live profile holds a different, unapproved one.
+  const invG = await sellerView(VG, own.orderId);
+  const invM = await sellerView(VM, own.orderId);
+  record("IN1 seller INVOICE GSTIN comes from the immutable snapshot: with the seller's CURRENT profile edited to another (unapproved) GSTIN, their invoice still shows the GSTIN approved at confirmation (24…); each seller sees only their own (Maharashtra seller 27…, never the other's)",
+    invG.status === 200 && invG.body.order?.sellerGstin === GSTIN_GJ && invM.status === 200 && invM.body.order?.sellerGstin === GSTIN_MH &&
+      !J(invM.body).includes(GSTIN_GJ),
+    J({ g: [invG.status, invG.body.order?.sellerGstin], m: [invM.status, invM.body.order?.sellerGstin] }));
   record("SN3 the snapshot NEVER changes afterwards: a later seller GST-profile edit and a later customer address edit leave the order's tax snapshot byte-identical",
     J(snap2) === J(snap1) && (await getOrder(own.orderId)).deliveryAddress?.stateCode === "24");
   await vgRef.update({ "taxProfile.gstin": GSTIN_GJ, "taxProfile.gstRegistrationState": "Gujarat", taxVerificationStatus: "VERIFIED" });
@@ -395,6 +407,11 @@ try {
   await settleOrderCommission(db, histOld, new Date());
   const lso = (await ledgerOf(stampedOld)).find((l) => l.kind === "commission");
   const lho = (await ledgerOf(histOld)).find((l) => l.kind === "commission");
+  for (const id of [stampedOld, histOld]) await db.collection("orders").doc(id).update({ status: "Delivered" });
+  const invLegacy = await sellerView(VG, histOld);
+  record("IN2 a LEGACY order whose snapshot predates approval evidence (GSTIN recorded but not provably approved) -> the seller invoice gets no GSTIN (null, shown \"-\"), never the seller's current profile",
+    invLegacy.status === 200 && invLegacy.body.order?.sellerGstin === null && !J(invLegacy.body).includes(GSTIN_MH),
+    J({ s: invLegacy.status, g: invLegacy.body.order?.sellerGstin }));
   record("TS7 LEGACY orders behave safely: a stamped order confirmed before the classification existed -> pending-review (classification-missing), ₹0, never a guessed head; a fully historical (unstamped) order -> no TCS at all, as before",
     lso?.tcs?.status === "pending-review" && lso?.tcs?.reason === "classification-missing" && lso?.tcs?.amount === 0 && lho && lho.tcs === null,
     J({ stamped: lso?.tcs, hist: lho?.tcs }));

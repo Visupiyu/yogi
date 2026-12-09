@@ -7,6 +7,7 @@ import { doc, getDoc } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase";
 import { onAuthStateChanged } from "firebase/auth";
 import Invoice from "@/components/invoice/Invoice";
+import { invoiceSellerGstin } from "@/lib/invoiceSeller";
 
 export default function AdminInvoicePage() {
 
@@ -91,7 +92,7 @@ export default function AdminInvoicePage() {
 
   return (
     <Invoice
-      order={order}
+      order={{ ...order, vendorGST: invoiceSellerGstin(order) }}
       type="admin"
     />
   );
