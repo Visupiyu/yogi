@@ -253,11 +253,9 @@ service cloud.firestore {
     }
 
     function unchanged(field) {
-      // A field being deleted entirely (present before, absent after) must
-      // count as a change, not "unchanged" — otherwise an update can strip a
-      // protected field via FieldValue.delete() to bypass this check.
-      return (field in resource.data) == (field in request.resource.data)
-        && (!(field in resource.data) || request.resource.data[field] == resource.data[field]);
+      return !request.resource.data.diff(resource.data)
+        .affectedKeys()
+        .hasAny([field]);
     }
 
     function isValidString(field, maxLen) {

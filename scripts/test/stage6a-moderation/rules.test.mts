@@ -45,6 +45,29 @@ async function check(name: string, fn: () => Promise<unknown>) {
   catch (e) { console.log(`FAIL  ${name}  — ${(e as Error).message}`); fail++; }
 }
 
+async function assertFailsWithoutExpressionLimit(promise: Promise<unknown>) {
+  try {
+    await promise;
+  } catch (error) {
+    const message = String((error as Error).message ?? error);
+    const normalizedMessage = message.toLowerCase();
+    const code = String((error as { code?: unknown }).code ?? "").toLowerCase();
+
+    if (normalizedMessage.includes("maximum of 1000 expressions")) {
+      throw new Error(`Request hit the Firestore expression limit: ${message}`);
+    }
+
+    const isPermissionDenied =
+      code === "permission-denied" ||
+      normalizedMessage.includes("permission_denied") ||
+      normalizedMessage.includes("permission-denied");
+
+    if (!isPermissionDenied) throw error;
+    return;
+  }
+  throw new Error("Expected a PERMISSION_DENIED response.");
+}
+
 const SELLER = "s6a_seller";
 const ADMIN_EMAIL = "adminyogimart@gmail.com";
 const RR_AT = new Date("2026-11-01T10:00:00Z");
@@ -86,6 +109,25 @@ for (const id of ["single", "combo"]) {
 await check("positive control: admin browser may still change a SINGLE product's category (Grocery rule is Combo-only)",
   () => assertSucceeds(updateDoc(admin("single"), { categoryId: "GROCERY" })));
 
+// unchanged(field) semantics: absent in both documents remains unchanged;
+// adding, removing, or changing a protected field is denied without the limit.
+await check("unchanged helper: absent listingType in both documents permits an unrelated admin edit",
+  () => assertSucceeds(updateDoc(admin("single"), { title: "Still a single" })));
+await check("unchanged helper: adding listingType to a single product is denied without the expression limit",
+  () => assertFailsWithoutExpressionLimit(updateDoc(admin("single"), { listingType: "set" })));
+await check("unchanged helper: changing a Combo listingType is denied without the expression limit",
+  () => assertFailsWithoutExpressionLimit(updateDoc(admin("combo"), { listingType: "single" })));
+await check("unchanged helper: removing a Combo listingType is denied without the expression limit",
+  () => assertFailsWithoutExpressionLimit(updateDoc(admin("combo"), { listingType: deleteField() })));
+await check("unchanged helper: nested comboTaxReview map changes are denied without the expression limit", async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => updateDoc(doc(ctx.firestore(), "products", "combo"), {
+    comboTaxReview: { status: "UNVERIFIED", audit: { source: "seed" } },
+  }));
+  await assertFailsWithoutExpressionLimit(updateDoc(admin("combo"), { "comboTaxReview.audit.source": "browser" }));
+});
+await check("unchanged helper: representative moderation denial completes without the expression limit",
+  () => assertFailsWithoutExpressionLimit(updateDoc(admin("single"), { approvalStatus: "rejected" })));
+
 // ---- P4: moderation fields, every product ----
 const MODERATION_WRITES: [string, Record<string, unknown>][] = [
   ["approvalStatus", { approvalStatus: "rejected" }],
@@ -114,6 +156,8 @@ await check("P4 admin browser cannot UNBLOCK directly (active:true on a blocked 
 
 // ---- Closure P1: chargeable prices and a Combo's category are server-only ----
 await reseed();
+await check("unchanged helper: protected price denial completes without the expression limit",
+  () => assertFailsWithoutExpressionLimit(updateDoc(admin("single"), { sellingPrice: 899 })));
 const PRICE_WRITES: [string, Record<string, unknown>][] = [
   ["sellingPrice (below ₹499)", { sellingPrice: 100 }],
   ["sellingPrice (valid)", { sellingPrice: 899 }],
@@ -181,13 +225,23 @@ for (const id of ["single", "combo", "pending"]) {
 
 // ---- Stage 5A locks still hold for admins ----
 await check("Stage 5A lock intact: admin browser cannot add hsn to a Combo", () => assertFails(updateDoc(admin("combo"), { hsn: "6204" })));
-await check("Stage 5A lock intact: admin browser cannot change setContents", () => assertFails(updateDoc(admin("combo"), { setContents: [] })));
+await check("unchanged helper: array changes in setContents are denied without the expression limit",
+  () => assertFailsWithoutExpressionLimit(updateDoc(admin("combo"), { setContents: [] })));
+await check("unchanged helper: nested array-item changes in setContents are denied without the expression limit",
+  () => assertFailsWithoutExpressionLimit(updateDoc(admin("combo"), { setContents: [
+    { itemId: "i_00000000000000c1", name: "Kurti", qty: 2 },
+    { itemId: "i_00000000000000c2", name: "Pant", qty: 1 },
+  ] })));
 
 // ---- seller / customer / signed-out permissions unchanged ----
 await reseed();
-await check("seller still cannot approve their own product (approvalStatus) — DENIED", () => assertFails(updateDoc(seller("pending"), { approvalStatus: "approved" })));
+await check("seller still cannot approve their own product (approvalStatus), without the expression limit",
+  () => assertFailsWithoutExpressionLimit(updateDoc(seller("pending"), { approvalStatus: "approved" })));
 await check("seller still cannot clear re-review markers — DENIED", () => assertFails(updateDoc(seller("single"), { reReviewFields: deleteField() })));
-await check("seller still cannot change price directly — DENIED", () => assertFails(updateDoc(seller("single"), { sellingPrice: 100 })));
+await check("seller still cannot change price directly, without the expression limit",
+  () => assertFailsWithoutExpressionLimit(updateDoc(seller("single"), { sellingPrice: 100 })));
+await check("seller still cannot change a variant array directly, without the expression limit",
+  () => assertFailsWithoutExpressionLimit(updateDoc(seller("single"), { variants: [{ id: "v1", price: 900, stock: 2 }] })));
 await check("positive control: seller may still edit a non-reviewed listing field (warranty) on their approved product",
   () => assertSucceeds(updateDoc(seller("single"), { warranty: "1 year" })));
 await check("positive control: seller may still edit the title of a PENDING product", () => assertSucceeds(updateDoc(seller("pending"), { title: "Pending Lamp v2" })));
