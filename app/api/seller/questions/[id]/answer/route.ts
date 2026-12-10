@@ -1,4 +1,4 @@
-import { Timestamp } from "firebase-admin/firestore";
+import { FieldValue, Timestamp } from "firebase-admin/firestore";
 import { verifyRequestUser } from "@/lib/serverAuth";
 import { sellerEmailNotVerified } from "@/lib/sellerEmailVerification";
 import { getAdminDb } from "@/lib/firebaseAdmin";
@@ -60,13 +60,27 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       return Response.json({ error: "Question not found." }, { status: 404 });
     }
 
-    await questionRef.update({
+    // The public question never carries a seller uid (productQuestions is
+    // publicly readable); ownership is the PRODUCT's vendorId, checked above.
+    // A legacy vendorId on the question is removed in the same write, and the
+    // answering seller is recorded in the admin-only companion.
+    const now = Timestamp.now();
+    const batch = db.batch();
+    batch.update(questionRef, {
       answer,
       status: "Answered",
-      // Re-pinned to the product's real owner, whatever the question said.
-      vendorId: requester.uid,
-      answeredAt: Timestamp.now(),
+      answeredAt: now,
+      ...(questionSnap.get("vendorId") !== undefined ? { vendorId: FieldValue.delete() } : {}),
     });
+    // The companion is also the seller question index (app/api/seller/questions
+    // pages it newest-first by vendorId + createdAt), so a legacy question
+    // answered before migration keeps its product and original date there.
+    const createdAt = questionSnap.get("createdAt");
+    batch.set(db.collection("productQuestionsPrivate").doc(id), {
+      answeredBy: requester.uid, vendorId: requester.uid, answeredAt: now, productId,
+      createdAt: createdAt === undefined ? null : createdAt,
+    }, { merge: true });
+    await batch.commit();
     return Response.json({ success: true });
   } catch (error) {
     console.error("seller question answer failed:", error);

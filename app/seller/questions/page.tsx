@@ -7,14 +7,7 @@ import {
 } from "react";
 import { useRouter } from "next/navigation";
 
-import {
-  collection,
-  getDocs,
-  query,
-  where
-} from "firebase/firestore";
-
-import { auth, db }
+import { auth }
 from "@/lib/firebase";
 import { onAuthStateChanged } from "firebase/auth";
 
@@ -30,8 +23,12 @@ export default function SellerQuestionsPage(){
   setLoading] =
   useState(true);
 
-  const [vendorUid, setVendorUid] =
-  useState("");
+  // Newest-first pages from app/api/seller/questions (opaque cursor).
+  const [nextCursor, setNextCursor] =
+  useState<string | null>(null);
+
+  const [loadingMore, setLoadingMore] =
+  useState(false);
 
   useEffect(()=>{
 
@@ -42,8 +39,7 @@ export default function SellerQuestionsPage(){
         return;
       }
 
-      setVendorUid(user.uid);
-      loadQuestions(user.uid);
+      loadQuestions();
 
     });
 
@@ -51,43 +47,35 @@ export default function SellerQuestionsPage(){
 
   },[router]);
 
- const loadQuestions = async (vendorUid: string) => {
+ // One page of the server-side list (app/api/seller/questions): ownership
+ // comes from the PRODUCT, and the public questions carry no seller uid.
+ const fetchPage = async (cursor: string | null) => {
+  const idToken = await auth.currentUser?.getIdToken();
+  const url = cursor ? `/api/seller/questions?cursor=${encodeURIComponent(cursor)}` : "/api/seller/questions";
+  const response = await fetch(url, { headers: { Authorization: `Bearer ${idToken}` } });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw Object.assign(new Error(`questions ${response.status}`), { serverMessage: result?.error });
+  return {
+    items: (Array.isArray(result?.questions) ? result.questions : []) as any[],
+    next: typeof result?.nextCursor === "string" && result?.hasMore === true ? result.nextCursor as string : null,
+  };
+ };
+
+ const loadQuestions = async () => {
 
   try {
 
-    const snapshot = await getDocs(
+    const { items, next } = await fetchPage(null);
 
-      query(
+    setQuestions(items);
+    setNextCursor(next);
 
-        collection(db, "productQuestions"),
+  } catch (error: any) {
 
-        where(
-          "vendorId",
-          "==",
-          vendorUid
-        )
-
-      )
-
-    );
-
-    const data: any[] = [];
-
-    snapshot.forEach((docSnap) => {
-
-      data.push({
-
-        ...docSnap.data(),
-
-        id: docSnap.id,
-
-      });
-
-    });
-
-    setQuestions(data);
-
-  } catch (error) {
+    if (error?.serverMessage) {
+      toast.error(error.serverMessage);
+      return;
+    }
 
     console.log(error);
       toast.error("Couldn't load this page's data. Please check your connection and refresh to try again.");
@@ -98,6 +86,24 @@ export default function SellerQuestionsPage(){
   }
 
 };
+  const loadMore = async () => {
+    if (!nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const { items, next } = await fetchPage(nextCursor);
+      setQuestions((prev) => {
+        const have = new Set(prev.map((q) => q.id));
+        return [...prev, ...items.filter((q) => !have.has(q.id))];
+      });
+      setNextCursor(next);
+    } catch (error: any) {
+      console.log(error);
+      toast.error(error?.serverMessage || "Couldn't load more questions. Please try again.");
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
   const saveAnswer =
   async(
     id:string,
@@ -127,7 +133,8 @@ export default function SellerQuestionsPage(){
         "Answer Saved"
       );
 
-      loadQuestions(vendorUid);
+      // Update the saved question in place, keeping the pages already loaded.
+      setQuestions((prev) => prev.map((q) => (q.id === id ? { ...q, answer: answer.trim(), status: "Answered" } : q)));
 
     }catch(error){
 
@@ -306,6 +313,18 @@ export default function SellerQuestionsPage(){
             );
 
           })}
+
+          {nextCursor && (
+            <div className="text-center">
+              <button
+                onClick={loadMore}
+                disabled={loadingMore}
+                className="bg-white border px-6 py-3 rounded-xl shadow disabled:opacity-50"
+              >
+                {loadingMore ? "Loading..." : "Load more questions"}
+              </button>
+            </div>
+          )}
 
         </div>
 

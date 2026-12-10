@@ -5,12 +5,16 @@
  * Initialises firebase-admin directly against a demo project; never reads a
  * real credential. Proves scripts/ops/suppress-orphan-public-profile.ts:
  *   - dry run writes nothing (read-only transaction);
- *   - apply changes ONLY the five suppression fields, preserves every other
- *     field, and writes exactly one structured audit_logs entry;
+ *   - apply changes ONLY `status` on the public profile, writes the four
+ *     suppression metadata fields to the admin-only
+ *     vendorPublicSuppressions/{id} record (never to the public profile),
+ *     preserves every other field, and writes exactly one structured
+ *     audit_logs entry — all in one transaction;
  *   - refuses: missing profile, uid mismatch / absent, status not exactly
- *     Approved, unexpected suppression fields, an authoritative seller record,
- *     a legacy vendors/{uid} record, a vendors/{id} collision, invalid ids,
- *     invalid operator;
+ *     Approved, suppression fields on the public profile (older format), an
+ *     existing private record for an unsuppressed profile, an authoritative
+ *     seller record, a legacy vendors/{uid} record, a vendors/{id} collision,
+ *     invalid ids, invalid operator;
  *   - is idempotent (repeat apply = already-suppressed, no write) and safe
  *     under concurrency (five simultaneous applies -> one suppression, one
  *     audit entry);
@@ -60,10 +64,12 @@ const ID = {
   OK: U("orphanok"), OK2: U("orphantwo"), RACE: U("orphanrace"), MISSING: U("missing"), PENDING: U("pending"),
   LOWER: U("lowercase"), BLOCKED: U("blockedother"), MARKED: U("premarked"), SELLER: U("withseller"),
   LEGACY: U("legacydoc"), COLLIDE: U("collision"), UIDBAD: U("uidmismatch"), UIDNONE: U("uidabsent"),
+  OLDFMT: U("oldformat"), RECAPPROVED: U("recordapproved"), RECOTHER: U("recordother"),
 };
+const RECORDS = "vendorPublicSuppressions";
 const PII = { businessName: "Private Shop Name", city: "Hidden City", phone: "9876543210", email: "seller.private@example.com" };
 
-async function clearAll() { for (const c of ["vendors_public", "vendors", "audit_logs", "products"]) await db.recursiveDelete(db.collection(c)); }
+async function clearAll() { for (const c of ["vendors_public", "vendors", "audit_logs", "products", RECORDS]) await db.recursiveDelete(db.collection(c)); }
 async function seed() {
   const pub = (id: string, data: Record<string, unknown>) =>
     db.collection("vendors_public").doc(id).set({ uid: id, status: "Approved", ...PII, storeLogo: "logo.png", rating: 0, nested: { a: 1, b: [1, 2] }, ...data });
@@ -76,6 +82,11 @@ async function seed() {
   await pub(ID.LEGACY, {}); await db.collection("vendors").doc(ID.LEGACY).set({ status: "Approved" }); // legacy: no uid field
   await pub(ID.COLLIDE, {}); await db.collection("vendors").doc(ID.COLLIDE).set({ uid: U("someoneelse"), status: "Approved" });
   await pub(ID.UIDBAD, { uid: U("differentuid") });
+  // Suppressed by an OLDER build: metadata still on the public profile, no private record.
+  await pub(ID.OLDFMT, { status: "Blocked", statusBeforeSuppression: "Approved", suppressedReason: "orphan public profile — no seller record", suppressedBy: "operator:old" });
+  // A private record already exists for a profile that is NOT suppressed (Approved), or was blocked for another reason.
+  await pub(ID.RECAPPROVED, {}); await db.collection(RECORDS).doc(ID.RECAPPROVED).set({ statusBeforeSuppression: "Approved", suppressedReason: "orphan public profile — no seller record" });
+  await pub(ID.RECOTHER, { status: "Blocked" }); await db.collection(RECORDS).doc(ID.RECOTHER).set({ statusBeforeSuppression: "Approved", suppressedReason: "something else" });
   await db.collection("products").doc("unrelated").set({ vendorId: ID.OK, title: "x" });
 }
 
@@ -114,27 +125,32 @@ try {
   const auditDocsNew = changedDocs.filter((k) => k.startsWith("audit_logs/"));
   const fieldsChanged = [...new Set([...Object.keys(before), ...Object.keys(after)])]
     .filter((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k])).sort();
-  record("apply: outcome suppressed; exactly the profile + one new audit_logs document changed",
-    applied.kind === "suppressed" && changedDocs.length === 2 && changedDocs.includes(`vendors_public/${ID.OK}`) && auditDocsNew.length === 1,
-    `outcome=${applied.kind} changed=${changedDocs.length} (profile + ${auditDocsNew.length} audit)`);
-  record("apply: ONLY status, statusBeforeSuppression, suppressedReason, suppressedAt, suppressedBy changed — every other field identical",
-    JSON.stringify(fieldsChanged) === JSON.stringify([...tool.SUPPRESSION_FIELDS].sort()) &&
-      Object.keys(before).every((k) => k === "status" || JSON.stringify(before[k]) === JSON.stringify(after[k])),
+  const priv = (await db.collection(RECORDS).doc(ID.OK).get()).data() as Record<string, any>;
+  record("apply: outcome suppressed; exactly the profile, its private record and one new audit_logs document changed",
+    applied.kind === "suppressed" && changedDocs.length === 3 && changedDocs.includes(`vendors_public/${ID.OK}`) &&
+      changedDocs.includes(`${RECORDS}/${ID.OK}`) && auditDocsNew.length === 1,
+    `outcome=${applied.kind} changed=${changedDocs.length} (${changedDocs.map((k) => k.split("/")[0]).join(",")})`);
+  record("apply: on the PUBLIC profile ONLY status changed — no suppression metadata, every other field identical",
+    JSON.stringify(fieldsChanged) === JSON.stringify([...tool.PUBLIC_SUPPRESSION_FIELDS]) &&
+      Object.keys(before).every((k) => k === "status" || JSON.stringify(before[k]) === JSON.stringify(after[k])) &&
+      tool.PRIVATE_SUPPRESSION_FIELDS.every((f) => !(f in after)) && !JSON.stringify(after).includes(OPERATOR),
     `changed=${fieldsChanged.join(",")}`);
-  record("apply: values — status Blocked, statusBeforeSuppression Approved, the fixed reason, server timestamp, operator",
-    after.status === "Blocked" && after.statusBeforeSuppression === "Approved" &&
-      after.suppressedReason === "orphan public profile — no seller record" &&
-      typeof after.suppressedAt?.toMillis === "function" && after.suppressedBy === OPERATOR && after.uid === ID.OK,
-    `status=${after.status} by=${after.suppressedBy}`);
+  record("apply: public status Blocked; the admin-only record holds statusBeforeSuppression Approved, the fixed reason, server timestamp, operator (exactly those four fields)",
+    after.status === "Blocked" && after.uid === ID.OK && priv?.statusBeforeSuppression === "Approved" &&
+      priv?.suppressedReason === "orphan public profile — no seller record" &&
+      typeof priv?.suppressedAt?.toMillis === "function" && priv?.suppressedBy === OPERATOR &&
+      JSON.stringify(Object.keys(priv).sort()) === JSON.stringify([...tool.PRIVATE_SUPPRESSION_FIELDS].sort()),
+    `status=${after.status} record=${JSON.stringify(Object.keys(priv || {}).sort())}`);
   const audits = await auditsFor(ID.OK);
   const a = audits[0];
-  record("apply: one structured audit_logs entry (action, actor, target, from/to status, operation, fields, checks, timestamp)",
+  record("apply: one structured audit_logs entry (action, actor, target, from/to status, operation, public + private fields, checks, timestamp)",
     audits.length === 1 && a.action === "vendor_public_profile_suppressed" && a.actorUid === OPERATOR && a.targetId === ID.OK &&
       a.details?.operation === "suppress-orphan-public-profile" && a.details?.collection === "vendors_public" &&
       a.details?.fromStatus === "Approved" && a.details?.toStatus === "Blocked" &&
-      JSON.stringify(a.details?.fieldsChanged) === JSON.stringify([...tool.SUPPRESSION_FIELDS]) &&
+      JSON.stringify(a.details?.fieldsChanged) === JSON.stringify(["status"]) &&
+      a.details?.privateRecord === RECORDS && JSON.stringify(a.details?.privateFields) === JSON.stringify([...tool.PRIVATE_SUPPRESSION_FIELDS]) &&
       a.details?.checks?.sellerRecordsForUid === 0 && a.details?.checks?.vendorsDocumentWithId === false &&
-      typeof a.createdAt?.toMillis === "function" && a.createdAt.toMillis() === after.suppressedAt.toMillis(),
+      typeof a.createdAt?.toMillis === "function" && a.createdAt.toMillis() === priv?.suppressedAt?.toMillis?.(),
     JSON.stringify(a?.details));
   record("apply: no vendors record was created; the unrelated product is untouched",
     (await db.collection("vendors").where("uid", "==", ID.OK).get()).empty && !(await db.collection("vendors").doc(ID.OK).get()).exists &&
@@ -163,6 +179,9 @@ try {
     ["status lowercase 'approved'", ID.LOWER, "profile-status-is-not-Approved"],
     ["status Blocked (not suppressed by this tool)", ID.BLOCKED, "profile-status-is-not-Approved"],
     ["unexpected suppression field present", ID.MARKED, "profile-has-unexpected-suppression-fields"],
+    ["suppressed by an older build (metadata still public, no private record)", ID.OLDFMT, "profile-has-unexpected-suppression-fields"],
+    ["private record exists for an Approved (unsuppressed) profile", ID.RECAPPROVED, "suppression-record-exists"],
+    ["Blocked profile whose private record holds another reason", ID.RECOTHER, "suppression-record-exists"],
     ["authoritative seller record exists", ID.SELLER, "seller-record-exists-for-uid"],
     ["legacy vendors/{uid} record (no uid field)", ID.LEGACY, "vendors-document-with-this-id-exists"],
     ["vendors/{id} collision owned by another uid", ID.COLLIDE, "vendors-document-with-this-id-exists"],
@@ -194,15 +213,18 @@ try {
       (await profile(ID.OK2)).status === "Approved",
     badIdResults.map((r) => (r.kind === "refused" ? r.reason : r.kind)).filter((x) => x !== "invalid-profile-id").join(",") || "all invalid-profile-id");
 
-  // ---------- source: the only writes are the profile update + one audit set ----------
+  // ---------- source: the only writes are the profile update, the private record create and one audit set ----------
   const src = fs.readFileSync(path.join(REPO, SCRIPT), "utf8");
   const updates = src.match(/tx\.update\(/g) || [];
   const sets = src.match(/tx\.set\(/g) || [];
-  const forbidden = [/\.delete\(/, /\.add\(/, /\.create\(/, /\.batch\(/, /bulkWriter/i, /recursiveDelete/, /collection\("vendors"\)\.doc\([^)]*\)\.(set|update)/, /\bdb\.collection\([^)]*\)\.doc\([^)]*\)\.(set|update)\(/];
-  record("source: exactly one tx.update (the profile) and one tx.set (the audit entry); no delete/add/create/batch/bulkWriter/recursiveDelete or direct writes",
-    updates.length === 1 && sets.length === 1 && /tx\.update\(profileRef,/.test(src) && /tx\.set\(db\.collection\("audit_logs"\)\.doc\(\),/.test(src) &&
+  const creates = src.match(/\.create\(/g) || [];
+  const forbidden = [/\.delete\(/, /\.add\(/, /\.batch\(/, /bulkWriter/i, /recursiveDelete/, /collection\("vendors"\)\.doc\([^)]*\)\.(set|update|create)/, /\bdb\.collection\([^)]*\)\.doc\([^)]*\)\.(set|update|create)\(/];
+  record("source: exactly one tx.update (the profile, status only), one tx.create (the private record) and one tx.set (the audit entry); no delete/add/batch/bulkWriter/recursiveDelete or direct writes",
+    updates.length === 1 && sets.length === 1 && creates.length === 1 &&
+      /tx\.update\(profileRef, \{ status: SUPPRESSED_STATUS \}\);/.test(src) && /tx\.create\(recordRef,/.test(src) &&
+      /tx\.set\(db\.collection\("audit_logs"\)\.doc\(\),/.test(src) &&
       forbidden.every((re) => !re.test(src)) && /export const PRODUCTION_ENABLED = false;/.test(src),
-    `update=${updates.length} set=${sets.length}`);
+    `update=${updates.length} create=${creates.length} set=${sets.length}`);
 
   // ---------- CLI guards (pure) ----------
   const emu = { FIRESTORE_EMULATOR_HOST: "127.0.0.1:8080" };
@@ -298,8 +320,8 @@ try {
   // ---------- nothing else touched ----------
   const finalSnap = await snapshotAll();
   const touched = diffKeys(s0, finalSnap).filter((k) => !k.startsWith("audit_logs/"));
-  record("only the three profiles deliberately suppressed changed (OK, RACE, OK2 via CLI); every other profile, vendors record and product unchanged",
-    JSON.stringify(touched.sort()) === JSON.stringify([`vendors_public/${ID.OK}`, `vendors_public/${ID.OK2}`, `vendors_public/${ID.RACE}`].sort()) &&
+  record("only the three profiles deliberately suppressed (OK, RACE, OK2 via CLI) and their private records changed; every other profile, record, vendors record and product unchanged",
+    JSON.stringify(touched.sort()) === JSON.stringify([ID.OK, ID.OK2, ID.RACE].flatMap((id) => [`vendors_public/${id}`, `${RECORDS}/${id}`]).sort()) &&
       diffKeys(s0, finalSnap).filter((k) => k.startsWith("audit_logs/")).length === 3,
     `non-audit changes=${touched.length}`);
 

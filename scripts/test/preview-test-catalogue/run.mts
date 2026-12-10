@@ -400,7 +400,14 @@ try {
 
     // The real CLI, as a separate process: refuses before any Firebase access.
     const cli = (args: string[], env: NodeJS.ProcessEnv) => {
-      const r = spawnSync("npx", ["tsx", "scripts/preview-test-catalogue.ts", ...args], { cwd: REPO, env: { PATH: process.env.PATH, HOME: process.env.HOME, ...env }, encoding: "utf8" });
+      // node --import tsx rather than `npx tsx`: on Windows "npx" is npx.cmd,
+      // which spawnSync cannot start without a shell (ENOENT, exit null).
+      // SystemRoot is required by Node's crypto/networking on Windows.
+      const r = spawnSync(process.execPath, ["--import", "tsx", "scripts/preview-test-catalogue.ts", ...args], {
+        cwd: REPO,
+        env: { PATH: process.env.PATH, HOME: process.env.HOME, ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}), ...env },
+        encoding: "utf8",
+      });
       return { code: r.status, out: `${r.stdout}${r.stderr}` };
     };
     const cliCases: [string, string[], NodeJS.ProcessEnv][] = [

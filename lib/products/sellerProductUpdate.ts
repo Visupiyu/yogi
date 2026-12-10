@@ -21,7 +21,7 @@
 // inside their own transaction and must refuse another seller's product
 // before planning anything).
 
-import { Timestamp, type DocumentReference, type Firestore, type Transaction } from "firebase-admin/firestore";
+import { FieldValue, Timestamp, type DocumentReference, type Firestore, type Transaction } from "firebase-admin/firestore";
 import {
   deriveDiscountPercent,
   pricePolicyFieldsChanged,
@@ -155,10 +155,25 @@ export function writeSellerProductEdit(
   existing: Record<string, unknown>,
   plan: { changes: Record<string, unknown>; reReview: string[] }
 ): void {
-  const { changes, reReview } = plan;
+  const { changes: allChanges, reReview } = plan;
   const now = Timestamp.now();
+  // The seller's cost price is private (products are publicly readable): it is
+  // written to the productPrivate/{id} companion (readable only by the
+  // product's own seller and admins). A legacy copy still on the public
+  // document is moved there by ANY edit — value unchanged unless this edit
+  // sets a new one — and removed from the product in the same transaction.
+  // (Every writer that sets productPrivate.costPrice removes the public copy
+  // in the same write, so a public copy is never newer than the private one.)
+  const { costPrice: newCost, ...changes } = allChanges;
+  const legacyPublicCost = Object.prototype.hasOwnProperty.call(existing, "costPrice");
+  const costPrice = newCost !== undefined ? newCost : legacyPublicCost ? existing.costPrice : undefined;
+  if (costPrice !== undefined && costPrice !== null) {
+    tx.set(db.collection("productPrivate").doc(ref.id),
+      { costPrice, vendorId: existing.vendorId ?? null, updatedAt: now }, { merge: true });
+  }
   tx.update(ref, {
     ...changes,
+    ...(legacyPublicCost ? { costPrice: FieldValue.delete() } : {}),
     ...(reReview.length > 0
       ? {
           approvalStatus: "pending",

@@ -6,26 +6,36 @@
  * Approved profile, so such a profile is shown in the public stores directory
  * even though /store/{id} and every order path already refuse it.
  *
- * This tool hides exactly one such profile, reversibly:
+ * This tool hides exactly one such profile, reversibly. The PUBLIC profile
+ * (world-readable) gets only:
  *   status                  "Approved" -> "Blocked"
- *   statusBeforeSuppression            -> "Approved"
+ * The suppression metadata goes to the ADMIN-ONLY record
+ * vendorPublicSuppressions/{id} (firestore.rules: admin read, no client write):
+ *   statusBeforeSuppression            -> "Approved"   (what a restore needs)
  *   suppressedReason                   -> "orphan public profile — no seller record"
  *   suppressedAt                       -> server timestamp
  *   suppressedBy                       -> the operator identity
- * Every other field is preserved. One audit_logs entry is written in the same
- * transaction. It NEVER creates, edits or restores a `vendors` record and it
- * never deletes anything.
+ * so the operator identity and internal reason are never public. Every other
+ * profile field is preserved. The profile update, the private record and one
+ * audit_logs entry are written in the SAME transaction. It NEVER creates,
+ * edits or restores a `vendors` record and it never deletes anything.
  *
  * Fail-closed preconditions, re-checked INSIDE the transaction (all reads
- * before the two writes):
+ * before the three writes):
  *   - the id is a single, well-formed document id (no "/", not reserved);
  *   - vendors_public/{id} exists, and its `uid` field equals the id;
- *   - status is exactly "Approved" and no suppression field is present yet;
+ *   - the public profile carries NO suppression field (a profile suppressed
+ *     by an older build still has them: it is refused until
+ *     scripts/ops/clean-public-collection-private-fields.ts moves them);
+ *   - no vendorPublicSuppressions/{id} record exists yet;
+ *   - status is exactly "Approved";
  *   - no vendors record has uid == id;
  *   - no vendors/{id} document exists at all (a legacy record OR an id
  *     collision with another seller — both are ambiguous, both refuse).
- * A profile this tool already suppressed is reported "already-suppressed" and
- * left untouched (idempotent). Any other state is refused.
+ * A profile this tool already suppressed (status "Blocked" AND its private
+ * record holds this tool's reason and prior status "Approved") is reported
+ * "already-suppressed" and left untouched (idempotent). Any other state is
+ * refused.
  *
  * Dry-run by default (a read-only transaction: the server refuses writes).
  * Writes only with --apply.
@@ -42,13 +52,18 @@
  * Tested by scripts/test/ops-suppress-profile/run.mts (emulator).
  */
 import type { Firestore, Transaction } from "firebase-admin/firestore";
+import { VENDOR_PUBLIC_SUPPRESSION_COMPANION, VENDOR_PUBLIC_SUPPRESSION_FIELDS } from "../../lib/publicData/publicFieldPolicy";
 
 export const SUPPRESSED_STATUS = "Blocked";
 export const SUPPRESSED_REASON = "orphan public profile — no seller record";
 export const AUDIT_ACTION = "vendor_public_profile_suppressed";
 export const OPERATION = "suppress-orphan-public-profile";
-/** Exactly the fields an apply adds or changes on the profile. */
-export const SUPPRESSION_FIELDS = ["status", "statusBeforeSuppression", "suppressedReason", "suppressedAt", "suppressedBy"] as const;
+/** Exactly the fields an apply changes on the PUBLIC profile. */
+export const PUBLIC_SUPPRESSION_FIELDS = ["status"] as const;
+/** Exactly the fields an apply writes to the admin-only private record. */
+export const PRIVATE_SUPPRESSION_FIELDS = VENDOR_PUBLIC_SUPPRESSION_FIELDS;
+/** The admin-only collection holding PRIVATE_SUPPRESSION_FIELDS, keyed by the profile id. */
+export const SUPPRESSION_RECORD_COLLECTION = VENDOR_PUBLIC_SUPPRESSION_COMPANION;
 
 /** Production stays off until a separate, reviewed change enables it. */
 export const PRODUCTION_ENABLED = false;
@@ -90,7 +105,8 @@ export type SuppressionOutcome =
   | { kind: "refused"; reason: string };
 
 /**
- * The whole decision + (with apply) the two writes, in ONE transaction.
+ * The whole decision + (with apply) the three writes (public status, private
+ * record, audit entry), in ONE transaction; every read happens before them.
  * Dry-run uses a read-only transaction, so no write can happen.
  */
 export async function runSuppression(
@@ -103,12 +119,13 @@ export async function runSuppression(
   if (!isValidOperator(operator)) return { kind: "refused", reason: "invalid-operator" };
 
   const profileRef = db.collection("vendors_public").doc(profileId);
+  const recordRef = db.collection(SUPPRESSION_RECORD_COLLECTION).doc(profileId);
   const legacyRef = db.collection("vendors").doc(profileId);
   const byUidQuery = db.collection("vendors").where("uid", "==", profileId).limit(1);
 
   const body = async (tx: Transaction): Promise<SuppressionOutcome> => {
     // ---- ALL READS FIRST ----
-    const [profile, legacy, byUid] = await Promise.all([tx.get(profileRef), tx.get(legacyRef), tx.get(byUidQuery)]);
+    const [profile, record, legacy, byUid] = await Promise.all([tx.get(profileRef), tx.get(recordRef), tx.get(legacyRef), tx.get(byUidQuery)]);
 
     if (!profile.exists) return { kind: "refused", reason: "profile-not-found" };
     if (profile.id !== profileId) return { kind: "refused", reason: "profile-id-mismatch" };
@@ -120,19 +137,30 @@ export async function runSuppression(
     if (legacy.exists) return { kind: "refused", reason: "vendors-document-with-this-id-exists" };
 
     const status = data.status;
-    const marked = SUPPRESSION_FIELDS.slice(1).some((f) => data[f] !== undefined);
-    if (status === SUPPRESSED_STATUS && data.statusBeforeSuppression === "Approved" && data.suppressedReason === SUPPRESSED_REASON) {
-      return { kind: "already-suppressed" };
+    // Suppression metadata must never be on the public profile. One that
+    // still carries it (an older build, or a manual edit) is refused until the
+    // cleanup tool has moved it to the private record.
+    if (PRIVATE_SUPPRESSION_FIELDS.some((f) => data[f] !== undefined)) {
+      return { kind: "refused", reason: "profile-has-unexpected-suppression-fields" };
+    }
+    if (record.exists) {
+      const r = record.data() as Record<string, unknown>;
+      if (status === SUPPRESSED_STATUS && r.statusBeforeSuppression === "Approved" && r.suppressedReason === SUPPRESSED_REASON) {
+        return { kind: "already-suppressed" };
+      }
+      // A private record for a profile that is not (or not by this tool)
+      // suppressed: ambiguous — never overwritten.
+      return { kind: "refused", reason: "suppression-record-exists" };
     }
     if (status !== "Approved") return { kind: "refused", reason: "profile-status-is-not-Approved" };
-    if (marked) return { kind: "refused", reason: "profile-has-unexpected-suppression-fields" };
 
     if (!apply) return { kind: "would-suppress" };
 
-    // ---- WRITES: the profile's suppression fields and its audit entry ----
+    // ---- WRITES: public status, the private record, the audit entry ----
     const at = serverTimestamp();
-    tx.update(profileRef, {
-      status: SUPPRESSED_STATUS,
+    tx.update(profileRef, { status: SUPPRESSED_STATUS });
+    // create(): fails rather than overwrite if a record appeared meanwhile.
+    tx.create(recordRef, {
       statusBeforeSuppression: "Approved",
       suppressedReason: SUPPRESSED_REASON,
       suppressedAt: at,
@@ -149,7 +177,9 @@ export async function runSuppression(
         fromStatus: "Approved",
         toStatus: SUPPRESSED_STATUS,
         reason: SUPPRESSED_REASON,
-        fieldsChanged: [...SUPPRESSION_FIELDS],
+        fieldsChanged: [...PUBLIC_SUPPRESSION_FIELDS],
+        privateRecord: SUPPRESSION_RECORD_COLLECTION,
+        privateFields: [...PRIVATE_SUPPRESSION_FIELDS],
         checks: { sellerRecordsForUid: 0, vendorsDocumentWithId: false, uidMatchesDocumentId: true },
       },
       createdAt: at,

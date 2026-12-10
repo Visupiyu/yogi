@@ -118,12 +118,11 @@ rules_version = '2';
 //
 // Collection: reviews               Doc ID: auto-id
 //   The MOBILE app's own product-review collection — separate from
-//   productReviews above, keyed by {productId, orderId, userId(=uid),
-//   customerName, customerEmail, rating(1-5), review, photos(array),
-//   createdAt}. Unlike productReviews, create requires the caller to
-//   actually own the referenced order (ownsReviewOrder()), so a review
-//   can't be filed against an order that isn't the caller's. Read:
-//   public. No client update/delete — no such UI exists in the app.
+//   productReviews above: {productId, productName, vendorName,
+//   customerName, rating(1-5), review, photos(array), createdAt}, no
+//   reviewer identifiers. Created ONLY by app/api/mobile/reviews (order
+//   ownership, Delivered status and the reviewsPrivate duplicate guard are
+//   checked there); no client create/update. Read: public. Delete: admin.
 //
 // Collection: recentlyViewed        Doc ID: auto-id
 //   {userId(=uid), productId, name, price, mrp, image, vendorId,
@@ -301,7 +300,14 @@ service cloud.firestore {
       // browser can invent one. Update/read below are unchanged.
       allow create: if false;
 
-      allow update: if isAdmin()
+      // An admin browser may change any product field EXCEPT the private ones
+      // (lib/publicData/publicFieldPolicy.ts): costPrice and moderatedBy live
+      // in admin-only companions and may only be removed from a product here.
+      allow update: if (
+          isAdmin()
+          && !request.resource.data.diff(resource.data).addedKeys().hasAny(['costPrice', 'moderatedBy'])
+          && !request.resource.data.diff(resource.data).changedKeys().hasAny(['costPrice', 'moderatedBy'])
+        )
         || (
           isOwnerUid(resource.data.vendorId)
           && unchanged('vendorId')
@@ -1749,39 +1755,24 @@ service cloud.firestore {
     // ---------------------------------------------------------
 
     match /productQuestions/{questionId} {
+      // Public Q&A: anyone may read (customer names and questions stay
+      // visible; the public document carries no uid, seller uid or e-mail —
+      // lib/publicData/publicFieldPolicy.ts).
       allow read: if true;
-      // The Customer App still writes questions directly (web goes through
-      // app/api/products/[id]/questions). A new question carries no answer —
-      // the product page shows any answer as the "Seller Reply" — and its
-      // vendorId must be the product's real vendor, so nobody can route a
-      // question to themselves and "answer" it on another seller's product.
-      allow create: if isSignedIn()
-        && request.resource.data.keys().hasOnly([
-             'productId', 'productName', 'vendorId', 'vendorName', 'userId',
-             'customerName', 'customerEmail', 'question', 'answer', 'status', 'createdAt'
-           ])
-        && request.resource.data.productId is string
-        && request.resource.data.productId.size() > 0
-        && request.resource.data.vendorId
-             == get(/databases/$(database)/documents/products/$(request.resource.data.productId)).data.vendorId
-        && isValidString('question', 1000)
-        && request.resource.data.status == 'Pending'
-        && (!('answer' in request.resource.data) || request.resource.data.answer == '')
-        && (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid)
-        && (!('customerEmail' in request.resource.data)
-            || request.resource.data.customerEmail == request.auth.token.email)
-        && optionalString(request.resource.data, 'customerName', 100)
-        && optionalString(request.resource.data, 'productName', 300)
-        && optionalString(request.resource.data, 'vendorName', 200);
-      // vendorId is now written at creation (denormalized from the
-      // product), so the owning vendor can answer directly. Older docs
-      // created before this fix have no vendorId and fall through to
-      // admin-only, same as before.
-      // Seller answers go through app/api/seller/questions/[id]/answer, which
-      // checks the PRODUCT's owner (a question's own vendorId could have been
-      // chosen by whoever asked it before creation was locked down).
-      allow update: if isAdmin();
-      allow delete: if isAdmin();
+      // NO browser writes, for anyone (customers, sellers or admins). Every
+      // change goes through a server route that checks it with the Admin SDK:
+      //   ask     app/api/products/[id]/questions (web and Customer App; the
+      //           asker uid and the product's seller go to the admin-only
+      //           productQuestionsPrivate companion)
+      //   answer  app/api/seller/questions/[id]/answer (the PRODUCT's own
+      //           approved seller: Pending/Answered -> Answered)
+      //   admin   app/api/admin/questions/[id] (clear an inappropriate seller
+      //           answer: Answered -> Pending; the question itself is kept)
+      // A direct write could put identifiers back on this publicly readable
+      // document, forge a "Seller Reply", or delete a customer's question.
+      allow create: if false;
+      allow update: if false;
+      allow delete: if false;
     }
 
     match /productReviews/{reviewId} {
@@ -1801,36 +1792,11 @@ service cloud.firestore {
 
     // ---------------------------------------------------------
     // reviews  (mobile app's own product-review collection — a
-    // separate collection from productReviews above, keyed by
-    // orderId+productId+userId, written by
-    // screens/OrderDetailsScreen.tsx's submitReview() and read by
+    // separate collection from productReviews above; created only by
+    // app/api/mobile/reviews, which the Customer App's
+    // screens/OrderDetailsScreen.tsx calls, and read by
     // screens/ProductDetailsScreen.tsx's loadReviews())
     // ---------------------------------------------------------
-
-    // Confirms orderId actually belongs to the caller, the same
-    // get()-based ownership pattern returns/{returnId}'s
-    // ownsReturnOrder() already uses above — this is what stops a
-    // customer from creating a review that claims a rating/photos
-    // against an order that isn't theirs, on top of the userId==uid
-    // check already covering their own identity.
-    function ownsReviewOrder(orderId) {
-      return exists(/databases/$(database)/documents/orders/$(orderId))
-        && get(/databases/$(database)/documents/orders/$(orderId)).data.userId == request.auth.uid;
-    }
-
-    function isValidMobileReview() {
-      let d = request.resource.data;
-      return d.userId == request.auth.uid
-        && d.productId is string && d.productId.size() > 0
-        && d.orderId is string && d.orderId.size() > 0
-        && ownsReviewOrder(d.orderId)
-        // Only once the order has actually been delivered.
-        && get(/databases/$(database)/documents/orders/$(d.orderId)).data.status == 'Delivered'
-        && d.rating is number && d.rating >= 1 && d.rating <= 5
-        && isValidString('review', 2000)
-        && d.photos is list
-        && d.photos.size() <= 10;
-    }
 
     match /reviews/{reviewId} {
       // Public read, matching productReviews above — review content is
@@ -1838,13 +1804,19 @@ service cloud.firestore {
       // the viewer is signed in.
       allow read: if true;
 
-      allow create: if isSignedIn() && isValidMobileReview();
+      // Server-only: app/api/mobile/reviews creates the public review (no uid,
+      // order id, seller uid or e-mail) together with its admin-only
+      // reviewsPrivate/{key} duplicate guard, in one transaction. A direct
+      // client write would put the reviewer's identifiers back on a publicly
+      // readable document and bypass the duplicate guard.
+      allow create: if false;
 
       // No owner-edit/delete path exists in the mobile app today
-      // (submitReview() only ever creates); mirrors productReviews'
-      // own posture rather than inventing one.
+      // (submitReview() only ever creates), and no admin screen deletes a
+      // review from the browser: NO browser writes for anyone, admins
+      // included. Removing a review is a server/Admin SDK operation.
       allow update: if false;
-      allow delete: if isAdmin();
+      allow delete: if false;
     }
 
     // ---------------------------------------------------------
@@ -1885,7 +1857,80 @@ service cloud.firestore {
       // standardShippingCharge. Public read: the storefront (TopStrip,
       // cart) displays these to signed-out visitors too. Admin-only write.
       allow read: if true;
-      allow write: if isAdmin();
+      // Publicly readable, so only customer-facing fields may be ADDED or
+      // CHANGED from an admin browser (lib/publicData/publicFieldPolicy.ts
+      // SETTINGS_PUBLIC_FIELDS). Removing a field stays allowed, so a legacy
+      // updatedBy / commission field never blocks a save and can be cleaned up.
+      // The commission configuration lives in adminSettings (admin-only).
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly(publicSettingsFields())
+        && isValidPublicUpiSettings();
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).addedKeys().hasOnly(publicSettingsFields())
+        && request.resource.data.diff(resource.data).changedKeys().hasOnly(publicSettingsFields())
+        && isValidPublicUpiSettings();
+      allow delete: if isAdmin();
+    }
+
+    // The UPI VPA is published only while UPI collection is ON, and then must
+    // be well-formed (lib/upiVpa.ts UPI_VPA_PATTERN). With UPI OFF the saved
+    // document must not carry a VPA at all — a legacy one has to be removed
+    // in the same write (the admin page does).
+    function isValidPublicUpiSettings() {
+      let d = request.resource.data;
+      return (
+          d.get('upiEnabled', false) == true
+          && d.get('upiVpa', null) is string
+          && d.get('upiVpa', '').matches('^[A-Za-z0-9][A-Za-z0-9._-]{1,255}@[A-Za-z][A-Za-z0-9]{1,63}$')
+        )
+        || (d.get('upiEnabled', false) != true && !('upiVpa' in d));
+    }
+
+    function publicSettingsFields() {
+      return ['deliveryCost', 'freeShippingThreshold', 'standardShippingCharge',
+              'upiEnabled', 'upiPayeeName', 'upiVpa', 'updatedAt'];
+    }
+
+    // ---------------------------------------------------------
+    // Admin-only companions of publicly readable collections
+    // (lib/publicData/publicFieldPolicy.ts): private fields moved out of
+    // settings, products, productQuestions, reviews and vendors_public.
+    // Written only by the Admin SDK (server routes and the ops tools); an
+    // admin may read them.
+    // ---------------------------------------------------------
+    match /adminSettings/{docId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    // The seller cost price: the product's own seller may read it (Edit
+    // Product form); nothing else about the product is stored here.
+    match /productPrivate/{productId} {
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.vendorId == request.auth.uid);
+      allow write: if false;
+    }
+    // Moderation internals (the moderating admin uid): admin only.
+    match /productModerationPrivate/{productId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /productQuestionsPrivate/{questionId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    // Duplicate-review guard + reviewer identity for reviews/{id}
+    // (app/api/mobile/reviews, lib/reviews/reviewKey.ts): admin read only.
+    match /reviewsPrivate/{reviewKey} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    // Suppression metadata of a vendors_public profile (operator identity,
+    // internal reason, time, prior status): admin read only. Written by
+    // scripts/ops/suppress-orphan-public-profile.ts (Admin SDK); the public
+    // profile carries only status "Blocked".
+    match /vendorPublicSuppressions/{uid} {
+      allow read: if isAdmin();
+      allow write: if false;
     }
 
     match /audit_logs/{docId} {

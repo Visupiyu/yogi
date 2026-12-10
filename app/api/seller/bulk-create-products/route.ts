@@ -278,9 +278,15 @@ export async function POST(request: Request) {
           const productNumber = await mintSequential(tx, db, "product");
           const sku = blankSku ? generateBulkSku(product, productNumber, takenSkus) : c.sku;
           // Exactly the server-owned fields app/api/seller/create-product
-          // stores (the bulk-upload harness compares the two key sets).
+          // stores (the bulk-upload harness compares the two key sets). The
+          // seller's cost price, like there, goes to the seller+admin-only
+          // productPrivate/{id} companion — never the public product.
+          const { costPrice, ...publicProduct } = product as Record<string, unknown> & typeof product;
+          if (costPrice !== undefined) {
+            tx.set(db.collection("productPrivate").doc(ref.id), { costPrice, vendorId: requester.uid, updatedAt: Timestamp.now() });
+          }
           tx.create(ref, {
-            ...product,
+            ...publicProduct,
             sku,
             variants: withVariantIds(product.variants),
             discount: deriveDiscountPercent(product.mrp, product.sellingPrice),
