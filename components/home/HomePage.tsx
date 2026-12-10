@@ -22,6 +22,8 @@ import PromoBanner from "@/components/home/PromoBanner";
 import { catalogTree } from "@/lib/catalog/catalogTree";
 import { findNodeByName, isTopLevelCategory } from "@/lib/catalog/categoryUtils";
 import { toLegacyProduct, type LegacyProductView } from "@/lib/products/legacyDisplay";
+import { DEFAULT_HIDDEN_CATEGORY_IDS, getHiddenCategoryIds } from "@/lib/catalog/categoryVisibility";
+import { useEffect, useState } from "react";
 
 type Product = LegacyProductView;
 
@@ -60,6 +62,13 @@ async function loadProducts(): Promise<Product[]> {
 }
 
 export default function Home() {
+  const [hiddenCategoryIds, setHiddenCategoryIds] = useState<string[]>([...DEFAULT_HIDDEN_CATEGORY_IDS]);
+  useEffect(() => {
+    let active = true;
+    getHiddenCategoryIds().then((ids) => { if (active) setHiddenCategoryIds(ids); }).catch((error) => console.error("Unable to load category visibility", error));
+    return () => { active = false; };
+  }, []);
+
   const {
     data: filteredData = [],
     isLoading,
@@ -105,18 +114,12 @@ export default function Home() {
   <HeroSlider />
 </section>
 
-      {/* Navratri festive banner — reuses the existing reusable PromoBanner
-          component (same one used for the Electronics deals banner further down)
-          instead of a new bespoke banner. Replaces the former 15 August /
-          Independence Day launch banner in this slot. */}
-      {/* Diwali festive banner */}
+      {/* Evergreen YOMICO marketplace banner — not tied to a festival or
+          temporary promotion, so it remains suitable after seasonal campaigns. */}
       <PromoBanner
-        badge="DIWALI SPECIAL"
-        title="Celebrate Diwali with YOMICO"
-        subtitle="Shop festive favourites across the store."
-        image="/diwali-artwork.png"
-        button1="Explore Offers"
-        link1="/store"
+        image="/YOMICO Everyday Essentials Banner.png"
+        alt="YOMICO Everyday Essentials"
+        link="/search"
       />
 
       {/* Coded (no image asset) customer-facing trust/launch banner —
@@ -152,12 +155,20 @@ export default function Home() {
             {isFetching ? "Retrying..." : "Retry"}
           </button>
         </div>
-      ) : CATEGORY_ROWS.every(({ name }) => byCategory(name).length === 0) ? (
+      ) : CATEGORY_ROWS.filter(({ name }) => {
+        const node = findNodeByName(name, catalogTree);
+        const rootId = node ? (node.level === 1 ? node.id : "FASHION") : "";
+        return !hiddenCategoryIds.includes(rootId);
+      }).every(({ name }) => byCategory(name).length === 0) ? (
         <div className="max-w-7xl mx-auto px-2 py-10 text-center text-gray-500">
           No products available right now.
         </div>
       ) : (
-        CATEGORY_ROWS.map(({ title, name }) => {
+        CATEGORY_ROWS.filter(({ name }) => {
+          const node = findNodeByName(name, catalogTree);
+          const rootId = node ? (node.level === 1 ? node.id : "FASHION") : "";
+          return !hiddenCategoryIds.includes(rootId);
+        }).map(({ title, name }) => {
           const products = byCategory(name);
           if (products.length === 0) return null;
           return <CategoryRow key={name} title={title} products={products} />;
@@ -165,18 +176,20 @@ export default function Home() {
       )}
 
       <TrendingProducts />
-      <CollectionStrip
-  title="⚡ Electronics Collection"
-  category="Electronics"
-  viewAll="/category/Electronics"
-/>
+      {!hiddenCategoryIds.includes("ELECTRONICS") ? (
+        <CollectionStrip
+          title="⚡ Electronics Collection"
+          category="Electronics"
+          viewAll="/category/Electronics"
+        />
+      ) : null}
       <BestSellers />
       {/* "Gifts" and "Home Essentials" CollectionStrips removed — neither
           is a real category in lib/catalog/catalogTree.ts, so both
           permanently rendered nothing to every visitor. Re-add once a
           real category (or a proper seasonal-collection tagging
           mechanism) exists to back them, rather than guessing a mapping. */}
-<PromoBanner />
+
       <RecommendedProducts />
       <FeaturedProducts />
       <Footer />

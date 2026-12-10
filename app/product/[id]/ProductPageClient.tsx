@@ -33,6 +33,7 @@ import {
   legacySizeColor,
 } from "@/lib/products/variantSelection";
 import { findNodeById } from "@/lib/catalog/categoryUtils";
+import { getHiddenCategoryIds, isProductInHiddenCategory } from "@/lib/catalog/categoryVisibility";
 import { specificationFieldsFor, specificationLabel } from "@/lib/catalog/specificationLabels";
 import { customerLoginUrl } from "@/lib/authRedirect";
 import { PRE_ORDER_DELIVERY_TEXT } from "@/lib/deliveryEstimate";
@@ -96,7 +97,7 @@ type CartItem = {
 };
 
 // Real product docs (written by the seller's ProductForm) use
-// title/thumbnail/sellingPrice/categoryId — this page's UI was built against
+// title/thumbnail/sellingPrice/categoryId â€” this page's UI was built against
 // name/image/price/category. Normalize once here rather than rewriting every
 // reference below.
 function normalizeProduct(id: string, data: any): Product {
@@ -152,7 +153,7 @@ export default function ProductPage() {
   const [relatedProducts, setRelatedProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
   // Set when the product exists but is not customer-visible (pending review,
-  // rejected or blocked) — rendered as "unavailable", never as a product.
+  // rejected or blocked) â€” rendered as "unavailable", never as a product.
   const [unavailable, setUnavailable] = useState(false);
   // A failed read is NOT "product not found": it gets its own error with Retry.
   const [loadError, setLoadError] = useState(false);
@@ -197,7 +198,7 @@ const [quantity, setQuantity] = useState(1);
         );
 
         // A set is shown only when the server reports the purchase gate ON
-        // (lib/storefront/setAvailabilityClient.ts — fails closed).
+        // (lib/storefront/setAvailabilityClient.ts â€” fails closed).
         const setPurchasable = await fetchSetPurchasable();
 
         if (snap.exists()) {
@@ -205,7 +206,10 @@ const [quantity, setQuantity] = useState(1);
 
           // Pending review, rejected or blocked: not a customer product. No
           // product view, no view count, no recently-viewed entry.
-          if (!isProductVisible(productData, { setPurchasable })) {
+if (
+            !isProductVisible(productData, { setPurchasable }) ||
+            isProductInHiddenCategory(productData, await getHiddenCategoryIds())
+          ) {
             setUnavailable(true);
             return;
           }
@@ -213,7 +217,7 @@ const [quantity, setQuantity] = useState(1);
 
 setProduct(fullProduct);
 
-// "Trending Products" on the homepage sorts by this field — nothing
+// "Trending Products" on the homepage sorts by this field â€” nothing
 // ever incremented it before, so that ordering was permanently
 // frozen/meaningless. Best-effort and signed-in-only (matching
 // firestore.rules' isViewIncrement()); a failed/skipped count isn't
@@ -226,7 +230,7 @@ if (auth.currentUser) {
   });
 }
 
-// ⭐ Save Recently Viewed Product
+// â­ Save Recently Viewed Product
 const viewed = readJsonArray("recentlyViewed");
 
 const filtered = viewed.filter(
@@ -246,7 +250,7 @@ localStorage.setItem(
 );
 
 // Shared fallback rule (lib/productImage.ts): first usable image, else the
-// placeholder — never an empty/invalid src.
+// placeholder â€” never an empty/invalid src.
 setSelectedImage(
   productImageSrc({ images: fullProduct.images, image: fullProduct.image })
 );
@@ -268,7 +272,7 @@ relatedSnap.forEach((d) => {
           setRelatedProducts(related.slice(0, 4));
 
           // Q&A and reviews come from the server's public, allow-listed views
-          // (app/api/products/[id]/questions and /reviews) — never the raw
+          // (app/api/products/[id]/questions and /reviews) â€” never the raw
           // documents, which carry the author's email and uid.
           try {
             const qRes = await fetch(`/api/products/${encodeURIComponent(snap.id)}/questions`);
@@ -340,7 +344,7 @@ relatedSnap.forEach((d) => {
 }, [showGallery, selectedImage, product]);
 
   // Colors/sizes come from the seller-entered variants (each variant is one
-  // color+size combination — see VariantSelector) rather than the legacy
+  // color+size combination â€” see VariantSelector) rather than the legacy
   // top-level color/sizes fields, which the current seller form never
   // writes. The legacy fields are kept as a fallback for any older product
   // that predates variants.
@@ -349,7 +353,7 @@ relatedSnap.forEach((d) => {
   // Every dimension THIS product varies on, read from the seller's own
   // variants rather than from a hardcoded pair. Previously only Color/Shade
   // and Size were read, so Capacity, RAM, Storage, Processor, Material and
-  // Pack Size were invisible to the customer — six of eight categories had
+  // Pack Size were invisible to the customer â€” six of eight categories had
   // dimensions that could not be chosen at all.
   const dimensions = variantDimensions(variantList);
   const hasVariants = dimensions.length > 0;
@@ -358,10 +362,10 @@ relatedSnap.forEach((d) => {
   // is incomplete, impossible, or ambiguous.
   const selectedVariant = resolveVariant(variantList, selection);
 
-  // Effective unit price for the current selection — the SAME rule the server
+  // Effective unit price for the current selection â€” the SAME rule the server
   // applies in lib/orderPricing.ts: a resolved variant priced > 0 is
   // authoritative, otherwise the main sellingPrice (product.price). The `> 0`
-  // fallback is deliberate — the Color+Size seller flow stores variant.price
+  // fallback is deliberate â€” the Color+Size seller flow stores variant.price
   // = 0 and relies on the main price. Drives the displayed price and the cart
   // line; the server re-derives and charges this same figure from the product
   // document, so this is UX only and never trusted for the final charge.
@@ -380,12 +384,12 @@ relatedSnap.forEach((d) => {
     ? product.color.split(",").map((c: string) => c.trim()).filter(Boolean)
     : [];
 
-  // Filter out empty entries — an empty sizes field can be stored as [""].
+  // Filter out empty entries â€” an empty sizes field can be stored as [""].
   const sizes = hasVariants
     ? []
     : (product?.sizes || []).filter((s: string) => s && s.trim());
 
-  // Choosing a value can invalidate an earlier one — picking Black when only
+  // Choosing a value can invalidate an earlier one â€” picking Black when only
   // Silver comes in 1.5 L must drop the 1.5 L. Rather than clear everything
   // (which would make a three-dimension product infuriating), only the
   // choices that are no longer offered are removed.
@@ -430,7 +434,7 @@ relatedSnap.forEach((d) => {
 
     // Complete but unresolvable means the combination was never listed, or
     // the seller saved a duplicate. Either way the customer must not be sold
-    // an ambiguous variant — refuse rather than guess which one they meant.
+    // an ambiguous variant â€” refuse rather than guess which one they meant.
     if (!selectedVariant) {
       alert("That combination isn't available. Please choose another.");
       return null;
@@ -438,7 +442,7 @@ relatedSnap.forEach((d) => {
 
     // The chosen variant may have sold out since the page loaded (another order
     // took the last unit). product.stock is the TOTAL across variants and can
-    // still be > 0, so it is not the right gate — check this variant's own
+    // still be > 0, so it is not the right gate â€” check this variant's own
     // stock. The server re-checks and stays the final authority.
     if (!(Number(selectedVariant.stock) > 0)) {
       alert("This option is out of stock. Please choose another.");
@@ -469,7 +473,7 @@ relatedSnap.forEach((d) => {
     ...(selectedVariant?.id ? { variantId: selectedVariant.id } : {}),
     ...(hasVariants ? { attributes } : {}),
     // Effective unit price for this selection (variant price > 0, else the
-    // main sellingPrice). Display state only — the server re-prices from the
+    // main sellingPrice). Display state only â€” the server re-prices from the
     // product document at checkout, so a tampered value can never be charged.
     unitPrice: effectiveUnitPrice,
   };
@@ -552,7 +556,7 @@ relatedSnap.forEach((d) => {
     if (!product) return;
 
     // The Q&A endpoint costs real AI spend per call, so it now requires a
-    // signed-in caller — same gate the neighbouring askQuestion() and
+    // signed-in caller â€” same gate the neighbouring askQuestion() and
     // submitReview() actions on this page already apply.
     const currentUser = auth.currentUser;
     if (!currentUser) {
@@ -674,7 +678,7 @@ relatedSnap.forEach((d) => {
 
   // app/api/stock-notifications records the request (customer = verified
   // token, vendor = the product's own, one per customer per product). The
-  // seller sees only how many customers are waiting — never who.
+  // seller sees only how many customers are waiting â€” never who.
   try {
     const token = await currentUser.getIdToken();
     const response = await fetch("/api/stock-notifications", {
@@ -788,11 +792,11 @@ relatedSnap.forEach((d) => {
 
   const mrp = product.mrp ?? 0;
 // The price shown is the effective unit price for the current selection
-// (variant price > 0, else sellingPrice) — computed once above and reused so
+// (variant price > 0, else sellingPrice) â€” computed once above and reused so
 // the display can never contradict what the server will charge.
 const price = effectiveUnitPrice;
 
-// MRP / discount / savings are modelled only at the product level — there is
+// MRP / discount / savings are modelled only at the product level â€” there is
 // no per-variant MRP. When a distinct per-variant price is driving the
 // display, striking the product-level MRP against it (e.g. the 5 kg MRP over a
 // 1 kg pack's price) would be misleading and internally inconsistent with the
@@ -828,7 +832,7 @@ const setInfo = setPresentationOf(product);
   (star) => reviews.filter((r) => r.rating === star).length
 );
   // The seller's specification form writes into product.specifications
-  // (a plain {fieldId: value} map — predefined field IDs like "material"/
+  // (a plain {fieldId: value} map â€” predefined field IDs like "material"/
   // "fitType" for categories that have them defined, or free-text keys for
   // custom specs). Resolve field IDs back to their human-readable labels
   // where a matching category field definition exists; fall back to the
@@ -844,7 +848,7 @@ const setInfo = setPresentationOf(product);
     (product as any).leafCategoryId ||
     (product as any).subCategoryId ||
     product.category;
-  // A seller-typed "Other" category is stored as "CUSTOM:<their text>" —
+  // A seller-typed "Other" category is stored as "CUSTOM:<their text>" â€”
   // show their text directly rather than falling back to the real
   // top-level category, which would be misleading.
   const categoryDisplayName = displayCategoryId?.startsWith("CUSTOM:")
@@ -865,19 +869,19 @@ const setInfo = setPresentationOf(product);
 const badges: string[] = [];
 
 if ((product.discountPercent ?? 0) >= 40) {
-  badges.push("🔥 Best Deal");
+  badges.push("ðŸ”¥ Best Deal");
 }
 
 if (product.stock <= 5 && product.stock > 0) {
-  badges.push("⚡ Limited Stock");
+  badges.push("âš¡ Limited Stock");
 }
 
 if (reviews.length >= 10 && Number(avgRating) >= 4.5) {
-  badges.push("⭐ Top Rated");
+  badges.push("â­ Top Rated");
 }
 
 if (product.stock > 20) {
-  badges.push("🚚 Ready to Ship");
+  badges.push("ðŸšš Ready to Ship");
 }
   return (
     <>
@@ -887,7 +891,7 @@ if (product.stock > 20) {
   href="/"
   className="inline-flex items-center text-green-600 hover:underline mb-4"
 >
-  ← Continue Shopping
+  â† Continue Shopping
 </Link>
           {/* BREADCRUMB */}
           <div className="flex items-center gap-2 text-sm text-gray-500 mb-4 px-1">
@@ -1013,7 +1017,7 @@ if (product.stock > 20) {
   transition
   "
 >
-  🔍 Click to Zoom
+  ðŸ” Click to Zoom
 </div>
 
 
@@ -1045,13 +1049,13 @@ if (product.stock > 20) {
 
   {product.brand && (
     <span className="bg-blue-50 text-blue-700 px-3 py-1 rounded-full text-xs font-semibold">
-      🏷 {product.brand}
+      ðŸ· {product.brand}
     </span>
   )}
 
   {categoryDisplayName && (
     <span className="bg-green-50 text-green-700 px-3 py-1 rounded-full text-xs font-semibold">
-      📦 {categoryDisplayName}
+      ðŸ“¦ {categoryDisplayName}
     </span>
   )}
 
@@ -1060,14 +1064,14 @@ if (product.stock > 20) {
                 {/* RATING */}
                 <div className="flex items-center gap-3 mb-3">
                   <span className="text-yellow-500 text-lg">
-                    {"★".repeat(starCount)}
+                    {"â˜…".repeat(starCount)}
                     <span className="text-gray-300">
-                      {"★".repeat(5 - starCount)}
+                      {"â˜…".repeat(5 - starCount)}
                     </span>
                   </span>
                   <span className="text-gray-500 text-sm">
                     {avgRating
-                      ? `${avgRating} • ${reviews.length} review${
+                      ? `${avgRating} â€¢ ${reviews.length} review${
                           reviews.length > 1 ? "s" : ""
                         }`
                       : "No ratings yet"}
@@ -1091,7 +1095,7 @@ if (product.stock > 20) {
   mb-5
   "
 >
-  🔥 Best Deal
+  ðŸ”¥ Best Deal
 </div>
                 {/* PRICE */}
  <div className="mb-6 bg-gradient-to-r from-green-50 to-emerald-50 border border-green-100 rounded-3xl p-5">
@@ -1099,7 +1103,7 @@ if (product.stock > 20) {
   <div className="flex items-center gap-3 flex-wrap">
 
     <span className="text-green-700 text-4xl md:text-5xl font-extrabold">
-      ₹{price.toLocaleString("en-IN")}
+      â‚¹{price.toLocaleString("en-IN")}
     </span>
 
     {setInfo.isSet && (
@@ -1109,7 +1113,7 @@ if (product.stock > 20) {
     {hasDiscount && (
       <>
         <span className="text-gray-400 line-through text-xl">
-          ₹{Number(product.mrp).toLocaleString("en-IN")}
+          â‚¹{Number(product.mrp).toLocaleString("en-IN")}
         </span>
 
         <span className="bg-red-600 text-white px-3 py-1 rounded-full text-sm font-bold">
@@ -1123,18 +1127,18 @@ if (product.stock > 20) {
   {hasDiscount && (
 
     <p className="mt-3 text-green-700 font-semibold">
-      🎉 You save ₹{savings.toLocaleString("en-IN")}
+      ðŸŽ‰ You save â‚¹{savings.toLocaleString("en-IN")}
     </p>
 
   )}
 
   <div className="flex flex-wrap gap-4 mt-4 text-sm text-gray-600">
 
-    <span>✅ Inclusive of GST</span>
+    <span>âœ… Inclusive of GST</span>
 
-    <span>🚚 Free Delivery</span>
+    <span>ðŸšš Free Delivery</span>
 
-    <span>💳 Secure Payment</span>
+    <span>ðŸ’³ Secure Payment</span>
 
   </div>
 
@@ -1148,7 +1152,7 @@ if (product.stock > 20) {
     </span>
 
     <span className="font-semibold">
-      ₹{price.toLocaleString("en-IN")}
+      â‚¹{price.toLocaleString("en-IN")}
     </span>
 
   </div>
@@ -1174,7 +1178,7 @@ if (product.stock > 20) {
     </span>
 
     <span className="text-2xl font-bold text-green-600">
-      ₹{(price * quantity).toLocaleString("en-IN")}
+      â‚¹{(price * quantity).toLocaleString("en-IN")}
     </span>
 
   </div>
@@ -1202,25 +1206,25 @@ if (product.stock > 20) {
                 {/* TRUST CHIPS */}
                 <div className="grid grid-cols-2 gap-3 mt-5">
 <div className="bg-green-50 rounded-2xl p-3 text-center">
-🛡
+ðŸ›¡
 <p className="text-sm font-semibold">
 Buyer Protection
 </p>
 </div>
 <div className="bg-blue-50 rounded-2xl p-3 text-center">
-🔒
+ðŸ”’
 <p className="text-sm font-semibold">
 Secure Payment
 </p>
 </div>
 <div className="bg-yellow-50 rounded-2xl p-3 text-center">
-🚚
+ðŸšš
 <p className="text-sm font-semibold">
 Fast Delivery
 </p>
 </div>
 <div className="bg-purple-50 rounded-2xl p-3 text-center">
-↩
+â†©
 <p className="text-sm font-semibold">
 Easy Returns
 </p>
@@ -1228,13 +1232,13 @@ Easy Returns
 </div>
                 <div className="flex flex-wrap gap-2 mb-5">
                   <span className="bg-green-50 text-green-700 px-3 py-1 rounded-full text-xs font-medium">
-                    🚚 Free Delivery
+                    ðŸšš Free Delivery
                   </span>
                   <span className="bg-blue-50 text-blue-700 px-3 py-1 rounded-full text-xs font-medium">
-                    🔒 Secure Payment
+                    ðŸ”’ Secure Payment
                   </span>
                   <span className="bg-orange-50 text-orange-700 px-3 py-1 rounded-full text-xs font-medium">
-                    ↩️ {product.returnDays ?? DEFAULT_RETURN_DAYS}-Day Returns
+                    â†©ï¸ {product.returnDays ?? DEFAULT_RETURN_DAYS}-Day Returns
                   </span>
                 </div>
 
@@ -1246,20 +1250,20 @@ Easy Returns
                 >
                  {product.stock > 0 ? (
   <p className="text-green-700 font-semibold text-sm">
-    ✓ In stock
-    {product.stock <= 5 ? ` — ${lowStockText(setInfo, product.stock)}` : ""}
+    âœ“ In stock
+    {product.stock <= 5 ? ` â€” ${lowStockText(setInfo, product.stock)}` : ""}
   </p>
 ) : (
   <div className="space-y-3">
 
     <p className="text-red-600 font-semibold text-sm">
-      ❌ Out of Stock
+      âŒ Out of Stock
     </p>
 
     {notifySuccess ? (
 
       <div className="bg-green-100 text-green-700 px-4 py-3 rounded-xl text-sm font-medium">
-        ✅ We'll notify you when this product is back in stock.
+        âœ… We'll notify you when this product is back in stock.
       </div>
 
     ) : (
@@ -1277,7 +1281,7 @@ Easy Returns
           transition
         "
       >
-        📧 Notify Me When Available
+        ðŸ“§ Notify Me When Available
       </button>
 
     )}
@@ -1286,7 +1290,7 @@ Easy Returns
 )}
                 </div>
 
-                {/* VARIANT SELECTORS — one per dimension the seller created */}
+                {/* VARIANT SELECTORS â€” one per dimension the seller created */}
                 {hasVariants && (
                   <div className="mb-5 space-y-5">
                     {dimensions.map((dimension) => {
@@ -1356,7 +1360,7 @@ Easy Returns
                   </div>
                 )}
 
-                {/* SIZE SELECTOR — legacy products with no variants */}
+                {/* SIZE SELECTOR â€” legacy products with no variants */}
                 {sizes.length > 0 && (
                   <div className="mb-5">
                     <div className="flex justify-between items-center mb-2">
@@ -1431,7 +1435,7 @@ Easy Returns
  <div className="flex items-center gap-2 mb-2">
 
   <span className="text-2xl">
-    🏪
+    ðŸª
   </span>
 
   <div>
@@ -1453,14 +1457,14 @@ Easy Returns
     href={`/store/${product.vendorId}`}
     className="hover:text-green-600 hover:underline"
   >
-    🏪 {product.vendorName}
+    ðŸª {product.vendorName}
   </Link>
 </h3>
 
       <div className="flex items-center gap-2 mt-2">
 
         <span className="bg-green-100 text-green-700 text-xs px-2 py-1 rounded-full">
-  ✔ Verified Seller
+  âœ” Verified Seller
 </span>
         <span className="text-sm text-gray-500">
           Secure Marketplace
@@ -1489,7 +1493,7 @@ Easy Returns
     </p>
 
     <p className="font-bold text-blue-600">
-      24×7
+      24Ã—7
     </p>
 
   </div>
@@ -1524,7 +1528,7 @@ Easy Returns
 <div className="flex items-center justify-between mb-5">
 
   <h3 className="text-xl font-bold">
-    🚚 Delivery & Services
+    ðŸšš Delivery & Services
   </h3>
 
   <span className="bg-green-100 text-green-700 px-3 py-1 rounded-full text-xs font-semibold">
@@ -1595,19 +1599,19 @@ shrink-0
  <div className="grid grid-cols-2 gap-4 mt-5 text-sm">
 
    <div className="bg-gray-50 rounded-xl p-3">
-  🚚 Free Delivery
+  ðŸšš Free Delivery
 </div>
 
 <div className="bg-gray-50 rounded-xl p-3">
-  📅 2–5 Business Days
+  ðŸ“… 2â€“5 Business Days
 </div>
 
 <div className="bg-gray-50 rounded-xl p-3">
-  💳 UPI / Cards / Pay on Delivery
+  ðŸ’³ UPI / Cards / Pay on Delivery
 </div>
 
 <div className="bg-gray-50 rounded-xl p-3">
-  ↩️ Easy Returns
+  â†©ï¸ Easy Returns
 </div>
 
   </div>
@@ -1627,7 +1631,7 @@ shrink-0
       }
       className="w-10 h-10 rounded-xl border border-gray-300 hover:bg-gray-100 text-xl font-bold transition"
     >
-      −
+      âˆ’
     </button>
 
     <span className="w-12 text-center text-lg font-semibold">
@@ -1691,7 +1695,7 @@ hover:shadow-lg
 transition-all
 duration-300
 hover:scale-105">
-                    ❤️
+                    â¤ï¸
                   </button>
                 </div>
 
@@ -1722,7 +1726,7 @@ hover:-translate-y-0.5
                 </button>
 <p className="text-center text-xs text-gray-500 mt-3">
 
-🔒 Safe & Secure Checkout • 100% Buyer Protection
+ðŸ”’ Safe & Secure Checkout â€¢ 100% Buyer Protection
 
 </p>
 
@@ -1731,7 +1735,7 @@ hover:-translate-y-0.5
                     onClick={startChat}
                     className="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white py-4 rounded-2xl font-bold transition"
                   >
-                    💬 Chat with Seller
+                    ðŸ’¬ Chat with Seller
                   </button>
                   <button
                     onClick={async () => {
@@ -1750,12 +1754,12 @@ hover:-translate-y-0.5
                     className="w-14 flex items-center justify-center bg-gray-100 hover:bg-gray-200 text-gray-700 py-4 rounded-2xl font-bold transition"
                     title="Share"
                   >
-                  📤
+                  ðŸ“¤
                   </button>
                 </div>
 
                 {/* WHAT'S IN THIS COMBO (Combo listings only). Items are plain
-                    text: no price, stock, link or buy button — the customer
+                    text: no price, stock, link or buy button â€” the customer
                     buys the complete Combo only. */}
                 {setInfo.isSet && (
                   <div className="mt-10">
@@ -1778,7 +1782,7 @@ hover:-translate-y-0.5
                                 <span className="block text-gray-500">{entry.description}</span>
                               ) : null}
                             </span>
-                            <span className="shrink-0 font-semibold text-gray-700">× {entry.qty}</span>
+                            <span className="shrink-0 font-semibold text-gray-700">Ã— {entry.qty}</span>
                           </li>
                         ))}
                       </ul>
@@ -1829,7 +1833,7 @@ p-6
     <div className="flex items-center gap-3 mb-6">
 
       <span className="text-3xl">
-        📝
+        ðŸ“
       </span>
 
       <h2 className="text-2xl font-bold">
@@ -1860,7 +1864,7 @@ p-6
   <div>
 
     <h2 className="text-3xl font-bold">
-      🔥 Related Products
+      ðŸ”¥ Related Products
     </h2>
 
     <p className="text-gray-500 mt-1">
@@ -1873,7 +1877,7 @@ p-6
     href={`/category/${encodeURIComponent(categoryDisplayName || "")}`}
     className="text-green-600 font-semibold hover:underline"
   >
-    View All →
+    View All â†’
   </Link>
 
 </div>
@@ -1909,7 +1913,7 @@ p-6
   </p>
 )}
                         <p className="text-green-600 font-bold mt-1">
-                          ₹{item.price?.toLocaleString("en-IN")}
+                          â‚¹{item.price?.toLocaleString("en-IN")}
                         </p>
                         <p className="text-xs text-gray-500 mt-1">
   {item.category}
@@ -1951,7 +1955,7 @@ p-6
             "
           >
             <div className="flex items-center gap-2 mb-1">
-              <span className="text-2xl">🤖</span>
+              <span className="text-2xl">ðŸ¤–</span>
               <h2 className="text-2xl font-bold">Ask AI About This Product</h2>
             </div>
             <p className="text-gray-500 mb-5">
@@ -1973,13 +1977,13 @@ p-6
                 disabled={askingAI}
                 className="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white px-6 rounded-2xl font-semibold transition"
               >
-                {askingAI ? "Asking…" : "Ask AI"}
+                {askingAI ? "Askingâ€¦" : "Ask AI"}
               </button>
             </div>
             {aiAnswer && (
               <div className="bg-white border border-indigo-200 rounded-2xl p-5 mt-5">
                 <p className="font-semibold text-indigo-700 mb-2">
-                  ✨ AI Answer
+                  âœ¨ AI Answer
                 </p>
                 <p className="text-gray-700 whitespace-pre-line break-words">{aiAnswer}</p>
               </div>
@@ -2003,7 +2007,7 @@ p-6
   <div>
 
     <h2 className="text-2xl font-bold">
-      ❓ Product Questions
+      â“ Product Questions
     </h2>
 
     <p className="text-gray-500 mt-1">
@@ -2018,7 +2022,7 @@ p-6
                 type="text"
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
-                placeholder="Ask a question about this product…"
+                placeholder="Ask a question about this productâ€¦"
                 className="flex-1 min-w-0 border p-3 rounded-2xl outline-none focus:ring-2 focus:ring-green-500"
               />
               <button
@@ -2054,7 +2058,7 @@ p-6
     <div>
 
       <h3 className="text-lg font-bold text-gray-900 break-words">
-        ❓ {q.question}
+        â“ {q.question}
       </h3>
 
       <p className="text-sm text-gray-500 mt-2">
@@ -2076,7 +2080,7 @@ p-5
 mt-5
 ">
       <p className="font-semibold text-green-700 mb-2">
-        ✅ Seller Reply
+        âœ… Seller Reply
       </p>
 
       <p className="text-gray-700 break-words">
@@ -2090,7 +2094,7 @@ mt-5
     <div className="bg-yellow-50 border border-yellow-100 rounded-2xl p-4 mt-4">
 
       <p className="text-yellow-700 font-medium">
-        ⏳ Awaiting seller response
+        â³ Awaiting seller response
       </p>
 
     </div>
@@ -2104,7 +2108,7 @@ mt-5
 
           {/* REVIEWS */}
           <div className="mt-8 bg-white rounded-3xl shadow-sm p-6">
-            <h2 className="text-2xl font-bold mb-5"> ⭐ Reviews &amp; Ratings</h2>
+            <h2 className="text-2xl font-bold mb-5"> â­ Reviews &amp; Ratings</h2>
 
         {avgRating && (
 
@@ -2120,11 +2124,11 @@ mt-5
 
       <div className="text-yellow-500 text-xl mt-2">
 
-        {"★".repeat(starCount)}
+        {"â˜…".repeat(starCount)}
 
         <span className="text-gray-300">
 
-          {"★".repeat(5 - starCount)}
+          {"â˜…".repeat(5 - starCount)}
 
         </span>
 
@@ -2153,7 +2157,7 @@ mt-5
     >
 
       <span className="w-8 font-medium">
-        {star}★
+        {star}â˜…
       </span>
 
       <div className="flex-1 bg-gray-200 rounded-full h-3">
@@ -2188,16 +2192,16 @@ mt-5
                 className="border p-3 rounded-2xl outline-none focus:ring-2 focus:ring-green-500"
               >
                 <option value={0}>Select rating</option>
-                <option value={5}>★★★★★</option>
-                <option value={4}>★★★★</option>
-                <option value={3}>★★★</option>
-                <option value={2}>★★</option>
-                <option value={1}>★</option>
+                <option value={5}>â˜…â˜…â˜…â˜…â˜…</option>
+                <option value={4}>â˜…â˜…â˜…â˜…</option>
+                <option value={3}>â˜…â˜…â˜…</option>
+                <option value={2}>â˜…â˜…</option>
+                <option value={1}>â˜…</option>
               </select>
               <input
                 value={reviewText}
                 onChange={(e) => setReviewText(e.target.value)}
-                placeholder="Share your experience…"
+                placeholder="Share your experienceâ€¦"
                 className="flex-1 min-w-0 border p-3 rounded-2xl outline-none focus:ring-2 focus:ring-green-500"
               />
               <button
@@ -2234,9 +2238,9 @@ p-6
     <div>
 
       <div className="text-yellow-500 text-lg">
-        {"★".repeat(review.rating || 0)}
+        {"â˜…".repeat(review.rating || 0)}
         <span className="text-gray-300">
-          {"★".repeat(5 - (review.rating || 0))}
+          {"â˜…".repeat(5 - (review.rating || 0))}
         </span>
       </div>
 
@@ -2291,14 +2295,14 @@ p-6
           disabled={product.stock <= 0}
           className="flex-1 bg-green-600 disabled:opacity-50 text-white py-3 rounded-2xl font-bold"
         >
-         🛒 Add to Cart
+         ðŸ›’ Add to Cart
         </button>
         <button
           onClick={buyNow}
           disabled={product.stock <= 0}
           className="flex-1 bg-blue-600 disabled:opacity-50 text-white py-3 rounded-2xl font-bold text-center"
         >
-         ⚡ Buy Now
+         âš¡ Buy Now
         </button>
       </div>
       {showGallery && (
@@ -2317,7 +2321,7 @@ p-6
       aria-label="Close gallery"
       className="absolute top-5 right-5 text-white text-4xl font-bold hover:text-red-400"
     >
-      ✕
+      âœ•
     </button>
 
     <button
@@ -2336,7 +2340,7 @@ p-6
       aria-label="Previous image"
       className="absolute left-5 text-white text-5xl font-bold"
     >
-      ‹
+      â€¹
     </button>
 
    <div
@@ -2404,7 +2408,7 @@ p-6
       aria-label="Next image"
       className="absolute right-5 text-white text-5xl font-bold"
     >
-      ›
+      â€º
     </button>
 
   </div>

@@ -8,6 +8,7 @@ import ProductCard from "@/components/ProductCard";
 import { findNodeByName, isTopLevelCategory } from "@/lib/catalog/categoryUtils";
 import { toLegacyProduct, isStorefrontVisible } from "@/lib/products/legacyDisplay";
 import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
+import { getHiddenCategoryIds, getRootCategoryId } from "@/lib/catalog/categoryVisibility";
 
 type Product = {
   id: string;
@@ -30,6 +31,7 @@ export default function CategoryPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [retryKey, setRetryKey] = useState(0);
+  const [categoryHidden, setCategoryHidden] = useState(false);
   const [sortBy, setSortBy] = useState("default");
   const [priceFilter, setPriceFilter] = useState("all");
   const [brandFilter, setBrandFilter] = useState("all");
@@ -42,13 +44,16 @@ export default function CategoryPage() {
       try {
         // categoryId/subCategoryId on product docs are the catalog node's
         // internal codes (e.g. "FASHION", "FASHION_MEN"), not display
-        // names — resolve the URL's display name back to the right node
+        // names â€” resolve the URL's display name back to the right node
         // and field first. Supports both top-level categories (Fashion)
         // and sub-categories (Men, Women).
         const matchedNode = findNodeByName(name);
+        const hiddenIds = await getHiddenCategoryIds();
+        const isHidden = matchedNode ? hiddenIds.includes(getRootCategoryId(matchedNode)) : false;
+        setCategoryHidden(isHidden);
         const items: Product[] = [];
 
-        if (matchedNode) {
+        if (matchedNode && !isHidden) {
           const snapshot = await getDocs(
             query(
               collection(db, "products"),
@@ -153,6 +158,17 @@ export default function CategoryPage() {
     );
   }
 
+  if (categoryHidden) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-gray-100 px-4 text-center">
+        <div className="max-w-lg rounded-2xl bg-white p-8 shadow">
+          <h1 className="text-2xl font-bold text-gray-900">Category currently unavailable</h1>
+          <p className="mt-2 text-gray-600">This category is temporarily not displayed on YOMICO.</p>
+        </div>
+      </div>
+    );
+  }
+
   if (error) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center gap-4 px-4 text-center">
@@ -194,10 +210,10 @@ export default function CategoryPage() {
               className="w-full sm:w-auto min-w-0 border rounded-xl px-3 sm:px-4 py-2.5 bg-white"
             >
               <option value="all">All Prices</option>
-              <option value="0-500">₹0 - ₹500</option>
-              <option value="500-1000">₹500 - ₹1000</option>
-              <option value="1000-5000">₹1000 - ₹5000</option>
-              <option value="5000+">₹5000+</option>
+              <option value="0-500">â‚¹0 - â‚¹500</option>
+              <option value="500-1000">â‚¹500 - â‚¹1000</option>
+              <option value="1000-5000">â‚¹1000 - â‚¹5000</option>
+              <option value="5000+">â‚¹5000+</option>
             </select>
 
             <select aria-label="Sort by"
@@ -229,9 +245,9 @@ export default function CategoryPage() {
               className="w-full sm:w-auto min-w-0 border rounded-xl px-3 sm:px-4 py-2.5 bg-white"
             >
               <option value="all">All Ratings</option>
-              <option value="4">★★★★☆ &amp; Up</option>
-              <option value="3">★★★☆☆ &amp; Up</option>
-              <option value="2">★★☆☆☆ &amp; Up</option>
+              <option value="4">â˜…â˜…â˜…â˜…â˜† &amp; Up</option>
+              <option value="3">â˜…â˜…â˜…â˜†â˜† &amp; Up</option>
+              <option value="2">â˜…â˜…â˜†â˜†â˜† &amp; Up</option>
             </select>
 
             <button
@@ -246,7 +262,7 @@ export default function CategoryPage() {
         {/* RESULTS */}
         {sortedProducts.length === 0 ? (
           <div className="bg-white rounded-3xl shadow-md p-6 md:p-12 text-center border">
-            <div className="text-6xl mb-5">📦</div>
+            <div className="text-6xl mb-5">ðŸ“¦</div>
             <h2 className="text-2xl md:text-3xl font-bold mb-3">No Products Found</h2>
             <p className="text-gray-500 mb-6">
               {products.length === 0

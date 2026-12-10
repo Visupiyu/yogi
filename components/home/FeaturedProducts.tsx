@@ -15,6 +15,7 @@ import { db } from "@/lib/firebase";
 import { isProductVisible } from "@/lib/products/visibility";
 import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 import { setBadgeText, setPresentationOf } from "@/lib/storefront/setPresentation";
+import { getHiddenCategoryIds, isProductInHiddenCategory } from "@/lib/catalog/categoryVisibility";
 
 type Product = {
   id: string;
@@ -68,6 +69,9 @@ export default function FeaturedProducts() {
     try {
       // Sets only when the server reports the purchase gate ON (fails closed).
       const setPurchasable = await fetchSetPurchasable();
+      const hiddenCategoryIds = await getHiddenCategoryIds();
+      const belongsToVisibleCategory = (data: Record<string, any>) =>
+        !isProductInHiddenCategory(data, hiddenCategoryIds);
       // Admin-curated Featured products always take priority — set via
       // the real ★ Featured toggle in app/admin/products, untouched here.
       const featuredQuery = query(
@@ -80,7 +84,7 @@ export default function FeaturedProducts() {
       // A featured product that is pending review, rejected or blocked is
       // never shown (lib/products/visibility.ts); filtered before slicing.
       const featuredVisible = featuredSnapshot.docs
-        .filter((doc) => isProductVisible(doc.data(), { setPurchasable }))
+        .filter((doc) => isProductVisible(doc.data(), { setPurchasable }) && belongsToVisibleCategory(doc.data()))
         .slice(0, FEATURED_LIMIT);
 
       if (featuredVisible.length > 0) {
@@ -107,7 +111,7 @@ export default function FeaturedProducts() {
       const ranked = fallbackSnapshot.docs
         .filter((doc) => {
           const data = doc.data();
-          return isProductVisible(data, { setPurchasable }) && Number(data.stock || 0) > 0;
+          return isProductVisible(data, { setPurchasable }) && belongsToVisibleCategory(data) && Number(data.stock || 0) > 0;
         })
         .map((doc) => {
           const data = doc.data();

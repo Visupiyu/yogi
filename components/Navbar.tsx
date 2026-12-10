@@ -43,14 +43,16 @@ export default function Navbar() {
   const [selectedSuggestion, setSelectedSuggestion] = useState(-1);
   const [recentSearches, setRecentSearches] = useState([]);
   const trendingSearches = [
-  "Mobiles",
-  "Electronics",
   "Grocery",
   "Beauty",
   "Men Fashion",
   "Women Fashion",
-  "Kids Fashion",
-  "Books",
+  "Accessories",
+  "Pet Supplies",
+  "Toys",
+  "Sports",
+  "Health Care",
+  "Stationery",
 ];
   const [cartCount, setCartCount] = useState(0);
   const [wishlistCount, setWishlistCount] = useState(0);

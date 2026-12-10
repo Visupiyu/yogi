@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import Link from "next/link";
 import { useQueries } from "@tanstack/react-query";
@@ -16,6 +16,7 @@ import { findNodeByName, isTopLevelCategory } from "@/lib/catalog";
 import { toLegacyProduct } from "@/lib/products/legacyDisplay";
 import { isProductVisible } from "@/lib/products/visibility";
 import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
+import { getHiddenCategoryIds, isProductInHiddenCategory } from "@/lib/catalog/categoryVisibility";
 import ProductImage from "@/components/ProductImage";
 import ComboBadge from "@/components/products/ComboBadge";
 
@@ -46,6 +47,8 @@ async function getCategoryProducts(category) {
 
   const node = findNodeByName(category);
   if (!node) return [];
+  const hiddenCategoryIds = await getHiddenCategoryIds();
+  if (hiddenCategoryIds.includes(node.level === 1 ? node.id : "FASHION")) return [];
 
   const q = query(
     collection(db, "products"),
@@ -63,7 +66,7 @@ async function getCategoryProducts(category) {
   const setPurchasable = await fetchSetPurchasable();
 
   return snapshot.docs
-    .filter((doc) => isProductVisible(doc.data(), { setPurchasable }))
+.filter((doc) => isProductVisible(doc.data(), { setPurchasable }) && !isProductInHiddenCategory(doc.data(), hiddenCategoryIds))
     .slice(0, 4)
     .map((doc) => toLegacyProduct(doc.id, doc.data()));
 
@@ -179,7 +182,7 @@ export default function RecommendedProducts() {
     <section className="max-w-7xl mx-auto px-2 py-4">
 
   <h2 className="text-2xl md:text-3xl font-bold mb-3">
-    ❤️ Recommended For You
+    â¤ï¸ Recommended For You
   </h2>
 
   <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
@@ -261,7 +264,7 @@ export default function RecommendedProducts() {
             hover:text-orange-500
             "
           >
-            See More →
+            See More â†’
           </Link>
 
         </div>
