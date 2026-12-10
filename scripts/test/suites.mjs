@@ -26,6 +26,7 @@ export const suites = [
   { name: "seller-email-guard-helper", file: "scripts/test/seller-email-guard/helper.test.mts", emulators: "" },
   { name: "seller-email-guard-routes", file: "scripts/test/seller-email-guard/routes.mts", ...fs("firestore"), harness: true },
   { name: "observability", file: "scripts/test/observability/run.test.mts", emulators: "" },
+  { name: "invoice-tax", file: "scripts/test/invoice-tax/run.test.mts", emulators: "" },
   { name: "product-approval-surfaces", file: "scripts/test/product-approval/surfaces.test.mts", ...fs("firestore") },
   { name: "product-specifications", file: "scripts/test/product-specifications/run.test.mts", emulators: "" },
   { name: "phase6-storefront", file: "scripts/test/phase6/storefront.test.mts", emulators: "" },
