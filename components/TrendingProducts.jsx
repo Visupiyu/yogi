@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import Link from "next/link";
 import { motion } from "framer-motion";
@@ -13,8 +13,10 @@ import {
 
 import { db } from "@/lib/firebase";
 import { isProductVisible } from "@/lib/products/visibility";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 import { getHiddenCategoryIds, isProductInHiddenCategory } from "@/lib/catalog/categoryVisibility";
 import ProductImage from "@/components/ProductImage";
+import ComboBadge from "@/components/products/ComboBadge";
 
 const TRENDING_LIMIT = 8;
 
@@ -28,10 +30,12 @@ async function fetchTrendingProducts() {
   );
 
   const snapshot = await getDocs(q);
+// Sets only when the server reports the purchase gate ON (fails closed).
+  const setPurchasable = await fetchSetPurchasable();
   const hiddenCategoryIds = await getHiddenCategoryIds();
 
   return snapshot.docs
-    .filter((doc) => isProductVisible(doc.data()) && !isProductInHiddenCategory(doc.data(), hiddenCategoryIds))
+    .filter((doc) => isProductVisible(doc.data(), { setPurchasable }) && !isProductInHiddenCategory(doc.data(), hiddenCategoryIds))
     .slice(0, TRENDING_LIMIT)
     .map((doc) => ({
       ...doc.data(),
@@ -69,7 +73,7 @@ export default function TrendingProducts() {
       <div className="flex items-start justify-between mb-4">
         <div>
           <h2 className="text-2xl md:text-3xl font-bold text-gray-900">
-            🔥 Trending Products
+            ðŸ”¥ Trending Products
           </h2>
 
           <p className="text-gray-500 mt-1 text-sm md:text-base">
@@ -88,7 +92,7 @@ export default function TrendingProducts() {
             transition
           "
         >
-          View All →
+          View All â†’
         </Link>
       </div>
 
@@ -208,10 +212,11 @@ export default function TrendingProducts() {
                     product.title ||
                     "Product"}
                 </h3>
+                <ComboBadge product={product} />
 
                 {/* PRICE */}
                 <p className="mt-2 font-bold text-gray-900">
-                  ₹
+                  â‚¹
                   {product.sellingPrice ??
                     product.price ??
                     0}
@@ -219,7 +224,7 @@ export default function TrendingProducts() {
 
                 {/* VIEWS */}
                 <p className="text-xs text-gray-500 mt-1">
-                  👁️ {product.views ?? 0} views
+                  ðŸ‘ï¸ {product.views ?? 0} views
                 </p>
               </Link>
             ))}
@@ -231,7 +236,7 @@ export default function TrendingProducts() {
         !error &&
         (!products || products.length === 0) && (
           <div className="text-center py-10 bg-gray-50 rounded-3xl">
-            <div className="text-4xl mb-2">🔥</div>
+            <div className="text-4xl mb-2">ðŸ”¥</div>
 
             <h3 className="font-semibold text-gray-800">
               No Trending Products Yet
@@ -249,7 +254,7 @@ export default function TrendingProducts() {
           href="/store"
           className="text-blue-700 font-semibold"
         >
-          View All →
+          View All â†’
         </Link>
       </div>
     </section>

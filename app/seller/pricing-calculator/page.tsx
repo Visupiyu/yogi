@@ -88,7 +88,10 @@ function Estimate({ estimate, mode }: { estimate: PriceEstimate; mode: Mode }) {
       <dl className="divide-y divide-gray-100 text-sm">
         <Row label="Selling price" value={formatRupees(estimate.sellingPrice)} />
         <Row label="Estimated seller delivery deduction" value={deducted(estimate.deliveryDeduction)} />
-        <Row label="YOMICO commission" value={deducted(estimate.commission)} />
+        <Row
+          label={`Estimated YOMICO commission (${Math.round(estimate.commissionRate * 10000) / 100}%, charged only after a successful sale)`}
+          value={deducted(estimate.commission)}
+        />
         <Row label="Estimated seller amount, before your costs" value={formatRupees(estimate.sellerAmount)} strong />
         <Row label="Your costs (product + packaging + other)" value={deducted(estimate.sellerCosts)} />
       </dl>
@@ -103,7 +106,13 @@ function Estimate({ estimate, mode }: { estimate: PriceEstimate; mode: Mode }) {
         <p className="font-semibold text-gray-800">How this is worked out</p>
         <p className="mt-1">
           {formatRupees(estimate.sellingPrice)} selling price − {formatRupees(estimate.deliveryDeduction)} delivery −{" "}
-          {formatRupees(estimate.commission)} commission = {formatRupees(estimate.sellerAmount)}.
+          {formatRupees(estimate.commission)} estimated commission = {formatRupees(estimate.sellerAmount)}.
+        </p>
+        <p className="mt-1">
+          Commission is 0% on orders placed up to 31 March 2027 (India time) and 5% on orders placed from
+          1 April 2027, on your product value after your own discounts, excluding delivery. It is only charged
+          once the order is delivered and its return window has closed, at the rate that applied when the
+          order was placed. This is an estimate, not a deduction already made.
         </p>
         <p className="mt-1">
           {formatRupees(estimate.sellerAmount)} − {formatRupees(estimate.sellerCosts)} of your costs ={" "}

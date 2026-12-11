@@ -140,8 +140,10 @@ await check("I1 another seller and a stranger cannot write mrp / discount", asyn
   await assertFails(updateDoc(doc(as("stranger_mrp"), "products", "p_live"), { discount: 10 }));
   await assertFails(updateDoc(doc(env.unauthenticatedContext().firestore(), "products", "p_live"), { mrp: 999 }));
 });
-await check("A1 admin direct write of mrp / discount / costPrice unchanged (still ALLOWED)", () =>
-  assertSucceeds(updateDoc(doc(as("admin_mrp", ADMIN_EMAIL), "products", "p_live"), { mrp: 999, discount: 40, costPrice: 350 })));
+await check("A1 admin direct write of mrp / discount unchanged (still ALLOWED); costPrice is private now (productPrivate) and is REFUSED on the public product", async () => {
+  await assertSucceeds(updateDoc(doc(as("admin_mrp", ADMIN_EMAIL), "products", "p_live"), { mrp: 999, discount: 40 }));
+  await assertFails(updateDoc(doc(as("admin_mrp", ADMIN_EMAIL), "products", "p_live"), { costPrice: 350 }));
+});
 
 await env.clearFirestore();
 await env.cleanup();

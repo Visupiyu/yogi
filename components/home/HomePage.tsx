@@ -2,6 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { getVisibleCatalog } from "@/lib/storefront/catalogScan";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 import CategoryStrip from "@/components/CategoryStrip";
 import Footer from "@/components/Footer";
 import HeroSlider from "@/components/heroSlider";
@@ -55,7 +56,8 @@ async function loadProducts(): Promise<Product[]> {
   // It already drops blocked / pending / rejected products. The category
   // shelves below show every product in their category (merchandising is
   // unchanged), so the full visible set is genuinely what they need.
-  const { products } = await getVisibleCatalog();
+  // Sets only when the server reports the purchase gate ON (fails closed).
+  const { products } = await getVisibleCatalog({ setPurchasable: await fetchSetPurchasable() });
   return products.map(({ id, data }) => toLegacyProduct(id, data));
 }
 

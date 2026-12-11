@@ -11,6 +11,7 @@ import { db } from "@/lib/firebase";
 import LoadErrorState from "@/components/LoadErrorState";
 
 import Invoice from "@/components/invoice/Invoice";
+import { invoiceSellerGstin } from "@/lib/invoiceSeller";
 
 export default function AdminInvoicePage() {
 
@@ -108,7 +109,7 @@ export default function AdminInvoicePage() {
 
       <Invoice
 
-        order={order}
+        order={{ ...order, vendorGST: invoiceSellerGstin(order) }}
 
         type="admin"
 

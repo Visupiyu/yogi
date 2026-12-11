@@ -41,9 +41,9 @@ import {
   calculateShippingCharge,
   getShippingSettings,
 } from "@/lib/shipping";
-import { getEffectiveCommissionRate } from "@/lib/commission";
 import { PAY_ON_DELIVERY_UPI } from "@/lib/upiPayment";
 import { isProductVisible } from "@/lib/products/visibility";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 import { evaluateCoupon } from "@/lib/coupons/couponRules";
 import { customerLoginUrl } from "@/lib/authRedirect";
 import { PRE_ORDER_DELIVERY_SHORT } from "@/lib/deliveryEstimate";
@@ -116,9 +116,6 @@ export default function CheckoutPage() {
     DEFAULT_FREE_SHIPPING_THRESHOLD
   );
   const [SHIPPING_FEE, setShippingFee] = useState(DEFAULT_SHIPPING_FEE);
-  // Defaults to 0 (no commission) until the live setting loads — matches
-  // YOMICO's zero-commission launch policy; never guess a nonzero charge.
-  const [commissionRate, setCommissionRate] = useState(0);
 
   // One key per COD attempt, held across retries so a resubmit after a
   // network failure reaches /api/place-order with the SAME key and resolves
@@ -137,7 +134,6 @@ export default function CheckoutPage() {
       setFreeShippingThreshold(settings.freeShippingThreshold);
       setShippingFee(settings.standardShippingCharge);
     });
-    getEffectiveCommissionRate().then(setCommissionRate);
 
     const storedItems = readJsonArray("checkoutItems");
     setItems(storedItems);
@@ -229,7 +225,6 @@ export default function CheckoutPage() {
   // add up to the rounded total with no fractional rupee.
   const displayedDiscount =
     discount > 0 ? Math.max(0, total + shipping - payableTotal(total, discount, shipping)) : 0;
-  const commission = Math.round(grandTotal * commissionRate);
 
   // Shipping + delivery date recompute whenever the amount changes, or once
   // the live settings values load in behind the defaults.
@@ -698,6 +693,10 @@ export default function CheckoutPage() {
           // balance and the amount itself.
           redeemPoints: appliedPoints > 0,
           paymentMethod: "PAY_ON_DELIVERY_UPI",
+          // The SELECTED saved address: the server resolves it from this
+          // customer's own address book and takes the delivery details from
+          // it (the flattened fields below are ignored when it is present).
+          addressId: selectedAddress?.id,
           customerName: deliveryName,
           phone: deliveryPhone,
           address: deliveryAddress,
@@ -868,7 +867,10 @@ export default function CheckoutPage() {
         // Delivery details are user input, not money. The server stores them
         // with the priced intent so finalisation — and the webhook, which has
         // no session at all — can build the order without the browser
-        // supplying anything financial afterwards.
+        // supplying anything financial afterwards. The selected saved
+        // address is resolved and snapshotted on the server (the flattened
+        // fields are ignored when addressId is present).
+        addressId: selectedAddress?.id,
         customerName: deliveryName,
         phone: deliveryPhone,
         address: deliveryAddress,
@@ -1079,8 +1081,9 @@ export default function CheckoutPage() {
     // Same publication rule the server enforces (lib/products/visibility.ts):
     // approved for sale AND active !== false. The legacy `approved` boolean is
     // deliberately NOT read — most existing products store approved:false.
-    // UX only; the order routes re-check this server-side.
-    if (!isProductVisible(product)) {
+    // UX only; the order routes re-check this server-side. A set is shown as
+    // orderable only when the server reports the purchase gate ON.
+    if (!isProductVisible(product, { setPurchasable: await fetchSetPurchasable() })) {
       alert(`${name} is currently unavailable.`);
       return false;
     }
@@ -1460,8 +1463,18 @@ Easy Returns
                       <h3 className="font-semibold text-sm line-clamp-1">
                         {item?.name}
                       </h3>
+                      {/* Combo line (display only; the server re-prices and
+                          re-reads the contents). */}
+                      {item?.setLabel ? (
+                        <p className="text-xs font-semibold text-indigo-700">
+                          {item.setLabel}
+                          {item.setSummary ? (
+                            <span className="block font-normal text-gray-600 break-words">Includes: {item.setSummary}</span>
+                          ) : null}
+                        </p>
+                      ) : null}
                       <p className="text-gray-500 text-xs">
-                        Qty: {item?.qty}
+                        Qty: {item?.setLabel ? `${item?.qty} ${Number(item?.qty) === 1 ? "Combo" : "Combos"}` : item?.qty}
                         {item?.size ? ` • ${item.size}` : ""}
                         {item?.color ? ` • ${item.color}` : ""}
                       </p>

@@ -203,10 +203,10 @@ async function main() {
     await confirm(twoSellerOrder); await deliverAndPay(twoSellerOrder);
     const sa = await statement(A, twoSellerOrder);
     const sb = await statement(B, twoSellerOrder);
-    record("2  two sellers ₹300 / ₹250: delivery 27 / 22 (sum = the ONE ₹49); nets 273 / 228; each == engine",
-      sa.statement.figures.sellerDeliveryCharges === 27 && sb.statement.figures.sellerDeliveryCharges === 22 &&
-      sa.statement.figures.sellerDeliveryCharges + sb.statement.figures.sellerDeliveryCharges === sa.statement.orderDeliveryCost &&
-      sa.statement.figures.adjustedEarnings === 273 && sb.statement.figures.adjustedEarnings === 228 &&
+    record("2  two sellers ₹300 / ₹250: two shipments, the fixed ₹49 each (seller-charges policy); nets 251 / 201; fixed courier charge flagged; each == engine",
+      sa.statement.figures.sellerDeliveryCharges === 49 && sb.statement.figures.sellerDeliveryCharges === 49 &&
+      sa.statement.fixedCourierCharges === true && sb.statement.fixedCourierCharges === true &&
+      sa.statement.figures.adjustedEarnings === 251 && sb.statement.figures.adjustedEarnings === 201 &&
       sb.statement.figures.grossSales === 250 &&
       sameAsEngine(sa.statement.figures, await engine(A, twoSellerOrder)) && sameAsEngine(sb.statement.figures, await engine(B, twoSellerOrder)),
       `${brief(sa)} | ${brief(sb)}`);
@@ -223,8 +223,8 @@ async function main() {
       charges.push(s.statement.figures.sellerDeliveryCharges);
       allEngine = allEngine && sameAsEngine(s.statement.figures, await engine(v, id));
     }
-    record("3  three equal sellers: delivery 17 / 16 / 16 (= 49); each == engine",
-      JSON.stringify(charges) === "[17,16,16]" && allEngine, JSON.stringify(charges));
+    record("3  three sellers: three shipments, the fixed ₹49 each (49 / 49 / 49); each == engine",
+      JSON.stringify(charges) === "[49,49,49]" && allEngine, JSON.stringify(charges));
   }
 
   // ============ 4. Paid-delivery order ============
@@ -232,8 +232,8 @@ async function main() {
     const id = await webCod("buyer_4", [{ id: "p_a200", qty: 1 }]);
     await confirm(id); await deliverAndPay(id);
     const s = await statement(A, id);
-    record("4  paid-delivery order (₹200 + customer ₹49): seller delivery charge ₹0, net 200; customer order value 249; == engine",
-      s.statement.figures.sellerDeliveryCharges === 0 && s.statement.figures.adjustedEarnings === 200 &&
+    record("4  paid-delivery order (₹200 + customer ₹49): the seller's shipment still costs the fixed ₹49 (owner decision), net 151; customer order value 249; == engine",
+      s.statement.figures.sellerDeliveryCharges === 49 && s.statement.figures.adjustedEarnings === 151 &&
       s.statement.customerOrderTotal === 249 && s.statement.freeDeliveryApplied === false && sameAsEngine(s.statement.figures, await engine(A, id)),
       brief(s));
   }
@@ -246,10 +246,10 @@ async function main() {
     const sa = await statement(A, couponOrder);
     const sb = await statement(B, couponOrder);
     // H3: the ₹55 coupon is YOMICO-funded — shown per seller (30 / 25) but not deducted.
-    record("5  coupon SAVE10 (H3, YOMICO-funded): customer paid 495; A = 300 − 0 − 0 − 27 = 273, B = 250 − 0 − 0 − 22 = 228; YOMICO coupon share shown 30 / 25, not deducted; == engine",
+    record("5  coupon SAVE10 (H3, YOMICO-funded): customer paid 495; A = 300 − 0 − 0 − 49 = 251, B = 250 − 0 − 0 − 49 = 201; YOMICO coupon share shown 30 / 25, not deducted; == engine",
       sa.statement.customerOrderTotal === 495 && sa.statement.figures.discountShare === 0 && sb.statement.figures.discountShare === 0 &&
       Math.abs(sa.statement.figures.yomicoCouponShare - 30) < 1e-9 && Math.abs(sb.statement.figures.yomicoCouponShare - 25) < 1e-9 &&
-      sa.statement.figures.adjustedEarnings === 273 && sb.statement.figures.adjustedEarnings === 228 &&
+      sa.statement.figures.adjustedEarnings === 251 && sb.statement.figures.adjustedEarnings === 201 &&
       sameAsEngine(sa.statement.figures, await engine(A, couponOrder)) && sameAsEngine(sb.statement.figures, await engine(B, couponOrder)),
       `${brief(sa)} | ${brief(sb)}`);
   }
@@ -261,12 +261,12 @@ async function main() {
     const sb = await statement(B, couponOrder);
     // The returned item comes off at the value A was credited (300, pre-coupon),
     // so A ends exactly where a coupon-free order would: only the delivery
-    // charge (−27). The coupon never turns into a seller loss on a return.
-    record("6  return of A's item (H3): return deduction 300 (A's full credited merchandise) shown; A net −27, same as without a coupon; == engine",
-      sa.statement.figures.returnDeductions === 300 && sa.statement.figures.adjustedEarnings === -27 && sameAsEngine(sa.statement.figures, await engine(A, couponOrder)),
+    // charges: forward ₹49 + return pickup ₹49 (−98). The coupon never turns into a seller loss on a return.
+    record("6  return of A's item (H3): return deduction 300 (A's full credited merchandise) shown; return pickup ₹49 charged; A net −98 (forward ₹49 + pickup ₹49), same as without a coupon; == engine",
+      sa.statement.figures.returnDeductions === 300 && sa.statement.figures.returnLogisticsCharges === 49 && sa.statement.figures.adjustedEarnings === -98 && sameAsEngine(sa.statement.figures, await engine(A, couponOrder)),
       brief(sa));
-    record("7  delivery charge stays as currently defined after the return (A 27), and B's statement is untouched (228)",
-      sa.statement.figures.sellerDeliveryCharges === 27 && sb.statement.figures.adjustedEarnings === 228 && sb.statement.figures.returnDeductions === 0,
+    record("7  the forward charge stays after the return (A ₹49), and B's statement is untouched (201)",
+      sa.statement.figures.sellerDeliveryCharges === 49 && sb.statement.figures.adjustedEarnings === 201 && sb.statement.figures.returnDeductions === 0,
       `${brief(sa)} | ${brief(sb)}`);
   }
 
@@ -302,8 +302,8 @@ async function main() {
     const aOnlyOrder = (await db.collection("orders").where("vendorIds", "array-contains", A).get()).docs
       .find((d) => (d.data().vendorIds || []).length === 1)!.id;
     const forgedOnAOnly = await statement(B, aOnlyOrder, `&vendorId=${A}`);
-    record("10 forged vendorId / sellerId in the query or headers is ignored: B still gets only B's own figures (250 gross, 22 delivery), or 404",
-      forgedQuery.status === 200 && forgedQuery.statement.figures.grossSales === 250 && forgedQuery.statement.figures.sellerDeliveryCharges === 22 &&
+    record("10 forged vendorId / sellerId in the query or headers is ignored: B still gets only B's own figures (250 gross, 49 delivery), or 404",
+      forgedQuery.status === 200 && forgedQuery.statement.figures.grossSales === 250 && forgedQuery.statement.figures.sellerDeliveryCharges === 49 &&
       forgedHeader.statement.figures.grossSales === 250 && forgedOnAOnly.status === 404,
       `query=${brief(forgedQuery)} header=${brief(forgedHeader)} A-only=${forgedOnAOnly.status}`);
   }
@@ -311,8 +311,12 @@ async function main() {
   // ============ 11. Legacy sellerOrder without the snapshot ============
   {
     await db.collection("sellerOrders").doc(`${twoSellerOrder}_${A}`).update({ sellerDeliveryCharge: FieldValue.delete() });
+    const stamped = await statement(A, twoSellerOrder);
+    // FIXTURE: a HISTORICAL order predates the seller-charges stamp.
+    await db.collection("orders").doc(twoSellerOrder).update({ sellerChargesPolicy: FieldValue.delete() });
     const s = await statement(A, twoSellerOrder);
-    record("11 legacy sellerOrder without sellerDeliveryCharge: engine's existing fallback (round(49 × 300/550) = 27), flagged legacy-recalculated; == engine",
+    record("11 a sellerOrder without sellerDeliveryCharge: on a stamped order the fallback is the fixed ₹49; on a HISTORICAL (unstamped) order the engine's existing fallback (round(49 × 300/550) = 27), flagged legacy-recalculated; == engine",
+      stamped.statement.figures.sellerDeliveryCharges === 49 &&
       s.statement.figures.sellerDeliveryCharges === 27 && s.statement.deliveryChargeSource === "legacy-recalculated" &&
       sameAsEngine(s.statement.figures, await engine(A, twoSellerOrder)), brief(s));
   }
@@ -333,9 +337,9 @@ async function main() {
     const notPayable = await statement(A, cancelled);
     record("12 Pending (unconfirmed) order is hidden from the seller -> 404 (same as firestore.rules)",
       beforeConfirm.status === 404, `status=${beforeConfirm.status}`);
-    record("13 confirmed/in-transit and delivered-but-unverified COD: 'projected' figures (27 delivery, net 273) == engine on the eligible order, NOT counted",
+    record("13 confirmed/in-transit and delivered-but-unverified COD: 'projected' figures (49 delivery, net 251) == engine on the eligible order, NOT counted",
       inTransit.statement.settlementStatus === "PENDING_DELIVERY" && inTransit.statement.basis === "projected" && inTransit.statement.countsTowardPayable === false &&
-      inTransit.statement.figures.adjustedEarnings === 273 && sameAsEngine(inTransit.statement.figures, await engine(A, pending, true)) &&
+      inTransit.statement.figures.adjustedEarnings === 251 && sameAsEngine(inTransit.statement.figures, await engine(A, pending, true)) &&
       awaiting.statement.settlementStatus === "AWAITING_PAYMENT_CONFIRMATION" && awaiting.statement.countsTowardPayable === false &&
       sameAsEngine(awaiting.statement.figures, await engine(A, codUnpaid, true)),
       `${brief(inTransit)} | ${brief(awaiting)}`);

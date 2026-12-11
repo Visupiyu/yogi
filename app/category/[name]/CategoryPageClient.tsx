@@ -7,6 +7,7 @@ import { db } from "@/lib/firebase";
 import ProductCard from "@/components/ProductCard";
 import { findNodeByName, isTopLevelCategory } from "@/lib/catalog/categoryUtils";
 import { toLegacyProduct, isStorefrontVisible } from "@/lib/products/legacyDisplay";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 import { getHiddenCategoryIds, getRootCategoryId } from "@/lib/catalog/categoryVisibility";
 
 type Product = {
@@ -19,6 +20,7 @@ type Product = {
   rating?: number;
   createdAt?: any;
   vendorId?: string;
+  setLabel?: string;
 };
 
 export default function CategoryPage() {
@@ -42,7 +44,7 @@ export default function CategoryPage() {
       try {
         // categoryId/subCategoryId on product docs are the catalog node's
         // internal codes (e.g. "FASHION", "FASHION_MEN"), not display
-        // names — resolve the URL's display name back to the right node
+        // names â€” resolve the URL's display name back to the right node
         // and field first. Supports both top-level categories (Fashion)
         // and sub-categories (Men, Women).
         const matchedNode = findNodeByName(name);
@@ -60,9 +62,11 @@ export default function CategoryPage() {
                 : where("subCategoryId", "==", matchedNode.id)
             )
           );
+          // Sets only when the server reports the purchase gate ON (fails closed).
+          const setPurchasable = await fetchSetPurchasable();
           snapshot.forEach((docSnap) => {
             // Admin-blocked products must not appear on the storefront.
-            if (!isStorefrontVisible(docSnap.data())) return;
+            if (!isStorefrontVisible(docSnap.data(), { setPurchasable })) return;
             const legacy = toLegacyProduct(docSnap.id, docSnap.data());
             items.push({
               id: legacy.id,
@@ -74,6 +78,7 @@ export default function CategoryPage() {
               rating: Number((docSnap.data() as any).rating || 0),
               createdAt: (docSnap.data() as any).createdAt,
               vendorId: legacy.vendorId,
+              ...(legacy.setLabel ? { setLabel: legacy.setLabel } : {}),
             });
           });
         }
@@ -205,10 +210,10 @@ export default function CategoryPage() {
               className="w-full sm:w-auto min-w-0 border rounded-xl px-3 sm:px-4 py-2.5 bg-white"
             >
               <option value="all">All Prices</option>
-              <option value="0-500">₹0 - ₹500</option>
-              <option value="500-1000">₹500 - ₹1000</option>
-              <option value="1000-5000">₹1000 - ₹5000</option>
-              <option value="5000+">₹5000+</option>
+              <option value="0-500">â‚¹0 - â‚¹500</option>
+              <option value="500-1000">â‚¹500 - â‚¹1000</option>
+              <option value="1000-5000">â‚¹1000 - â‚¹5000</option>
+              <option value="5000+">â‚¹5000+</option>
             </select>
 
             <select aria-label="Sort by"
@@ -240,9 +245,9 @@ export default function CategoryPage() {
               className="w-full sm:w-auto min-w-0 border rounded-xl px-3 sm:px-4 py-2.5 bg-white"
             >
               <option value="all">All Ratings</option>
-              <option value="4">★★★★☆ &amp; Up</option>
-              <option value="3">★★★☆☆ &amp; Up</option>
-              <option value="2">★★☆☆☆ &amp; Up</option>
+              <option value="4">â˜…â˜…â˜…â˜…â˜† &amp; Up</option>
+              <option value="3">â˜…â˜…â˜…â˜†â˜† &amp; Up</option>
+              <option value="2">â˜…â˜…â˜†â˜†â˜† &amp; Up</option>
             </select>
 
             <button
@@ -257,7 +262,7 @@ export default function CategoryPage() {
         {/* RESULTS */}
         {sortedProducts.length === 0 ? (
           <div className="bg-white rounded-3xl shadow-md p-6 md:p-12 text-center border">
-            <div className="text-6xl mb-5">📦</div>
+            <div className="text-6xl mb-5">ðŸ“¦</div>
             <h2 className="text-2xl md:text-3xl font-bold mb-3">No Products Found</h2>
             <p className="text-gray-500 mb-6">
               {products.length === 0
@@ -284,6 +289,7 @@ export default function CategoryPage() {
                 image={product.image}
                 stock={product.stock}
                 vendorId={product.vendorId}
+                setLabel={product.setLabel}
               />
             ))}
           </div>

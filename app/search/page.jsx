@@ -7,6 +7,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { collection, getDocs, query as firestoreQuery, where } from "firebase/firestore";
 import { getVisibleCatalog, CATALOG_MAX_PRODUCTS } from "@/lib/storefront/catalogScan";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 import { db } from "@/lib/firebase";
 import ProductFilters from "@/components/ProductFilters";
 import { useDialogA11y } from "@/components/hooks/useDialogA11y";
@@ -24,6 +25,7 @@ function categoryNamesOf(data) {
     .filter(Boolean);
 }
 import { toLegacyProduct, isStorefrontVisible } from "@/lib/products/legacyDisplay";
+import ComboBadge from "@/components/products/ComboBadge";
 import ProductImage from "@/components/ProductImage";
 
 // label = shown in the dropdown, value = the catalog node name used to
@@ -118,6 +120,8 @@ const [quickColor, setQuickColor] = useState("");
 
         const items = [];
         let scanTruncated = false;
+        // Sets only when the server reports the purchase gate ON (fails closed).
+        const setPurchasable = await fetchSetPurchasable();
 
         if (categoryNode) {
           // Exact category-name search: ask Firestore for exactly that category's
@@ -144,7 +148,7 @@ const [quickColor, setQuickColor] = useState("");
               seen.add(doc.id);
               const data = doc.data();
               // Admin-blocked products must not appear in search results.
-              if (!isStorefrontVisible(data)) return;
+              if (!isStorefrontVisible(data, { setPurchasable })) return;
               items.push(toLegacyProduct(doc.id, data));
             })
           );
@@ -154,7 +158,7 @@ const [quickColor, setQuickColor] = useState("");
           // limit(300) documents, so a product outside that arbitrary first 300
           // could never be found. The shared catalog scan pages through every
           // product (cached, so Navbar suggestions and repeat searches reuse it).
-          const scan = await getVisibleCatalog();
+          const scan = await getVisibleCatalog({ setPurchasable });
           scanTruncated = scan.truncated;
           // Word-based match + deterministic relevance order
           // (lib/storefront/searchRelevance.ts): every query word must appear
@@ -497,6 +501,7 @@ if (minimumDiscount > 0) {
                       <h3 className="font-semibold text-sm line-clamp-2 min-h-[40px] break-words">
                         {product.name}
                       </h3>
+                      <ComboBadge product={product} />
                       <div className="flex items-center gap-1 mt-2 text-yellow-500">
                        <span className="text-xs text-gray-500">({Number(product.rating || 0).toFixed(1)})</span></div>
 

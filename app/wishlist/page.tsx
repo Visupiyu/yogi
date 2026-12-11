@@ -13,7 +13,10 @@ import { doc, getDoc } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { hasStockBearingVariants } from "@/lib/products/inventory";
 import { isProductVisible } from "@/lib/products/visibility";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 import ProductImage from "@/components/ProductImage";
+import { comboBadgeLabel } from "@/lib/storefront/setPresentation";
+import ComboBadge from "@/components/products/ComboBadge";
 
 export default function WishlistPage() {
 
@@ -21,6 +24,9 @@ export default function WishlistPage() {
 
   const [wishlist, setWishlist] =
     useState<any[]>([]);
+  // Combo badge text per product id, from the live product (display only;
+  // never written into the stored wishlist).
+  const [comboLabels, setComboLabels] = useState<Record<string, string>>({});
 
   /* LOAD WISHLIST */
 
@@ -38,9 +44,14 @@ export default function WishlistPage() {
       if (storedWishlist.length === 0) return;
 
       try {
+        const labels: Record<string, string> = {};
         const updated = await Promise.all(
           storedWishlist.map(async (item: any) => {
             const snap = await getDoc(doc(db, "products", item.id));
+            if (snap.exists()) {
+              const label = comboBadgeLabel(snap.data());
+              if (label) labels[item.id] = label;
+            }
             return snap.exists()
               ? {
                   ...item,
@@ -52,6 +63,7 @@ export default function WishlistPage() {
         );
 
         setWishlist(updated);
+        setComboLabels(labels);
       } catch (error) {
         console.error("Failed to refresh wishlist:", error);
       }
@@ -126,7 +138,9 @@ export default function WishlistPage() {
     let live: any;
     try {
       const liveSnap = await getDoc(doc(db, "products", item.id));
-      if (!liveSnap.exists() || !isProductVisible(liveSnap.data())) {
+      // Sets only when the server reports the purchase gate ON (fails closed).
+      const setPurchasable = await fetchSetPurchasable();
+      if (!liveSnap.exists() || !isProductVisible(liveSnap.data(), { setPurchasable })) {
         alert("This product is no longer available.");
         return;
       }
@@ -460,6 +474,7 @@ duration-500
   ">
     {item.name}
   </h2>
+  <ComboBadge product={{ setLabel: comboLabels[item.id] }} />
 
 </Link>
 

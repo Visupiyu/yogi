@@ -21,8 +21,16 @@ export default function SupportPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [created, setCreated] = useState(false);
+  // Optional: the order item the issue is about (the customer's own orders only,
+  // listed by the server). Naming it lets YOMICO hold that product's seller payout
+  // while the complaint is reviewed.
+  const [orders, setOrders] = useState<{ orderId: string; orderNumber: string | null; lines: { lineIndex: number; name: string }[] }[]>([]);
+  const [orderLine, setOrderLine] = useState("");
   // Synchronous in-flight guard (state alone can let two quick clicks through).
   const submittingRef = useRef(false);
+  // One id per submission, reused if the customer retries after a network
+  // failure, so the server creates the ticket (and any payout hold) once.
+  const requestIdRef = useRef<string | null>(null);
 
   // A support ticket needs a signed-in customer (the server writes it under their
   // identity). Signed-out visitors are sent to login on load — not after they have
@@ -34,6 +42,11 @@ export default function SupportPage() {
         return;
       }
       setAuthReady(true);
+      user.getIdToken()
+        .then((token) => fetch("/api/support/tickets", { headers: { Authorization: `Bearer ${token}` } }))
+        .then((res) => (res.ok ? res.json() : { orders: [] }))
+        .then((data) => setOrders(Array.isArray(data?.orders) ? data.orders : []))
+        .catch(() => setOrders([]));
     });
     return () => unsubscribe();
   }, [router]);
@@ -57,6 +70,7 @@ export default function SupportPage() {
     }
 
     submittingRef.current = true;
+    if (!requestIdRef.current) requestIdRef.current = crypto.randomUUID();
     setLoading(true);
     setError(null);
     try {
@@ -66,15 +80,24 @@ export default function SupportPage() {
       const response = await fetch("/api/support/tickets", {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` },
-        body: JSON.stringify({ subject, category, message }),
+        body: JSON.stringify({
+          subject,
+          category,
+          message,
+          clientRequestId: requestIdRef.current,
+          channel: "web",
+          ...(orderLine ? { orderId: orderLine.slice(0, orderLine.lastIndexOf("#")), lineIndex: Number(orderLine.slice(orderLine.lastIndexOf("#") + 1)) } : {}),
+        }),
       });
       const result = await response.json().catch(() => ({}));
       if (!response.ok) {
         setError(result?.error || "We couldn't create your ticket. Please try again.");
         return;
       }
+      requestIdRef.current = null;
       setSubject("");
       setMessage("");
+      setOrderLine("");
       setCreated(true);
     } catch (err) {
       console.error("Support ticket failed:", err);
@@ -154,6 +177,29 @@ export default function SupportPage() {
               ))}
             </select>
           </div>
+
+          {orders.length > 0 && (
+            <div>
+              <label htmlFor="support-order-line" className="mb-1 block text-sm font-medium text-gray-700">
+                Which order item is this about? (optional)
+              </label>
+              <select
+                id="support-order-line"
+                value={orderLine}
+                onChange={(e) => setOrderLine(e.target.value)}
+                className={FIELD}
+              >
+                <option value="">Not about a specific item</option>
+                {orders.flatMap((o) =>
+                  o.lines.map((l) => (
+                    <option key={`${o.orderId}#${l.lineIndex}`} value={`${o.orderId}#${l.lineIndex}`}>
+                      {(o.orderNumber || o.orderId.slice(-8)) + " — " + l.name}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+          )}
 
           <div>
             <label htmlFor="support-message" className="mb-1 block text-sm font-medium text-gray-700">

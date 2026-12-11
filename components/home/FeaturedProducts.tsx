@@ -13,6 +13,8 @@ import {
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { isProductVisible } from "@/lib/products/visibility";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
+import { setBadgeText, setPresentationOf } from "@/lib/storefront/setPresentation";
 import { getHiddenCategoryIds, isProductInHiddenCategory } from "@/lib/catalog/categoryVisibility";
 
 type Product = {
@@ -22,6 +24,7 @@ type Product = {
   image: string;
   stock: number;
   vendorId?: string;
+  setLabel?: string;
 };
 
 const FEATURED_LIMIT = 8;
@@ -47,6 +50,7 @@ function toProduct(doc: any): Product {
       "",
     stock: Number(data.stock || 0),
     vendorId: data.vendorId,
+    ...(setPresentationOf(data).isSet ? { setLabel: setBadgeText(setPresentationOf(data)) } : {}),
   };
 }
 
@@ -63,10 +67,11 @@ export default function FeaturedProducts() {
     setLoading(true);
     setError(false);
     try {
+      // Sets only when the server reports the purchase gate ON (fails closed).
+      const setPurchasable = await fetchSetPurchasable();
       const hiddenCategoryIds = await getHiddenCategoryIds();
       const belongsToVisibleCategory = (data: Record<string, any>) =>
         !isProductInHiddenCategory(data, hiddenCategoryIds);
-
       // Admin-curated Featured products always take priority — set via
       // the real ★ Featured toggle in app/admin/products, untouched here.
       const featuredQuery = query(
@@ -79,7 +84,7 @@ export default function FeaturedProducts() {
       // A featured product that is pending review, rejected or blocked is
       // never shown (lib/products/visibility.ts); filtered before slicing.
       const featuredVisible = featuredSnapshot.docs
-        .filter((doc) => isProductVisible(doc.data()) && belongsToVisibleCategory(doc.data()))
+        .filter((doc) => isProductVisible(doc.data(), { setPurchasable }) && belongsToVisibleCategory(doc.data()))
         .slice(0, FEATURED_LIMIT);
 
       if (featuredVisible.length > 0) {
@@ -106,7 +111,7 @@ export default function FeaturedProducts() {
       const ranked = fallbackSnapshot.docs
         .filter((doc) => {
           const data = doc.data();
-          return isProductVisible(data) && belongsToVisibleCategory(data) && Number(data.stock || 0) > 0;
+          return isProductVisible(data, { setPurchasable }) && belongsToVisibleCategory(data) && Number(data.stock || 0) > 0;
         })
         .map((doc) => {
           const data = doc.data();
@@ -190,6 +195,7 @@ export default function FeaturedProducts() {
                 image={product.image}
                 stock={product.stock}
                 vendorId={product.vendorId}
+                setLabel={product.setLabel}
               />
             ))}
           </div>

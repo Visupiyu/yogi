@@ -5,6 +5,7 @@ import { isWithinRateLimit } from "@/lib/rateLimit";
 import { FieldValue, Timestamp } from "firebase-admin/firestore";
 import { mintSequential } from "@/lib/humanIds";
 import { applyPointsMovements, pointsLedgerId } from "@/lib/points/pointsLedger";
+import { reverseOrderCommission } from "@/lib/commissionSettlementServer";
 import { isValidDocId } from "@/lib/customerAccount/customerGuards";
 import {
   SELLER_REPLACE_TARGETS,
@@ -60,6 +61,7 @@ type TransitionOutcome =
       itemName: string;
       creditedAmount: number; // >0 only when a refund was just credited
       userEmail: string | null;
+      orderId: string | null;
     }
   | { kind: "error"; status: number; error: string; code?: string };
 
@@ -511,6 +513,7 @@ export async function POST(request: Request) {
         itemName: req.item?.name || "an item",
         creditedAmount,
         userEmail: req.userEmail || null,
+        orderId: typeof req.orderId === "string" && req.orderId ? req.orderId : null,
       };
     });
 
@@ -523,6 +526,19 @@ export async function POST(request: Request) {
 
     // ---- post-commit, best-effort ----
     // (The refund's reward ledger row is written inside the transaction above.)
+
+    // Commission: a return refunded AFTER the sale's commission was settled
+    // gets its compensating reversal ledger entry (lib/commissionSettlement-
+    // Server — its own transaction, idempotent per return; a no-op before
+    // settlement). Only an admin can move a return to REFUNDED. If this fails
+    // the settlement cron's reconciliation adds it later.
+    if (outcome.type === "return" && outcome.toStatus === "REFUNDED" && outcome.orderId) {
+      try {
+        await reverseOrderCommission(db, outcome.orderId, { trigger: "item-return-refunded", actorUid: requester.uid });
+      } catch (error) {
+        console.error("item-request transition: commission reversal failed (cron will reconcile):", error);
+      }
+    }
 
     // Seller notification: a replacement just got approved, so the seller now
     // has a fulfilment task. Addressed by vendorId + role "seller", matching

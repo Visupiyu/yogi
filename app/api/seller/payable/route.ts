@@ -57,8 +57,9 @@ export async function GET(request: Request) {
     // breakdown.
     const breakdown = await loadVendorPayableBreakdown(db, requester.uid);
 
-    // `payable` may be negative (a post-payout return recovery); the wallet
-    // shows max(0, payable) as the withdrawable figure, same as every caller.
+    // `payable` is never negative (lib/vendorPayable): held amounts are
+    // itemised by reason, and a post-payout refund shortfall is reported as
+    // recoveryOutstanding — offset against future earnings, never a debit.
     // `breakdown` itemises it (gross, discount share, commission ₹0, delivery,
     // returns, paid/reserved) for the payout report, dashboard and analytics.
     return Response.json({

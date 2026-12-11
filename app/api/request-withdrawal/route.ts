@@ -5,6 +5,7 @@ import { Timestamp } from "firebase-admin/firestore";
 import {
   computeVendorPayable,
   evaluateWithdrawalRequest,
+  PAYABLE_LEGACY_RETURN_STATUSES,
 } from "@/lib/vendorPayable";
 import { mintSequential } from "@/lib/humanIds";
 
@@ -148,7 +149,7 @@ export async function POST(request: Request) {
           tx.get(db.collection("vendor_payouts").where("vendorId", "==", requester.uid)),
           tx.get(db.collection("withdrawals").where("vendorId", "==", requester.uid)),
           tx.get(db.collection("itemRequests").where("vendorId", "==", requester.uid)),
-          tx.get(db.collection("returns").where("status", "==", "Refunded")),
+          tx.get(db.collection("returns").where("status", "in", PAYABLE_LEGACY_RETURN_STATUSES)),
           tx.get(db.collection("sellerOrders").where("vendorId", "==", requester.uid)),
         ]);
 

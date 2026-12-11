@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { doc, getDoc, setDoc, serverTimestamp } from "firebase/firestore";
-import { db, auth } from "@/lib/firebase";
+import { doc, getDoc, setDoc, serverTimestamp, deleteField } from "firebase/firestore";
+import { db } from "@/lib/firebase";
 import { toast } from "sonner";
 import {
   FREE_SHIPPING_THRESHOLD as DEFAULT_FREE_SHIPPING_THRESHOLD,
@@ -10,6 +10,7 @@ import {
 } from "@/lib/shipping";
 import { DEFAULT_DELIVERY_COST } from "@/lib/deliveryRules";
 import { logAdminAction } from "@/lib/auditLog";
+import { isValidUpiVpa } from "@/lib/upiVpa";
 
 export default function AdminSettingsPage() {
   const [loading, setLoading] = useState(true);
@@ -78,6 +79,10 @@ export default function AdminSettingsPage() {
       toast.error("Enter a UPI VPA before enabling Pay on Delivery collection.");
       return;
     }
+    if (upiEnabled && !isValidUpiVpa(upiVpa.trim())) {
+      toast.error("Enter a valid UPI VPA (for example name@bank).");
+      return;
+    }
 
 
     setSaving(true);
@@ -89,10 +94,14 @@ export default function AdminSettingsPage() {
           standardShippingCharge,
           deliveryCost,
           upiEnabled,
-          upiVpa: upiVpa.trim(),
+          // Public document: the VPA is published only while UPI collection
+          // is ON; switching it OFF removes it (lib/upiVpa, firestore.rules).
+          upiVpa: upiEnabled ? upiVpa.trim() : deleteField(),
           upiPayeeName: upiPayeeName.trim() || "YOMICO",
           updatedAt: serverTimestamp(),
-          updatedBy: auth.currentUser?.email || "",
+          // settings/global is publicly readable: the saving admin is recorded
+          // in the audit log below, never on the document (an e-mail address).
+          updatedBy: deleteField(),
         },
         { merge: true }
       );
@@ -194,11 +203,14 @@ export default function AdminSettingsPage() {
             <div className="pt-4 border-t">
               <h2 className="text-lg font-semibold mb-1">Commission</h2>
               <p className="text-sm text-gray-500">
-                YOMICO charges sellers <strong>0% commission</strong>. This is a
-                fixed business rule, not a setting: every order is stamped
-                0% / ₹0 and no commission is ever deducted from seller payouts.
-                The only seller-side charge is the delivery cost above, on
-                free-delivery orders.
+                Commission is a fixed policy, not a setting: <strong>0%</strong> on
+                orders placed up to 31 March 2027 (India time) and <strong>5%</strong>
+                on orders placed from 1 April 2027, on the seller&apos;s net product
+                value (after seller-funded discounts, excluding delivery). Each order
+                keeps the rate stamped when it was placed, and commission is only
+                charged once the sale succeeds (delivered and its return window
+                closed); a later return is credited back by a separate reversal.
+                GST on commission and TCS are not included.
               </p>
             </div>
 

@@ -1,5 +1,6 @@
 import { doc, getDoc } from "firebase/firestore";
 import { db } from "@/lib/firebase";
+import { activeUpiVpa } from "@/lib/upiVpa";
 
 // Canonical stored paymentMethod value for Pay on Delivery orders — the
 // customer pays this exact amount to YOMICO's own UPI account directly;
@@ -24,7 +25,8 @@ export async function getUpiSettings(): Promise<UpiSettings> {
 
     return {
       upiEnabled: data?.upiEnabled === true,
-      upiVpa: typeof data?.upiVpa === "string" ? data.upiVpa : "",
+      // Only an enabled, well-formed VPA is ever surfaced (lib/upiVpa).
+      upiVpa: activeUpiVpa(data),
       upiPayeeName:
         typeof data?.upiPayeeName === "string" && data.upiPayeeName
           ? data.upiPayeeName

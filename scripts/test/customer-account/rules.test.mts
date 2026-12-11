@@ -146,9 +146,9 @@ await check("H2b another signed-in customer cannot read the review either; the a
 });
 await check("M3a web reviews can no longer be written from the browser (server route only)", () =>
   assertFails(addDoc(collection(Mdb, "productReviews"), { productId: "p1", userEmail: emailOf(M), rating: 1, review: "bad" })));
-await check("M3b Customer App review: ALLOWED for own Delivered order, DENIED for a Pending or someone else's order", async () => {
+await check("M3b Customer App review: NO direct client write any more (own Delivered order included) — app/api/mobile/reviews only, so the public review never carries the uid / order id / seller uid", async () => {
   const shape = (orderId: string) => ({ productId: "p1", productName: "P1", vendorId: SV, vendorName: "V", orderId, userId: M, rating: 4, review: "good", photos: [] });
-  await assertSucceeds(addDoc(collection(Mdb, "reviews"), shape("o_deliv")));
+  await assertFails(addDoc(collection(Mdb, "reviews"), shape("o_deliv")));
   await assertFails(addDoc(collection(Mdb, "reviews"), shape("o_pending")));
   await assertFails(addDoc(collection(Mdb, "reviews"), shape("o_alice")));
 });
@@ -176,18 +176,18 @@ await check("H4a question with a pre-filled answer — DENIED", () =>
   assertFails(addDoc(collection(Mdb, "productQuestions"), { productId: "p1", vendorId: SV, question: "Genuine?", answer: "No - buy elsewhere", status: "Pending" })));
 await check("H4b question routed to a seller who does not own the product — DENIED", () =>
   assertFails(addDoc(collection(as(SX), "productQuestions"), { productId: "p1", vendorId: SX, question: "q", answer: "", status: "Pending" })));
-await check("H4c Customer App question shape — ALLOWED; with someone else's email/uid — DENIED", async () => {
+await check("H4c Customer App question: NO direct client write any more (valid shape included) — app/api/products/[id]/questions only, so no uid / e-mail / seller uid is stored publicly", async () => {
   const shape = { productId: "p1", productName: "P1", vendorId: SV, vendorName: "V", userId: M, customerName: "Mal", customerEmail: emailOf(M), question: "Size?", answer: "", status: "Pending", createdAt: serverTimestamp() };
-  await assertSucceeds(addDoc(collection(Mdb, "productQuestions"), shape));
+  await assertFails(addDoc(collection(Mdb, "productQuestions"), shape));
   await assertFails(addDoc(collection(Mdb, "productQuestions"), { ...shape, customerEmail: emailOf(A) }));
   await assertFails(addDoc(collection(Mdb, "productQuestions"), { ...shape, userId: A }));
 });
-await check("H4d sellers can no longer answer by writing the document (server route only); admin still can", async () => {
+await check("H4d nobody answers by writing the document — not the seller and not an admin browser (server routes only)", async () => {
   await env.withSecurityRulesDisabled(async (ctx) => {
     await setDoc(doc(ctx.firestore(), "productQuestions", "q1"), { productId: "p1", vendorId: SV, question: "q", answer: "", status: "Pending" });
   });
   await assertFails(updateDoc(doc(as(SV), "productQuestions", "q1"), { answer: "a", status: "Answered" }));
-  await assertSucceeds(updateDoc(doc(admin(), "productQuestions", "q1"), { answer: "a", status: "Answered" }));
+  await assertFails(updateDoc(doc(admin(), "productQuestions", "q1"), { answer: "a", status: "Answered" }));
 });
 
 // ================= M1 orders =================
@@ -250,9 +250,12 @@ await check("M7b the seller can no longer read waiting customers' requests (emai
 });
 
 // ================= tickets / wishlist / returns isolation =================
-await check("D4  tickets: Customer App shape ALLOWED; a ticket naming another uid — DENIED", async () => {
+// One secure ticket system: the Customer App, like the website, now creates
+// tickets only through app/api/support/tickets; a direct client create —
+// even in the customer's own name — is refused.
+await check("D4  tickets: a direct client create is DENIED (Customer App shape and a ticket naming another uid)", async () => {
   const t = { userId: M, customerName: "Mal", userEmail: emailOf(M), subject: "Help", category: "Order", message: "msg", status: "Open", adminReply: "", createdAt: serverTimestamp() };
-  await assertSucceeds(addDoc(collection(Mdb, "tickets"), t));
+  await assertFails(addDoc(collection(Mdb, "tickets"), t));
   await assertFails(addDoc(collection(Mdb, "tickets"), { ...t, userId: A }));
 });
 await check("ISO wishlist: B cannot read A's item or create one in A's name", async () => {

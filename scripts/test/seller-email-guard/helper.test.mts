@@ -167,7 +167,9 @@ const SHARED = ["app/api/cancel-order/route.ts", "app/api/item-request/transitio
 const methodsOf = (src: string) => [...src.matchAll(/^export async function (GET|POST|PUT|PATCH|DELETE)\b/gm)].map((m) => m[1]);
 {
   const methods = sellerRoutes.reduce((n, p) => n + methodsOf(read(p)).length, 0);
-  check("S1 the approved app/api/seller set is 22 route files / 26 handlers (18 single-method files + 4 with GET and POST; the audit's \"27\" was a miscount)", sellerRoutes.length === 22 && methods === 26, `${sellerRoutes.length} files, ${methods} handlers`);
+  // Integration: + app/api/seller/questions (PR #20, GET) and
+  // app/api/seller/set-products-availability (Combo, GET) -> 24 files / 28 handlers.
+  check("S1 the approved app/api/seller set is 24 route files / 28 handlers (22 / 26 on main, the audit's \"27\" was a miscount; + PR #20 seller questions list and Combo set-products-availability)", sellerRoutes.length === 24 && methods === 28, `${sellerRoutes.length} files, ${methods} handlers`);
 
   // Every verifyRequestUser() call in a guarded file is followed — right after
   // its 401 check and before any rate limit / lookup — by the guard.
@@ -189,7 +191,7 @@ const methodsOf = (src: string) => [...src.matchAll(/^export async function (GET
       if (!/verifyRequestUser\(request\)|await (sellerGate|sellerOrError|authorize)\(request/.test(body)) problems.push(`${p} ${m}: no guarded auth`);
     }
   }
-  check("S2 all 26 seller handlers + request-withdrawal + 3 seller AI routes: the guard runs right after the 401 check, before rate limits / lookups",
+  check("S2 all 28 seller handlers + request-withdrawal + 3 seller AI routes: the guard runs right after the 401 check, before rate limits / lookups",
     problems.length === 0, problems.join("; "));
 }
 {

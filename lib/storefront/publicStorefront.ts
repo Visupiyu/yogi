@@ -21,6 +21,7 @@
 // client view and the tests share it.
 import { findNodeById } from "@/lib/catalog/categoryUtils";
 import { isProductVisible } from "@/lib/products/visibility";
+import { comboBadgeLabel } from "@/lib/storefront/setPresentation";
 
 /** Server-minted seller number, e.g. SELLER00001 (lib/humanIds). */
 export const SELLER_NUMBER_PATTERN = /^SELLER\d{5,}$/;
@@ -40,6 +41,8 @@ export type StorefrontProduct = {
   rating: number;
   reviewCount: number;
   createdAtMs: number;
+  /** Combo badge text (stored listingType "set"); absent for a single product. */
+  setLabel?: string;
 };
 
 export type PublicStorefront = {
@@ -152,6 +155,7 @@ export function toStorefrontProduct(id: string, data: Record<string, unknown>): 
     rating: rating >= 0 && rating <= 5 ? rating : 0,
     reviewCount: Math.max(0, Math.floor(num(data.reviewCount))),
     createdAtMs: millis(data.createdAt),
+    ...(comboBadgeLabel(data) ? { setLabel: comboBadgeLabel(data) } : {}),
   };
 }
 

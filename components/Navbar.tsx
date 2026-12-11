@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useState, useEffect, useRef } from "react";
 import { ShoppingCart, Heart, User, Search } from "lucide-react";
 import { getVisibleCatalog } from "@/lib/storefront/catalogScan";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 import { rankProducts } from "@/lib/storefront/searchRelevance";
 import { useRouter } from "next/navigation";
 import { motion } from "framer-motion";
@@ -12,10 +13,14 @@ import Image from "next/image";
 import { getCartCount } from "@/lib/cart";
 import AccountMenu from "@/components/AccountMenu";
 import ProductImage from "@/components/ProductImage";
+import { comboBadgeLabel } from "@/lib/storefront/setPresentation";
+import ComboBadge from "@/components/products/ComboBadge";
 
 type ProductSuggestion = {
   id: string;
   name: string;
+  /** Combo badge text ("" for a single product); display only. */
+  setLabel?: string;
   image?: string;
   price?: number;
 };
@@ -153,7 +158,7 @@ useEffect(() => {
         // One shared, cached, paged read of the visible catalog (never a
         // per-keystroke read of the whole collection, and no hidden cap).
         // Already limited to customer-visible products.
-        const { products } = await getVisibleCatalog();
+        const { products } = await getVisibleCatalog({ setPurchasable: await fetchSetPurchasable() });
         const items: ProductSuggestion[] = [];
         // Same word-based matching and relevance order as the search page
         // (lib/storefront/searchRelevance.ts), so the top suggestions are the
@@ -166,6 +171,7 @@ useEffect(() => {
           items.push({
             id,
             name: shortTitle || fullTitle,
+            setLabel: comboBadgeLabel(data),
             image:
               data.thumbnail ||
               (Array.isArray(data.images) ? data.images[0] : "") ||
@@ -346,6 +352,7 @@ useEffect(() => {
           <p className="font-semibold line-clamp-1">
             {item.name}
           </p>
+          <ComboBadge product={item} />
 
           <p className="text-green-600 font-bold">
             ₹{Number(item.price || 0).toLocaleString("en-IN")}

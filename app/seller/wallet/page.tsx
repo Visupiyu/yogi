@@ -12,6 +12,13 @@ export default function SellerWalletPage() {
   const router = useRouter();
 
   const [walletBalance, setWalletBalance] = useState(0);
+  // Payout eligibility from the same server breakdown (lib/vendorPayable):
+  // held amounts by reason, the next payout date, and any refund adjustment
+  // being offset against future earnings. Never a negative balance.
+  const [payoutInfo, setPayoutInfo] = useState<{
+    heldPayoutWindow: number; heldForIssues: number; heldDeliveryReview: number;
+    nextPayoutDate: string; recoveryOutstanding: number; negativeEarningsCarried: number; commissionSettled: number; commissionReversed: number; tcs: number; reconciliationOrders: number;
+  } | null>(null);
 
   const [pendingAmount, setPendingAmount] = useState(0);
 
@@ -81,6 +88,19 @@ async(vendorUid: string, vendorEmailArg: string)=>{
         const data = await res.json();
         if (res.ok && typeof data?.available === "number") {
           available = data.available;
+          const b = data.breakdown || {};
+          setPayoutInfo({
+            heldPayoutWindow: Number(b.heldPayoutWindow) || 0,
+            heldForIssues: Number(b.heldForIssues) || 0,
+            heldDeliveryReview: Number(b.heldDeliveryReview) || 0,
+            nextPayoutDate: typeof b.nextPayoutDate === "string" ? b.nextPayoutDate : "",
+            recoveryOutstanding: Number(b.recoveryOutstanding) || 0,
+            negativeEarningsCarried: Number(b.negativeEarningsCarried) || 0,
+            commissionSettled: Number(b.commissionSettledGross) || 0,
+            commissionReversed: Number(b.commissionReversed) || 0,
+            tcs: Number(b.tcs) || 0,
+            reconciliationOrders: Number(b.commissionReconciliationPendingOrders) || 0,
+          });
         }
       }
     } catch (balanceError) {
@@ -392,6 +412,27 @@ async()=>{
       ₹
       {walletBalance.toLocaleString()}
     </h2>
+    {payoutInfo && (
+      <div className="mt-3 space-y-1 text-sm text-gray-600">
+        {payoutInfo.nextPayoutDate && <p>Eligible for the next payout date: {payoutInfo.nextPayoutDate} (payouts on the 10th, 20th and 30th; February: the last day)</p>}
+        {payoutInfo.heldPayoutWindow > 0 && <p>Held during the return period after delivery: ₹{payoutInfo.heldPayoutWindow.toLocaleString("en-IN")}</p>}
+        {payoutInfo.heldForIssues > 0 && <p>Held for an open refund, replacement, complaint or review: ₹{payoutInfo.heldForIssues.toLocaleString("en-IN")}</p>}
+        {payoutInfo.heldDeliveryReview > 0 && <p>Held while YOMICO confirms a delivery time: ₹{payoutInfo.heldDeliveryReview.toLocaleString("en-IN")}</p>}
+        <p>Commission settled: ₹{payoutInfo.commissionSettled.toLocaleString("en-IN")}{payoutInfo.commissionReversed > 0 ? ` · reversed for refunds: ₹${payoutInfo.commissionReversed.toLocaleString("en-IN")}` : ""} (commission includes 18% GST paid by YOMICO; nothing is added on top)</p>
+        {payoutInfo.tcs > 0 && <p>GST TCS deducted (0.5% of your pre-GST sales): ₹{payoutInfo.tcs.toLocaleString("en-IN")}</p>}
+        {payoutInfo.reconciliationOrders > 0 && <p className="text-amber-700">{payoutInfo.reconciliationOrders} order(s) have a refund under YOMICO review.</p>}
+        {payoutInfo.negativeEarningsCarried > 0 && (
+          <p className="text-amber-700">
+            ₹{payoutInfo.negativeEarningsCarried.toLocaleString("en-IN")} of charges on refunded orders (such as your delivery share) is more than those orders earned; it will be offset against your future earnings. Nothing is debited from your account.
+          </p>
+        )}
+        {payoutInfo.recoveryOutstanding > 0 && (
+          <p className="text-amber-700">
+            Refund adjustment of ₹{payoutInfo.recoveryOutstanding.toLocaleString("en-IN")} after an earlier payout will be offset against your future earnings. Nothing is debited from your account.
+          </p>
+        )}
+      </div>
+    )}
 
   </div>
   <div className="

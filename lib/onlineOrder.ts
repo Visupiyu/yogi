@@ -1,9 +1,11 @@
 import { getAdminDb } from "@/lib/firebaseAdmin";
-import { YOMICO_COMMISSION_AMOUNT, YOMICO_COMMISSION_RATE } from "@/lib/commissionPolicy";
+import { YOMICO_COMMISSION_AMOUNT, YOMICO_COMMISSION_RATE, commissionOrderStamp } from "@/lib/commissionPolicy";
+import { sellerChargesStamp } from "@/lib/sellerCharges";
 import { emitOrderPlacedNotifications } from "@/lib/orderNotifications";
 import { mintNumbers } from "@/lib/humanIds";
 import { applyPointsMovements, pointsLedgerId } from "@/lib/points/pointsLedger";
 import { FieldValue, Timestamp, type Transaction } from "firebase-admin/firestore";
+import { ORDER_COMBO_ITEMS_PRIVATE_COLLECTION, orderComboItemsForOrder } from "@/lib/products/comboTax";
 import type { OrderPricing } from "@/lib/orderPricing";
 import { pointsHoldRef } from "@/lib/rewards/pointsHold";
 import { REWARD_FUNDED_BY_YOMICO } from "@/lib/rewards/redemption";
@@ -58,12 +60,26 @@ export type PaymentIntent = {
   customerName: string;
   phone: string;
   address: string;
+  /**
+   * The server-resolved saved address (lib/orders/deliveryAddress), frozen
+   * when the payment started; the order is built from THIS copy. Absent on
+   * intents created without an addressId.
+   */
+  deliveryAddress?: unknown;
   couponCode: string | null;
   redeemPoints: boolean;
   /** Legacy intents only. No longer written: see lib/deliveryEstimate.ts. */
   deliveryDate?: string;
   expectedAmountPaise: number;
+  /** Stage 5A, admin-only order-time Combo items (lib/products/comboTax.ts); read tolerantly. */
+  comboItemsPrivate?: unknown;
 };
+
+/** A payment intent's address snapshot, as the create-order route wrote it. */
+function isSavedAddressSnapshot(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === "object" && (v as { source?: unknown }).source === "saved-address" &&
+    typeof (v as { addressId?: unknown }).addressId === "string";
+}
 
 export type FinalizeResult =
   | { kind: "created"; orderId: string; finalTotal: number }
@@ -255,6 +271,13 @@ export async function finalizeOnlineOrder(params: {
   const orderId = onlineOrderIdFor(razorpayPaymentId);
   const orderRef = db.collection("orders").doc(orderId);
   const pricing = intent.pricing;
+  // Stage 5A: the intent's order-time Combo items, kept only where they still
+  // match the order's own lines (pure; written with the order below).
+  const comboItemLines = orderComboItemsForOrder(
+    intent.comboItemsPrivate,
+    Array.isArray(pricing.items) ? pricing.items : [],
+    (line) => (line as { id?: unknown } | null)?.id
+  );
 
   // Fast path outside the transaction — a repeat callback never re-reads the
   // product catalogue. The authoritative check is repeated inside.
@@ -502,12 +525,19 @@ export async function finalizeOnlineOrder(params: {
       }
     }
 
+    // ONE trusted server instant for this order: its createdAt AND the instant
+    // its commission rate is decided from (lib/commissionPolicy) — the moment
+    // the server accepts the order after Razorpay confirmed the payment CAPTURED.
+    const acceptedAt = Timestamp.now();
     tx.set(orderRef, {
       orderNumber,
       paymentNumber,
       customerName: intent.customerName,
       phone: intent.phone,
       address: intent.address,
+      // The intent's immutable address snapshot — never re-read from the
+      // customer's (editable) address book at finalisation.
+      ...(isSavedAddressSnapshot(intent.deliveryAddress) ? { deliveryAddress: intent.deliveryAddress } : {}),
       userEmail: intent.email,
       userId: intent.uid,
       vendorIds: pricing.vendorIds,
@@ -533,6 +563,11 @@ export async function finalizeOnlineOrder(params: {
       sellerEarning: capturedRupees + pricing.rewardValue + pricing.couponDiscount,
       commissionRate: YOMICO_COMMISSION_RATE,
       commissionAmount: YOMICO_COMMISSION_AMOUNT,
+      // Commission terms for this order (lib/commissionPolicy): the rate is
+      // fixed now; the amount is settled only once the sale is successful.
+      ...commissionOrderStamp(acceptedAt.toDate(), "online-payment-captured"),
+      // Seller charges policy (fixed ₹49 courier legs, 0.5% GST TCS), stamped once.
+      ...sellerChargesStamp(),
       couponCode: intent.couponCode || "",
       discount: pricing.couponDiscount,
       // The rupee discount applied to this order's PRICE, not the points
@@ -553,7 +588,7 @@ export async function finalizeOnlineOrder(params: {
       ...(pricing.rewardValue > 0 ? { rewardFundedBy: REWARD_FUNDED_BY_YOMICO } : {}),
       // The coupon is YOMICO's cost too (H3, lib/coupons/couponRules.ts).
       ...couponFundingStamp(pricing.couponDiscount),
-      createdAt: Timestamp.now(),
+      createdAt: acceptedAt,
 
       // Opts this order into deferred reward crediting, exactly as
       // app/api/place-order does. Paid is not earned: the points are granted
@@ -585,6 +620,16 @@ export async function finalizeOnlineOrder(params: {
         code: intent.couponCode,
         orderId,
         createdAt: Timestamp.now(),
+      });
+    }
+
+    // Stage 5A: what each Combo line contained when it was priced, with its
+    // opaque item ids — admin-only, created atomically with the order.
+    if (comboItemLines.length > 0) {
+      tx.set(db.collection(ORDER_COMBO_ITEMS_PRIVATE_COLLECTION).doc(orderId), {
+        orderId,
+        capturedAt: Timestamp.now(),
+        lines: comboItemLines,
       });
     }
 

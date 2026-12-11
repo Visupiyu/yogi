@@ -142,8 +142,10 @@ await check("X7  signed-out cannot bump views", () =>
 
 // ---------- delete ----------
 await check("D1  seller CANNOT hard-delete own product (archive instead)", () => assertFails(deleteDoc(owner("p_pending"))));
-await check("D2  admin client delete still ALLOWED (admin access unchanged)", () =>
-  assertSucceeds(deleteDoc(doc(as("adminUid", ADMIN_EMAIL), "products", "p_pending"))));
+// Stage 6A closure (P2): changed deliberately — an admin now deletes only
+// through the sales-aware server route (app/api/admin/products/[id]/manage).
+await check("D2  admin client delete now DENIED (Stage 6A closure: server /manage route only)", () =>
+  assertFails(deleteDoc(doc(as("adminUid", ADMIN_EMAIL), "products", "p_pending"))));
 await check("D3  admin client may still update counters/moderation (admin access unchanged)", () =>
   assertSucceeds(updateDoc(doc(as("adminUid", ADMIN_EMAIL), "products", "p_live"), { rating: 4.5, featured: true })));
 await check("D4  seller client create still DENIED (unchanged)", () =>

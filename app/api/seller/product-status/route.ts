@@ -3,7 +3,8 @@ import { sellerEmailNotVerified } from "@/lib/sellerEmailVerification";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { isWithinRateLimit } from "@/lib/rateLimit";
 import { FieldValue, Timestamp } from "firebase-admin/firestore";
-import { canSellerList, sellerListingBlockReason } from "@/lib/sellerTax";
+import { canSellerList, sellerListingBlockReason, type ListingProfileLike } from "@/lib/sellerTax";
+import { readSellerApproval } from "@/lib/sellerApproval";
 import {
   isApprovedForSale,
   productModerationStatus,
@@ -38,6 +39,19 @@ const RATE_LIMIT_MAX = 60;
 const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
 const ACTIONS = new Set(["archive", "unarchive", "resubmit"]);
 
+// One vendors record's GST listing profile, in the shape canSellerList reads.
+function listingProfileOf(record: unknown): ListingProfileLike {
+  const v = (record ?? {}) as {
+    taxProfile?: { gstStatus?: unknown; gstin?: unknown };
+    taxVerificationStatus?: unknown;
+  };
+  return {
+    gstStatus: v.taxProfile?.gstStatus,
+    gstin: v.taxProfile?.gstin,
+    taxVerificationStatus: v.taxVerificationStatus,
+  };
+}
+
 function bad(error: string, status = 400) {
   return Response.json({ error }, { status });
 }
@@ -71,36 +85,47 @@ export async function POST(request: Request) {
     const db = getAdminDb();
     const uid = requester.uid;
 
-    const vendorSnap = await db.collection("vendors").where("uid", "==", uid).limit(1).get();
-    if (vendorSnap.empty) return bad("No seller account found for this login.", 403);
-    const vendor = vendorSnap.docs[0].data() as {
-      status?: string;
-      businessName?: string;
-      taxProfile?: { gstStatus?: string; gstin?: string };
-      taxVerificationStatus?: string;
-    };
-    // Taking a product OFF sale is always allowed to its owner; putting one
-    // back on sale or back into review needs an approved seller account.
-    if (action !== "archive" && vendor.status !== "Approved") {
-      return bad("Your seller account is not approved for listing products.", 403);
-    }
-    if (action === "resubmit") {
-      const profile = {
-        gstStatus: vendor.taxProfile?.gstStatus,
-        gstin: vendor.taxProfile?.gstin,
-        taxVerificationStatus: vendor.taxVerificationStatus,
-      };
-      if (!canSellerList(profile)) {
-        return bad(sellerListingBlockReason(profile) || "Your GST profile does not allow listing yet.", 403);
-      }
-    }
-
     const ref = db.collection("products").doc(productId);
     type Outcome =
       | { kind: "error"; status: number; error: string }
       | { kind: "ok"; status: string };
 
     const outcome = await db.runTransaction<Outcome>(async (tx) => {
+      // The canonical seller check (lib/sellerApproval readSellerApproval — the
+      // order paths' rule), read inside this transaction: EVERY vendors record
+      // for this uid, the legacy vendors/{uid} document and the vendors_public
+      // mirror. Never whichever record happens to sort first.
+      const seller = await readSellerApproval(db, uid, tx);
+      if (seller.reason === "missing-uid" || seller.reason === "no-record") {
+        return { kind: "error", status: 403, error: "No seller account found for this login." };
+      }
+      // Taking a product OFF sale is always allowed to its owner, whatever the
+      // account status; it still needs an unambiguous seller (too many records
+      // to judge fails closed). Putting one back on sale or back into review
+      // needs an approved seller account — every record and the mirror.
+      if (seller.reason === "too-many-records") {
+        return { kind: "error", status: 403, error: "Your seller account is not approved for listing products." };
+      }
+      if (action !== "archive" && !seller.approved) {
+        return { kind: "error", status: 403, error: "Your seller account is not approved for listing products." };
+      }
+      if (action === "resubmit") {
+        // Every record must be GST-eligible to list, so a duplicate record can
+        // never lend its verified GST profile to another.
+        for (const record of seller.records) {
+          const profile = listingProfileOf(record);
+          if (!canSellerList(profile)) {
+            return {
+              kind: "error",
+              status: 403,
+              error: sellerListingBlockReason(profile) || "Your GST profile does not allow listing yet.",
+            };
+          }
+        }
+      }
+      const vendor = seller.records[0] as { businessName?: unknown };
+      const businessName = typeof vendor?.businessName === "string" ? vendor.businessName : "";
+
       const snap = await tx.get(ref);
       if (!snap.exists) return { kind: "error", status: 404, error: "Product not found." };
       const product = snap.data() as Record<string, unknown>;
@@ -159,7 +184,7 @@ export async function POST(request: Request) {
       if (action === "resubmit") {
         tx.set(db.collection("notifications").doc(), {
           title: "Product resubmitted for review",
-          message: `${vendor.businessName || "A seller"} resubmitted "${title}" for review.`,
+          message: `${businessName || "A seller"} resubmitted "${title}" for review.`,
           role: "admin",
           type: "vendor",
           read: false,

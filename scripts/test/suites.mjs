@@ -63,6 +63,13 @@ export const suites = [
   { name: "points-ledger-rules", file: "scripts/test/points-ledger/rules.test.mts", ...fs("firestore") },
   { name: "points-ledger", file: "scripts/test/points-ledger/run.mts", ...fs("firestore"), harness: true },
   { name: "pricing", file: "scripts/test/pricing/run.mts", ...fs("firestore"), harness: true },
+  // GST-0: one shared GST rate definition (lib/tax/gstRates.ts), no behaviour change.
+  { name: "gst-rates-helper", file: "scripts/test/gst-rates/helper.test.mts", emulators: "" },
+  { name: "seller-charges-helper", file: "scripts/test/seller-charges/helper.test.mts", emulators: "" },
+  // PR #24: seller GST evidence, validated delivery state, GST TCS heads.
+  { name: "tcs-classification-helper", file: "scripts/test/tcs-classification/helper.test.mts", emulators: "" },
+  { name: "invoice-seller-helper", file: "scripts/test/invoice-seller/helper.test.mts", emulators: "" },
+  { name: "tcs-register-helper", file: "scripts/test/tcs-register/helper.test.mts", emulators: "" },
   { name: "product-approval-rules", file: "scripts/test/product-approval/rules.test.mts", ...fs("firestore") },
   { name: "product-approval", file: "scripts/test/product-approval/run.mts", ...fs("firestore"), harness: true },
   { name: "reconciliation", file: "scripts/test/reconciliation/run.mts", ...fs("firestore") },
@@ -84,6 +91,7 @@ export const suites = [
   { name: "bulk-upload", file: "scripts/test/bulk-upload/route.mts", ...fs("firestore"), harness: true },
   { name: "bulk-edit-rules", file: "scripts/test/bulk-edit/run.test.mts", emulators: "" },
   { name: "bulk-edit", file: "scripts/test/bulk-edit/route.mts", ...fs("firestore"), harness: true },
+  { name: "integration-bulk", file: "scripts/test/integration-bulk/route.mts", ...fs("firestore"), harness: true },
   { name: "low-stock-rules", file: "scripts/test/low-stock/run.test.mts", emulators: "" },
   { name: "low-stock", file: "scripts/test/low-stock/route.mts", ...fs("firestore"), harness: true },
   { name: "low-stock-alerts-rules", file: "scripts/test/low-stock-alerts/run.test.mts", emulators: "" },
@@ -94,6 +102,54 @@ export const suites = [
   { name: "ai-client", file: "scripts/test/ai-client/run.test.mts", emulators: "" },
   { name: "ai-listing-rules", file: "scripts/test/ai-listing/run.test.mts", emulators: "" },
   { name: "ai-listing", file: "scripts/test/ai-listing/route.mts", ...fs("firestore"), harness: true },
+  { name: "set-products-rules", file: "scripts/test/set-products/rules.test.mts", ...fs("firestore") },
+  { name: "set-products", file: "scripts/test/set-products/run.mts", ...fs("firestore"), harness: true },
+  { name: "set-order-snapshots-helper", file: "scripts/test/set-order-snapshots/helper.test.mts", emulators: "" },
+  { name: "set-order-snapshots", file: "scripts/test/set-order-snapshots/run.mts", ...fs("firestore"), harness: true },
+  { name: "set-purchase-gate", file: "scripts/test/set-purchase-gate/run.mts", ...fs("firestore"), harness: true },
+  { name: "set-products-ui-helper", file: "scripts/test/set-products-ui/helper.test.mts", emulators: "" },
+  { name: "set-products-p3", file: "scripts/test/set-products-p3/run.mts", ...fs("firestore"), harness: true },
+  { name: "set-storefront-helper", file: "scripts/test/set-storefront/helper.test.mts", emulators: "" },
+  { name: "set-storefront", file: "scripts/test/set-storefront/run.mts", ...fs("firestore"), harness: true },
+  { name: "set-storefront-display-helper", file: "scripts/test/set-storefront-display/helper.test.mts", emulators: "" },
+  { name: "set-storefront-display", file: "scripts/test/set-storefront-display/run.mts", ...fs("firestore") },
+  { name: "set-cart-helper", file: "scripts/test/set-cart/helper.test.mts", emulators: "" },
+  { name: "set-orders-stage4", file: "scripts/test/set-orders-stage4/run.mts", ...fs("firestore"), harness: true },
+  // Stage 5A: Combo item GST metadata (informational only).
+  { name: "set-tax-5a-helper", file: "scripts/test/set-tax-5a/helper.test.mts", emulators: "" },
+  { name: "set-tax-5a-rules", file: "scripts/test/set-tax-5a/rules.test.mts", ...fs("firestore") },
+  { name: "set-tax-5a", file: "scripts/test/set-tax-5a/run.mts", ...fs("firestore"), harness: true },
+  // Combo private tax record integrity for seller edits (absent / valid / malformed).
+  { name: "combo-tax-integrity-helper", file: "scripts/test/combo-tax-integrity/helper.test.mts", emulators: "" },
+  { name: "combo-tax-integrity", file: "scripts/test/combo-tax-integrity/route.mts", ...fs("firestore"), harness: true },
+  // PR #23 F1: an unavailable seller read omits the Combo's tax fields; the save keeps the stored declaration.
+  { name: "combo-tax-integrity-omission", file: "scripts/test/combo-tax-integrity/omission.mts", ...fs("firestore"), harness: true },
+  // Combo-level HSN: the shared 4 / 6 / 8 digit rule through create, edit, admin approval and confirm-order.
+  { name: "combo-tax-integrity-hsn", file: "scripts/test/combo-tax-integrity/hsn.mts", ...fs("firestore"), harness: true },
+  // Combo invoice tax integrity at confirm-order (strict resolution, refusal before any write).
+  { name: "combo-invoice-tax-helper", file: "scripts/test/combo-invoice-tax/helper.test.mts", emulators: "" },
+  { name: "combo-invoice-tax", file: "scripts/test/combo-invoice-tax/confirm.mts", ...fs("firestore"), harness: true },
+  // PR #23 R2: a deleted Combo (stored line listingType "set", product missing) is refused, never 0%.
+  { name: "combo-invoice-tax-deleted", file: "scripts/test/combo-invoice-tax/deleted.mts", ...fs("firestore"), harness: true },
+  // R1: mobile Combo lines (line id = cart document) are invoiced at the Combo's resolved rate, agreeing with orderTaxPrivate.
+  { name: "combo-invoice-tax-mobile", file: "scripts/test/combo-invoice-tax/mobile.mts", ...fs("firestore"), harness: true },
+  // R3: orders refused at confirmation for a Combo reason — read-only diagnosis, tracked hold, existing cancel / refund.
+  { name: "combo-confirmation-hold", file: "scripts/test/combo-confirmation-hold/run.mts", ...fs("firestore"), harness: true },
+  // E2E matrix F: a Combo's seller money (seller order, payable, return basis) equals a same-priced single product's.
+  { name: "combo-earnings", file: "scripts/test/combo-earnings/run.mts", ...fs("firestore"), harness: true },
+  // Commission policy: 0% introductory / 5% after a configured end, charged once on successful sales only.
+  { name: "commission-policy-helper", file: "scripts/test/commission-policy/helper.test.mts", emulators: "", harness: true },
+  { name: "commission-policy", file: "scripts/test/commission-policy/run.mts", ...fs("firestore"), harness: true },
+  { name: "commission-policy-rules", file: "scripts/test/commission-policy/rules.test.mts", ...fs("firestore") },
+  { name: "payout-eligibility-helper", file: "scripts/test/payout-eligibility/helper.test.mts", emulators: "", harness: true },
+  { name: "payout-commission", file: "scripts/test/payout-commission/run.mts", ...fs("firestore"), harness: true },
+  { name: "order-tax-snapshot", file: "scripts/test/order-tax-snapshot/run.mts", ...fs("firestore"), harness: true },
+  { name: "tcs-register", file: "scripts/test/tcs-register/run.mts", ...fs("firestore"), harness: true },
+  // Stage 6A: moderation safeguards (approval / unblock requirements, P2, admin-browser lock).
+  { name: "stage6a-moderation-helper", file: "scripts/test/stage6a-moderation/helper.test.mts", emulators: "" },
+  { name: "stage6a-moderation-rules", file: "scripts/test/stage6a-moderation/rules.test.mts", ...fs("firestore") },
+  { name: "integration-rules", file: "scripts/test/integration-rules/rules.test.mts", ...fs("firestore") },
+  { name: "stage6a-moderation", file: "scripts/test/stage6a-moderation/run.mts", ...fs("firestore"), harness: true },
   { name: "product-mrp-rules", file: "scripts/test/product-mrp/rules.test.mts", ...fs("firestore") },
   { name: "product-mrp", file: "scripts/test/product-mrp/run.mts", ...fs("firestore"), harness: true },
   { name: "seller-settlement-rules", file: "scripts/test/seller-settlement/rules.test.mts", ...fs("firestore") },
@@ -111,6 +167,11 @@ export const suites = [
   { name: "ops-suppress-profile", file: "scripts/test/ops-suppress-profile/run.mts", ...fs("firestore") },
   // H1 cleanup: remove seller personal fields from existing public profiles.
   { name: "ops-public-profile-cleanup", file: "scripts/test/ops-public-profile-cleanup/run.mts", ...fs("firestore") },
+  // Public-data privacy: private fields out of the five publicly readable collections.
+  { name: "ops-public-collection-cleanup", file: "scripts/test/ops-public-collection-cleanup/run.mts", ...fs("firestore") },
+  { name: "public-data-privacy-rules", file: "scripts/test/public-data-privacy/rules.test.mts", ...fs("firestore") },
+  { name: "seller-questions", file: "scripts/test/seller-questions/run.mts", ...fs("firestore"), harness: true },
+  { name: "mobile-reviews", file: "scripts/test/mobile-reviews/run.mts", ...fs("firestore,storage"), harness: true },
   { name: "moderation-notice", file: "scripts/test/moderation-notice/run.mts", ...fs("firestore") },
 ];
 
@@ -135,6 +196,11 @@ export const excluded = [
     name: "ops/clean-public-profile-personal-fields",
     file: "scripts/ops/clean-public-profile-personal-fields.ts",
     reason: "Operator tool, not a test: removes fullName / email / businessPhone from existing vendors_public profiles (emulator-only in this build; production disabled). Never run in CI; tested by ops-public-profile-cleanup.",
+  },
+  {
+    name: "ops/clean-public-collection-private-fields",
+    file: "scripts/ops/clean-public-collection-private-fields.ts",
+    reason: "Operator tool, not a test: removes private fields from productQuestions / reviews / settings / vendors_public / products (dry run by default; emulator-only in this build; production disabled). Never run in CI; tested by ops-public-collection-cleanup.",
   },
 ];
 

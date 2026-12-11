@@ -112,7 +112,8 @@ const SERVER_PRODUCT_FIELDS = [
   "approvalStatus", "approved", "active", "featured", "rejectionReason", "moderatedAt", "moderatedBy",
   "testData",
 ] as const;
-const ALLOWED_PRODUCT_FIELDS = new Set<string>([...SELLER_PRODUCT_FIELDS, ...SERVER_PRODUCT_FIELDS]);
+// costPrice is private (lib/publicData/publicFieldPolicy.ts): never written to a public product.
+const ALLOWED_PRODUCT_FIELDS = new Set<string>([...SELLER_PRODUCT_FIELDS, ...SERVER_PRODUCT_FIELDS].filter((f) => f !== "costPrice"));
 
 /**
  * Seller fields that would carry personal, financial or consent data. The

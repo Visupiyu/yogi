@@ -56,6 +56,9 @@ export default function SellerInvoicePage() {
             id: view.orderId,
             orderNumber: view.orderNumber,
             invoiceNumber: view.invoiceNumber,
+            // This seller's approved GSTIN, frozen at confirmation (never the
+            // current profile); null -> the invoice shows "-".
+            vendorGST: view.sellerGstin,
             status: view.orderStatus,
             createdAt: timestampLike(view.createdAt),
             paymentMethod: view.payment.method,

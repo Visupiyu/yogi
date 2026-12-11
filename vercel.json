@@ -3,6 +3,10 @@
     {
       "path": "/api/cron/credit-reward-points",
       "schedule": "30 1 * * *"
+    },
+    {
+      "path": "/api/cron/settle-commission",
+      "schedule": "0 2 * * *"
     }
   ]
 }

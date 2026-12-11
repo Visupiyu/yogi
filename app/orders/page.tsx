@@ -17,6 +17,9 @@ import { auth, db } from "@/lib/firebase";
 import { toast } from "sonner";
 import { addToCart } from "@/lib/cart";
 import { planReorderLine } from "@/lib/cartReorder";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
+import OrderLineSetContents from "@/components/orders/OrderLineSetContents";
+import { setPresentationOf, setQuantityText } from "@/lib/storefront/setPresentation";
 import LoadErrorState from "@/components/LoadErrorState";
 import { ORDER_STEPS, getStep } from "@/lib/orderTracking";
 import { customerStatusLabel } from "@/lib/orderTracking";
@@ -199,7 +202,10 @@ export default function OrdersPage() {
         const label = item?.name || "An item";
         try {
           const snap = item?.id ? await getDoc(doc(db, "products", item.id)) : null;
-          const plan = planReorderLine(item, snap && snap.exists() ? snap.data() : null);
+          // Sets only when the server reports the purchase gate ON (fails closed).
+          const plan = planReorderLine(item, snap && snap.exists() ? snap.data() : null, {
+            setPurchasable: await fetchSetPurchasable(),
+          });
           if (!plan.ok) {
             skipped.push(
               plan.reason === "needs-options"
@@ -863,6 +869,9 @@ export default function OrdersPage() {
 
             </h3>
 
+            {/* Set / combo: the contents recorded on this order line (P2 snapshot). */}
+            <OrderLineSetContents line={item} />
+
            <div className="mt-3 space-y-2 text-gray-600">
 
   <p>
@@ -885,7 +894,7 @@ export default function OrdersPage() {
                 {" "}
                 <span className="font-semibold">
 
-                  {item.qty}
+                  {setPresentationOf(item).isSet ? setQuantityText(setPresentationOf(item), Number(item.qty)) : item.qty}
 
                 </span>
 

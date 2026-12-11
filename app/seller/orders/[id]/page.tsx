@@ -89,6 +89,8 @@ function toPageOrder(view: SellerOrderDetail, vendorUid: string) {
     id: view.orderId,
     orderNumber: view.orderNumber,
     invoiceNumber: view.invoiceNumber,
+    // Frozen approved GSTIN for this seller's invoice (lib/invoiceSeller).
+    vendorGST: view.sellerGstin,
     createdAt: timestampLike(view.createdAt),
     status: view.orderStatus,
     isSoleSeller: view.isSoleSeller,

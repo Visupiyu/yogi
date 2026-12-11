@@ -15,9 +15,14 @@
 // behind in a field it did not touch without being told about it.
 
 import { MAX_RETURN_DAYS, MIN_RETURN_DAYS, isValidReturnDays } from "@/lib/returnEligibility";
+import { GST_RATE_OPTIONS, gstRateListText, isSupportedGstRate } from "@/lib/tax/gstRates";
 
-/** The GST slabs the seller form offers (app/seller/components/ProductForm). */
-export const GST_SLABS: readonly number[] = [0, 5, 12, 18, 28];
+/**
+ * The GST rates the seller form offers (app/seller/components/ProductForm).
+ * Kept as an export for existing importers; the list itself is defined once,
+ * in lib/tax/gstRates.ts.
+ */
+export const GST_SLABS: readonly number[] = GST_RATE_OPTIONS;
 
 /**
  * YOMICO's minimum selling price for a listed product, in rupees. A LISTING
@@ -111,15 +116,15 @@ export function validateSellerProductMoney(
   }
 
   // gstRate — the product's GST slab, required at listing.
-  if (!isFiniteNumber(product.gstRate) || !GST_SLABS.includes(product.gstRate)) {
-    errors.push(`GST rate must be one of ${GST_SLABS.join(", ")}.`);
+  if (!isSupportedGstRate(product.gstRate)) {
+    errors.push(`GST rate must be one of ${gstRateListText()}.`);
   }
 
   // gstPercent — the field the mobile checkout reads. Optional, but when
   // present it must use the same slabs.
   if (has(product, "gstPercent")) {
-    if (!isFiniteNumber(product.gstPercent) || !GST_SLABS.includes(product.gstPercent)) {
-      errors.push(`GST percent must be one of ${GST_SLABS.join(", ")}.`);
+    if (!isSupportedGstRate(product.gstPercent)) {
+      errors.push(`GST percent must be one of ${gstRateListText()}.`);
     }
   }
 

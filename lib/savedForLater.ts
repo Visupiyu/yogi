@@ -11,6 +11,7 @@
 import { readJsonArray } from "@/lib/safeStorage";
 import { getCartItems, isSameLine, type CartItem } from "@/lib/cart";
 import { checkLine, fetchProducts, ISSUE_LABEL, type LineIssue } from "@/lib/cartReconcile";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 
 const SAVED_KEY = "savedItems";
 
@@ -49,7 +50,8 @@ export async function moveSavedToCart(item: CartItem): Promise<MoveResult> {
   let check;
   try {
     const products = await fetchProducts([item.id]);
-    check = checkLine(item, products.get(item.id) ?? null);
+    // Sets only when the server reports the purchase gate ON (fails closed).
+    check = checkLine(item, products.get(item.id) ?? null, { setPurchasable: await fetchSetPurchasable() });
   } catch {
     return {
       ok: false,

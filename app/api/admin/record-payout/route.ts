@@ -1,3 +1,4 @@
+import { isScheduledPayoutDay, nextScheduledPayoutDate, payoutNow } from "@/lib/payoutEligibility";
 import { verifyRequestUser } from "@/lib/serverAuth";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { isWithinRateLimit } from "@/lib/rateLimit";
@@ -5,6 +6,7 @@ import { Timestamp } from "firebase-admin/firestore";
 import {
   computeVendorPayableBreakdown,
   evaluateWithdrawalRequest,
+  PAYABLE_LEGACY_RETURN_STATUSES,
 } from "@/lib/vendorPayable";
 import { mintSequential } from "@/lib/humanIds";
 
@@ -118,6 +120,21 @@ export async function POST(request: Request) {
     }
     const amount = shape.amount;
 
+    // YOMICO pays sellers only on its payout dates — the 10th, 20th and 30th
+    // (IST; February: its last day) — lib/payoutEligibility. Checked before
+    // anything is read or written, so an off-schedule request changes nothing.
+    const payoutAt = payoutNow();
+    if (!isScheduledPayoutDay(payoutAt)) {
+      return Response.json(
+        {
+          error: `Seller payouts are made only on YOMICO payout dates (10th, 20th and 30th; February: the last day). Next payout date: ${nextScheduledPayoutDate(payoutAt)}.`,
+          code: "NOT_A_PAYOUT_DATE",
+          nextPayoutDate: nextScheduledPayoutDate(payoutAt),
+        },
+        { status: 409 }
+      );
+    }
+
     const db = getAdminDb();
     const payoutRef = db.collection("vendor_payouts").doc(payoutIdFor(vendorUid, idempotencyKey));
 
@@ -160,7 +177,7 @@ export async function POST(request: Request) {
           tx.get(db.collection("vendor_payouts").where("vendorId", "==", vendorUid)),
           tx.get(db.collection("withdrawals").where("vendorId", "==", vendorUid)),
           tx.get(db.collection("itemRequests").where("vendorId", "==", vendorUid)),
-          tx.get(db.collection("returns").where("status", "==", "Refunded")),
+          tx.get(db.collection("returns").where("status", "in", PAYABLE_LEGACY_RETURN_STATUSES)),
           tx.get(db.collection("sellerOrders").where("vendorId", "==", vendorUid)),
         ]);
 
@@ -178,6 +195,7 @@ export async function POST(request: Request) {
         itemRequests: itemReqSnap.docs.map((d) => d.data()),
         legacyReturns,
         sellerOrders: sellerOrderSnap.docs.map((d) => d.data()),
+        now: payoutAt,
       });
 
       // A zero or negative payable refuses every amount.

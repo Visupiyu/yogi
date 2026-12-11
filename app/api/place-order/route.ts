@@ -3,9 +3,17 @@ import { verifyRequestUser } from "@/lib/serverAuth";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { emitOrderPlacedNotifications } from "@/lib/orderNotifications";
 import { computeOrderPricing, type PricedItemInput } from "@/lib/orderPricing";
-import { YOMICO_COMMISSION_AMOUNT, YOMICO_COMMISSION_RATE } from "@/lib/commissionPolicy";
+import { YOMICO_COMMISSION_AMOUNT, YOMICO_COMMISSION_RATE, commissionOrderStamp } from "@/lib/commissionPolicy";
+import { sellerChargesStamp } from "@/lib/sellerCharges";
+import { ADDRESS_ID_PATTERN, resolveDeliveryAddress, type DeliveryAddressSnapshot } from "@/lib/orders/deliveryAddress";
 import { PAY_ON_DELIVERY_UPI } from "@/lib/upiPayment";
 import { isProductVisible } from "@/lib/products/visibility";
+import { comboPurchaseItemsOf, setSnapshotForOrderLine, setSnapshotKey } from "@/lib/products/setContents";
+import {
+  ORDER_COMBO_ITEMS_PRIVATE_COLLECTION,
+  orderComboItemsLineOf,
+  type OrderComboItemsLine,
+} from "@/lib/products/comboTax";
 import {
   SELLER_NOT_APPROVED_MESSAGE,
   findUnapprovedSellers,
@@ -165,16 +173,36 @@ export async function POST(request: Request) {
       variantId: typeof i?.variantId === "string" ? i.variantId : undefined,
     }));
 
-    const customerName = typeof body.customerName === "string" ? body.customerName.trim() : "";
-    const phone = typeof body.phone === "string" ? body.phone.trim() : "";
-    const address = typeof body.address === "string" ? body.address.trim() : "";
-
-    if (!customerName || !address) {
-      return Response.json({ error: "Fill all checkout fields" }, { status: 400 });
+    // Delivery address. The checkout sends the id of the customer's SAVED
+    // address; the server resolves it below (after the idempotent fast path,
+    // so a retry is never refused over a later address edit) from the
+    // customer's own address book, and derives the name, phone, address and
+    // GST delivery state from it — any of those fields in the request are
+    // then ignored (lib/orders/deliveryAddress).
+    //
+    // A request WITHOUT an addressId (a checkout page loaded before this
+    // change) keeps the previous behaviour — the typed fields, exactly as
+    // validated before — but records no validated delivery state, so the
+    // order's GST TCS classification goes to review instead of being guessed.
+    const addressIdInput = body.addressId;
+    if (addressIdInput !== undefined && addressIdInput !== null &&
+        (typeof addressIdInput !== "string" || !ADDRESS_ID_PATTERN.test(addressIdInput))) {
+      return Response.json({ error: "Please choose a delivery address." }, { status: 400 });
     }
+    const addressId: string | null = typeof addressIdInput === "string" ? addressIdInput : null;
 
-    if (!/^\d{10}$/.test(phone)) {
-      return Response.json({ error: "Enter valid 10 digit phone number" }, { status: 400 });
+    let customerName = typeof body.customerName === "string" ? body.customerName.trim() : "";
+    let phone = typeof body.phone === "string" ? body.phone.trim() : "";
+    let address = typeof body.address === "string" ? body.address.trim() : "";
+
+    if (!addressId) {
+      if (!customerName || !address) {
+        return Response.json({ error: "Fill all checkout fields" }, { status: 400 });
+      }
+
+      if (!/^\d{10}$/.test(phone)) {
+        return Response.json({ error: "Enter valid 10 digit phone number" }, { status: 400 });
+      }
     }
 
     const rawCode = typeof body.couponCode === "string" ? body.couponCode.trim() : "";
@@ -207,6 +235,19 @@ export async function POST(request: Request) {
       );
     }
 
+    // The saved address, owned by THIS customer, validated on the server.
+    let deliveryAddress: DeliveryAddressSnapshot | null = null;
+    if (addressId) {
+      const resolved = await resolveDeliveryAddress(db, requester, addressId);
+      if (!resolved.ok) {
+        return Response.json({ error: resolved.error }, { status: resolved.status });
+      }
+      deliveryAddress = resolved.address;
+      customerName = deliveryAddress.fullName;
+      phone = deliveryAddress.phone;
+      address = deliveryAddress.formatted;
+    }
+
     // Reward points: the request carries only a boolean. Eligibility, the
     // spendable balance and the rupee value applied are all decided by
     // computeOrderPricing from the verified uid's own users/{uid} document —
@@ -227,6 +268,12 @@ export async function POST(request: Request) {
     }
 
     const pricing = priced.pricing;
+
+    // The set snapshot each product's lines were priced with ("" = single
+    // product). Every line of one product carries the same snapshot.
+    const pricedSetKeyByProduct = new Map<string, string>(
+      pricing.items.map((line) => [line.id, setSnapshotKey(line)])
+    );
 
     const normalizedCode = couponCode;
     const couponRef = normalizedCode
@@ -337,6 +384,25 @@ export async function POST(request: Request) {
           };
         }
 
+        // Set contents (lib/products/setContents.ts): the order lines were
+        // priced from a read made BEFORE this transaction. The snapshot this
+        // transactional read yields must be the SAME one those lines carry —
+        // a set whose contents changed in between (or became invalid) is
+        // refused, never ordered with contents the product no longer has.
+        // Compares the set fields only; single products yield "" on both
+        // sides and are unaffected.
+        const txSetSnapshot = setSnapshotForOrderLine(product);
+        if (
+          !txSetSnapshot.ok ||
+          setSnapshotKey(txSetSnapshot.fields) !== (pricedSetKeyByProduct.get(id) ?? "")
+        ) {
+          return {
+            kind: "error",
+            status: 409,
+            error: `${label} has changed since you started checking out. Please review your cart and try again.`,
+          };
+        }
+
         // Strategy 1 invariant, enforced again on the authoritative snapshot:
         // a product whose stock lives on its variants may only be ordered
         // through the variant path. computeOrderPricing already refused this
@@ -431,6 +497,17 @@ export async function POST(request: Request) {
         }
       }
 
+      // Stage 5A: what each Combo line contains, WITH its opaque item ids,
+      // from the same transactional product read whose contents were just
+      // proven equal to the line's (setSnapshotKey above). Kept off the public
+      // order line; written below, in this transaction, to the admin-only
+      // orderComboItemsPrivate/{orderId} for confirm-order. Pure — no read or
+      // write here. Single-product orders produce nothing.
+      const purchasedByProduct = new Map(productIds.map((pid, i) => [pid, comboPurchaseItemsOf(productSnaps[i].data())]));
+      const comboItemLines = pricing.items
+        .map((line, i) => orderComboItemsLineOf(i, line.id, purchasedByProduct.get(line.id), line))
+        .filter((l): l is OrderComboItemsLine => l !== null);
+
       // Human-readable numbers, minted after all reads/validation above and
       // BEFORE the first write below. mintNumbers reads its counters (tx.get)
       // and then writes them, so it must run before any product/order write or
@@ -469,12 +546,19 @@ export async function POST(request: Request) {
       // monetary value replaced by its server-computed equivalent. Seller
       // orders, analytics, invoices, wallet, payouts and computeVendorShare()
       // all read this exact shape.
+      // ONE trusted server instant for this order: its createdAt AND the instant
+      // its commission rate is decided from (lib/commissionPolicy) — the moment
+      // the server accepts the COD order.
+      const acceptedAt = Timestamp.now();
       tx.set(orderRef, {
         orderNumber,
         paymentNumber,
         customerName,
         phone,
         address,
+        // Immutable, server-validated delivery address (absent on a legacy
+        // request that sent no addressId).
+        ...(deliveryAddress ? { deliveryAddress } : {}),
         userEmail: requester.email,
         userId: requester.uid,
         vendorIds: pricing.vendorIds,
@@ -496,6 +580,11 @@ export async function POST(request: Request) {
         // Permanently 0% / ₹0 (lib/commissionPolicy.ts), server-stamped.
         commissionRate: YOMICO_COMMISSION_RATE,
         commissionAmount: YOMICO_COMMISSION_AMOUNT,
+        // Commission terms for this order (lib/commissionPolicy): the rate is
+        // fixed now; the amount is settled only once the sale is successful.
+        ...commissionOrderStamp(acceptedAt.toDate(), "cod-order-accepted"),
+        // Seller charges policy (fixed ₹49 courier legs, 0.5% GST TCS), stamped once.
+        ...sellerChargesStamp(),
         couponCode: normalizedCode || "",
         discount: pricing.couponDiscount,
         rewardValue: pricing.rewardValue,
@@ -503,7 +592,7 @@ export async function POST(request: Request) {
         ...(pricing.rewardValue > 0 ? { rewardFundedBy: REWARD_FUNDED_BY_YOMICO } : {}),
         // The coupon is YOMICO's cost too (H3, lib/coupons/couponRules.ts).
         ...couponFundingStamp(pricing.couponDiscount),
-        createdAt: Timestamp.now(),
+        createdAt: acceptedAt,
         paymentAmount: pricing.finalTotal,
 
         // Opts this order into deferred reward crediting. Points are NOT
@@ -513,6 +602,14 @@ export async function POST(request: Request) {
         // credited at creation — see lib/rewardCredit.ts.
         rewardPointsStatus: "pending",
       });
+
+      if (comboItemLines.length > 0) {
+        tx.set(db.collection(ORDER_COMBO_ITEMS_PRIVATE_COLLECTION).doc(orderId), {
+          orderId,
+          capturedAt: Timestamp.now(),
+          lines: comboItemLines,
+        });
+      }
 
       if (couponRef && normalizedCode) {
         tx.set(couponRef, {

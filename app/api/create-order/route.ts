@@ -2,8 +2,10 @@ import Razorpay from "razorpay";
 import { assertRazorpayTestKeyInPreview } from "@/lib/razorpayEnv";
 import { verifyRequestUser } from "@/lib/serverAuth";
 import { getAdminDb } from "@/lib/firebaseAdmin";
+import { ADDRESS_ID_PATTERN, resolveDeliveryAddress, type DeliveryAddressSnapshot } from "@/lib/orders/deliveryAddress";
 // The one trusted pricing computation, shared with every other server path
 // that needs to know what an order really costs. Not duplicated here.
+import { INTENT_COMBO_ITEMS_FIELD } from "@/lib/products/comboTax";
 import {
   computeOrderPricing,
   type PricedItemInput,
@@ -129,10 +131,33 @@ if (userSnap.exists && userSnap.data()?.status === "Blocked") {
     // from the request — but they are stored SERVER-SIDE now rather than
     // being carried back through the browser at finalisation time. Everything
     // monetary comes from `priced.pricing`, which the browser never touched.
-    const customerName =
+    let customerName =
       typeof body.customerName === "string" ? body.customerName.trim() : "";
-    const phone = typeof body.phone === "string" ? body.phone.trim() : "";
-    const address = typeof body.address === "string" ? body.address.trim() : "";
+    let phone = typeof body.phone === "string" ? body.phone.trim() : "";
+    let address = typeof body.address === "string" ? body.address.trim() : "";
+
+    // The checkout sends the id of the customer's SAVED address: resolved
+    // here from the customer's own address book (lib/orders/deliveryAddress)
+    // BEFORE any points hold or Razorpay order exists, and its immutable
+    // snapshot is stored on the payment intent — finalisation builds the
+    // order from that copy, never from the (editable) address document.
+    // Without an addressId (a checkout loaded before this change) the typed
+    // fields are used exactly as before, with no validated delivery state.
+    const addressIdInput = body.addressId;
+    let deliveryAddress: DeliveryAddressSnapshot | null = null;
+    if (addressIdInput !== undefined && addressIdInput !== null) {
+      if (typeof addressIdInput !== "string" || !ADDRESS_ID_PATTERN.test(addressIdInput)) {
+        return Response.json({ error: "Please choose a delivery address." }, { status: 400 });
+      }
+      const resolved = await resolveDeliveryAddress(getAdminDb(), requester, addressIdInput);
+      if (!resolved.ok) {
+        return Response.json({ error: resolved.error }, { status: resolved.status });
+      }
+      deliveryAddress = resolved.address;
+      customerName = deliveryAddress.fullName;
+      phone = deliveryAddress.phone;
+      address = deliveryAddress.formatted;
+    }
 
     if (!customerName || !address) {
       return Response.json({ error: "Fill all checkout fields" }, { status: 400 });
@@ -232,9 +257,16 @@ if (userSnap.exists && userSnap.data()?.status === "Blocked") {
           uid: requester.uid,
           email: requester.email,
           pricing: priced.pricing,
+          // Stage 5A: each Combo line's items with their opaque item ids, from
+          // the same product read as pricing (computeOrderPricing). Kept OFF
+          // pricing.items so it never reaches the order; this collection is
+          // server-only. Copied to orderComboItemsPrivate when the order is
+          // created (lib/onlineOrder.ts). Absent for a single-product cart.
+          ...(priced.comboItems.length > 0 ? { [INTENT_COMBO_ITEMS_FIELD]: priced.comboItems } : {}),
           customerName,
           phone,
           address,
+          ...(deliveryAddress ? { deliveryAddress } : {}),
           couponCode,
           redeemPoints: pointsToHold > 0,
           expectedAmountPaise: finalAmount * 100,

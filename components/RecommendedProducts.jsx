@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import Link from "next/link";
 import { useQueries } from "@tanstack/react-query";
@@ -15,8 +15,10 @@ import { db } from "@/lib/firebase";
 import { findNodeByName, isTopLevelCategory } from "@/lib/catalog";
 import { toLegacyProduct } from "@/lib/products/legacyDisplay";
 import { isProductVisible } from "@/lib/products/visibility";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
 import { getHiddenCategoryIds, isProductInHiddenCategory } from "@/lib/catalog/categoryVisibility";
 import ProductImage from "@/components/ProductImage";
+import ComboBadge from "@/components/products/ComboBadge";
 
 const collections = [
   {
@@ -60,9 +62,11 @@ async function getCategoryProducts(category) {
   );
 
   const snapshot = await getDocs(q);
+  // Sets only when the server reports the purchase gate ON (fails closed).
+  const setPurchasable = await fetchSetPurchasable();
 
   return snapshot.docs
-    .filter((doc) => isProductVisible(doc.data()) && !isProductInHiddenCategory(doc.data(), hiddenCategoryIds))
+.filter((doc) => isProductVisible(doc.data(), { setPurchasable }) && !isProductInHiddenCategory(doc.data(), hiddenCategoryIds))
     .slice(0, 4)
     .map((doc) => toLegacyProduct(doc.id, doc.data()));
 
@@ -178,7 +182,7 @@ export default function RecommendedProducts() {
     <section className="max-w-7xl mx-auto px-2 py-4">
 
   <h2 className="text-2xl md:text-3xl font-bold mb-3">
-    ❤️ Recommended For You
+    â¤ï¸ Recommended For You
   </h2>
 
   <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
@@ -240,6 +244,7 @@ export default function RecommendedProducts() {
                   >
                     {product.name}
                   </p>
+                  <ComboBadge product={product} />
 
                 </div>
 
@@ -259,7 +264,7 @@ export default function RecommendedProducts() {
             hover:text-orange-500
             "
           >
-            See More →
+            See More â†’
           </Link>
 
         </div>

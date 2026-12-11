@@ -46,6 +46,11 @@ const PROJECT_ID = "demo-yomico-test";
   });
 }
 process.env.GCLOUD_PROJECT = PROJECT_ID;
+// Pin payout eligibility to a deterministic emulator-only instant (same guarded clock used by vendor-payout).
+process.env.YOMICO_TEST_NOW = "2026-12-10T12:00:00+05:30";
+// Trusted delivery evidence for the seeded order: 30 days before the pinned clock,
+// beyond the product payout hold, so this test measures money invariance, not a delivery-review hold.
+const DELIVERED_AT = new Date("2026-11-10T10:00:00+05:30");
 process.env.RAZORPAY_KEY_ID = "rzp_test_LOCALHARNESS";
 process.env.RAZORPAY_KEY_SECRET = "test_secret_local_harness";
 
@@ -186,7 +191,7 @@ async function seed() {
   await db.collection("orders").doc("biz_o1").set({
     userId: CUSTOMER, vendorIds: [A], items: [{ id: "p1", vendorId: A, price: 700, qty: 1 }],
     total: 700, finalTotal: 700, deliveryCost: 49, freeDeliveryApplied: true,
-    status: "Delivered", paymentStatus: "Paid", paymentMethod: "ONLINE",
+    status: "Delivered", paymentStatus: "Paid", paymentMethod: "ONLINE", deliveredAt: DELIVERED_AT,
   });
   await db.collection("sellerOrders").doc(`biz_o1_${A}`).set({
     orderId: "biz_o1", vendorId: A, vendorSubtotal: 700, vendorCommission: 0, vendorEarning: 700, sellerDeliveryCharge: 49,

@@ -1,4 +1,3 @@
-import { YOMICO_COMMISSION_RATE } from "@/lib/commissionPolicy";
 import { COUPON_FUNDED_BY_YOMICO } from "@/lib/coupons/couponRules";
 
 type OrderItem = {
@@ -136,11 +135,15 @@ export function computeVendorShare(
     vendorRawSubtotal - vendorDiscountShare
   );
 
-  // YOMICO charges sellers NO commission (lib/commissionPolicy.ts). Whatever
-  // an order's stored commissionRate says — missing, legacy, invalid, or a
-  // rate an admin setting once stamped — the seller's commission is ₹0. The
-  // old 10% fallback for orders without a commissionRate is gone.
-  const vendorCommission = Math.round(vendorNetSubtotal * YOMICO_COMMISSION_RATE);
+  // Commission is NEVER derived here. It is charged only once a sale is
+  // successful (delivered, paid, return window closed, not returned) and then
+  // recorded ONCE in the immutable commission ledger (lib/commissionSettlement,
+  // mirrored on the seller's sellerOrders record), which the payout maths
+  // (lib/vendorPayable) subtracts. Deriving it here from a current rate would
+  // re-price every historical order whenever the policy changed, and would
+  // deduct it before the sale qualified. Whatever an order's stored legacy
+  // commissionRate says, this read-time figure is ₹0.
+  const vendorCommission = 0;
   let vendorEarning = vendorNetSubtotal - vendorCommission;
 
   // A FULL refund (refundAmount == the order's actual grand total) means

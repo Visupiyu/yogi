@@ -4,8 +4,6 @@ import { useEffect, useState } from "react";
 import {
   collection,
   getDocs,
-  deleteDoc,
-  doc,
   query,
   where,
   limit,
@@ -20,7 +18,7 @@ import {
 } from "recharts";
 import { db, auth } from "@/lib/firebase";
 import { normalizeOrderForEarnings } from "@/lib/vendorEarnings";
-import { computeEarningsBreakdownByVendor } from "@/lib/vendorPayable";
+import { computeEarningsBreakdownByVendor, PAYABLE_LEGACY_RETURN_STATUSES } from "@/lib/vendorPayable";
 import { onAuthStateChanged, signOut } from "firebase/auth";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
@@ -180,7 +178,7 @@ export default function AdminPage() {
       await Promise.all([
         getDocs(collection(db, "sellerOrders")),
         getDocs(collection(db, "itemRequests")),
-        getDocs(query(collection(db, "returns"), where("status", "==", "Refunded"))),
+        getDocs(query(collection(db, "returns"), where("status", "in", PAYABLE_LEGACY_RETURN_STATUSES))),
       ]);
     const byVendor = computeEarningsBreakdownByVendor({
       orders: orderItems as any[],
@@ -238,9 +236,28 @@ export default function AdminPage() {
     return () => unsub();
   }, []);
 
+  // Deletion goes through the server (POST /api/admin/products/[id]/manage,
+  // the same route app/admin/products uses): it verifies the admin and refuses
+  // a product with sales history ("block it instead"). The browser can no
+  // longer delete a product document (firestore.rules) — Stage 6A closure.
   const deleteProduct = async (id: string) => {
     try {
-      await deleteDoc(doc(db, "products", id));
+      const user = auth.currentUser;
+      if (!user) {
+        alert("Please sign in again.");
+        return;
+      }
+      const token = await user.getIdToken();
+      const response = await fetch(`/api/admin/products/${encodeURIComponent(id)}/manage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action: "delete" }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        alert(typeof result?.error === "string" && result.error ? result.error : "Couldn't delete the product. Please try again.");
+        return;
+      }
       loadProducts(vendors);
     } catch (error) {
       console.error(error);

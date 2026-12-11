@@ -48,6 +48,12 @@ const PROJECT_ID = "demo-yomico-test";
 process.env.GCLOUD_PROJECT = PROJECT_ID;
 process.env.RAZORPAY_KEY_ID = "rzp_test_LOCALHARNESS";
 process.env.RAZORPAY_KEY_SECRET = "test_secret_local_harness";
+// CLOCK (test only; honoured solely on the emulator / demo-* project / not Vercel):
+// a scheduled payout day (10th IST), so the payout-date gate admits these payouts.
+process.env.YOMICO_TEST_NOW = "2026-12-10T12:00:00+05:30";
+// FIXTURE: the trusted delivery time the delivery engine records — 30 days before
+// the pinned clock, past every product's payout hold (lib/payoutEligibility).
+const DELIVERED_AT = new Date("2026-11-10T10:00:00+05:30");
 
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: any, init?: any) => {
@@ -147,7 +153,7 @@ async function seed() {
   await db.collection("orders").doc("pay_o1").set({
     userId: CUSTOMER, vendorIds: [A], items: [{ id: "p1", vendorId: A, price: 300, qty: 1 }],
     total: 300, shippingCharge: 49, finalTotal: 349, deliveryCost: 49, freeDeliveryApplied: false,
-    commissionRate: 0.1, commission: 30, status: "Delivered", paymentStatus: "Paid", paymentMethod: "ONLINE",
+    commissionRate: 0.1, commission: 30, status: "Delivered", paymentStatus: "Paid", paymentMethod: "ONLINE", deliveredAt: DELIVERED_AT,
   });
   await db.collection("sellerOrders").doc(`pay_o1_${A}`).set({
     orderId: "pay_o1", vendorId: A, vendorSubtotal: 300, vendorCommission: 0, vendorEarning: 300, sellerDeliveryCharge: 0,
@@ -156,7 +162,7 @@ async function seed() {
     userId: CUSTOMER, vendorIds: [A, B],
     items: [{ id: "p2", vendorId: A, price: 300, qty: 1 }, { id: "p3", vendorId: B, price: 250, qty: 1 }],
     total: 550, shippingCharge: 0, finalTotal: 550, deliveryCost: 49, freeDeliveryApplied: true,
-    status: "Delivered", paymentStatus: "Paid", paymentMethod: "ONLINE",
+    status: "Delivered", paymentStatus: "Paid", paymentMethod: "ONLINE", deliveredAt: DELIVERED_AT,
   });
   await db.collection("sellerOrders").doc(`pay_o2_${A}`).set({
     orderId: "pay_o2", vendorId: A, vendorSubtotal: 300, vendorCommission: 0, vendorEarning: 300, sellerDeliveryCharge: 27,
@@ -304,10 +310,12 @@ try {
   });
   const negative = await payable(A);
   const negPay1 = await pay({ vendorUid: A, amount: 1, idempotencyKey: key() });
-  record("11 a return after full payout leaves A at payable −300 (available 0): even ₹1 -> 409 payable 0; no new payout",
-    negative.payable === -300 && negative.available === 0 && negPay1.status === 409 && negPay1.body.payable === 0 &&
+  // POLICY (PR #23): payable is NEVER negative. The ₹300 shortfall after the full payout is
+  // recoveryOutstanding — an internal amount offset against future earnings, never debited.
+  record("11 a return after full payout: payable stays ₹0 (never −300), available 0, the ₹300 shortfall is recoveryOutstanding; even ₹1 -> 409 payable 0; no new payout",
+    negative.payable === 0 && negative.breakdown?.recoveryOutstanding === 300 && negative.available === 0 && negPay1.status === 409 && negPay1.body.payable === 0 &&
     (await payoutDocs(A)).length === 2,
-    `payable=${negative.payable} status=${negPay1.status}`);
+    `payable=${negative.payable} recovery=${negative.breakdown?.recoveryOutstanding} status=${negPay1.status}`);
 
   // ============ 12. Withdrawals still work alongside payouts ============
   const wKey = key();

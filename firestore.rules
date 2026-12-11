@@ -118,12 +118,11 @@ rules_version = '2';
 //
 // Collection: reviews               Doc ID: auto-id
 //   The MOBILE app's own product-review collection — separate from
-//   productReviews above, keyed by {productId, orderId, userId(=uid),
-//   customerName, customerEmail, rating(1-5), review, photos(array),
-//   createdAt}. Unlike productReviews, create requires the caller to
-//   actually own the referenced order (ownsReviewOrder()), so a review
-//   can't be filed against an order that isn't the caller's. Read:
-//   public. No client update/delete — no such UI exists in the app.
+//   productReviews above: {productId, productName, vendorName,
+//   customerName, rating(1-5), review, photos(array), createdAt}, no
+//   reviewer identifiers. Created ONLY by app/api/mobile/reviews (order
+//   ownership, Delivered status and the reviewsPrivate duplicate guard are
+//   checked there); no client create/update. Read: public. Delete: admin.
 //
 // Collection: recentlyViewed        Doc ID: auto-id
 //   {userId(=uid), productId, name, price, mrp, image, vendorId,
@@ -197,11 +196,20 @@ service cloud.firestore {
     // Owner first, so the owner's requests never pay for the role lookup.
     // A granted admin needs an ACTIVE adminRoles/{uid} record, which only the
     // Admin SDK can write (see the adminRoles block below).
+    //
+    // Integration fix: the token claims are read with get(..., default). A
+    // token with no email / email_verified claim (phone sign-in, custom
+    // tokens) made the direct reads an evaluation ERROR rather than false; an
+    // error does not short-circuit `&&`, so every product write by such a user
+    // also evaluated the whole admin branch (its diff() terms cost work per
+    // field) and large documents were denied on the rules evaluation budget —
+    // the "eight or more unchanged() terms" anomaly. Same meaning: a missing
+    // claim is not an admin.
     function isAdmin() {
       return isSignedIn()
-        && request.auth.token.email_verified == true
+        && request.auth.token.get('email_verified', false) == true
         && (
-          request.auth.token.email == 'adminyogimart@gmail.com'
+          request.auth.token.get('email', '') == 'adminyogimart@gmail.com'
           || (
             exists(/databases/$(database)/documents/adminRoles/$(request.auth.uid))
             && get(/databases/$(database)/documents/adminRoles/$(request.auth.uid)).data.get('active', false) == true
@@ -245,11 +253,9 @@ service cloud.firestore {
     }
 
     function unchanged(field) {
-      // A field being deleted entirely (present before, absent after) must
-      // count as a change, not "unchanged" — otherwise an update can strip a
-      // protected field via FieldValue.delete() to bypass this check.
-      return (field in resource.data) == (field in request.resource.data)
-        && (!(field in resource.data) || request.resource.data[field] == resource.data[field]);
+      return !request.resource.data.diff(resource.data)
+        .affectedKeys()
+        .hasAny([field]);
     }
 
     function isValidString(field, maxLen) {
@@ -301,10 +307,78 @@ service cloud.firestore {
       // browser can invent one. Update/read below are unchanged.
       allow create: if false;
 
-      allow update: if isAdmin()
+      // An admin BROWSER may update any product field EXCEPT a Set / Combo's
+      // listing type and contents (lib/products/setContents.ts). Those are
+      // validated and re-reviewed only by the server routes
+      // (app/api/seller/create-product, app/api/seller/update-product — Admin
+      // SDK, unaffected here), so no browser, admin included, may add, change
+      // or remove them. unchanged() treats a field absent before and after as
+      // unchanged, so a single product with no listingType is unaffected.
+      // Deletion and view increments are governed separately below.
+      //
+      // Stage 5A: a Combo's seller-declared tax information is PRIVATE
+      // (productTaxPrivate below; lib/products/comboTax.ts). No browser —
+      // admin or seller — may add, change or remove hsn, gstRate, gstPercent
+      // or comboTaxReview on a Combo, so none can ever be (re)published on its
+      // world-readable document; the seller routes (Admin SDK) keep them off
+      // it. A single product's hsn / gstRate rules are exactly as before.
+      //
+      // Stage 6A (P4) — admin-browser moderation lock, EVERY product: an
+      // admin browser can no longer approve, reject, block, unblock, archive
+      // or un-archive a product, edit its moderation record or clear its
+      // re-review markers. Those go only through app/api/admin/products/[id]/
+      // moderation (Admin SDK), which validates the transition and the
+      // approval requirements (lib/products/approvalRequirements.ts), audits
+      // and notifies. Other fields (title, featured, ...) stay admin-editable;
+      // admin direct mrp / discount writes are left exactly as before (F-14).
+      //
+      // PR #20 — private fields (lib/publicData/publicFieldPolicy.ts): the
+      // moderating admin uid lives in productModerationPrivate and the seller
+      // cost price in productPrivate (admin-only / seller+admin companions).
+      // moderatedBy is in the moderation lock below: no browser may add,
+      // change OR remove it (integration policy A — legacy copies are removed
+      // only by the server moderation route and the ops cleanup tool).
+      // costPrice may not be added or changed; removing a legacy public copy
+      // stays allowed (integration policy B).
+      //
+      // Stage 6A closure (P1): nor may an admin browser change what approval
+      // checks — the CHARGEABLE prices (sellingPrice, legacy price, variants;
+      // every product) or a Combo's category hierarchy — categoryId,
+      // subCategoryId, leafCategoryId (the Combo-only Grocery rule is judged
+      // on the whole hierarchy; Stage 6A final).
+      // Those go through app/api/admin/products/[id]/price-category, which
+      // refuses a change that would leave a product on sale below ₹499 or a
+      // Combo in Grocery. A single product's category stays admin-editable.
+      allow update: if (
+          isAdmin()
+          && unchanged('listingType')
+          && unchanged('setContents')
+          && (
+            resource.data.get('listingType', null) != 'set'
+            || (unchanged('hsn') && unchanged('gstRate') && unchanged('gstPercent') && unchanged('comboTaxReview'))
+          )
+          // One affectedKeys() test, not one unchanged() per field: the same
+          // meaning (a key changed, added or removed counts). Written as eight
+          // or more separate unchanged() terms here, the emulator denied
+          // ordinary SELLER writes on every product (observed, not explained;
+          // guarded by scripts/test/stage6a-moderation/rules.test.mts).
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'approvalStatus', 'approved', 'active', 'archived', 'archivedFromStatus',
+            'rejectionReason', 'moderatedAt', 'moderatedBy', 'reReviewFields', 'reReviewRequestedAt',
+            'sellingPrice', 'price', 'variants'
+          ])
+          && !request.resource.data.diff(resource.data).addedKeys()
+                .union(request.resource.data.diff(resource.data).changedKeys())
+                .hasAny(['costPrice'])
+          && (resource.data.get('listingType', null) != 'set' || !request.resource.data.diff(resource.data).affectedKeys().hasAny(['categoryId', 'subCategoryId', 'leafCategoryId']))
+        )
         || (
           isOwnerUid(resource.data.vendorId)
           && unchanged('vendorId')
+          // Stage 5A: a Combo's own HSN is private and changes only through
+          // app/api/seller/update-product (gstRate / gstPercent are frozen for
+          // every product below; comboTaxReview is outside the allow-list).
+          && (resource.data.get('listingType', null) != 'set' || unchanged('hsn'))
           && unchanged('approved')
           && unchanged('featured')
           && unchanged('active')
@@ -380,21 +454,57 @@ service cloud.firestore {
           // product: changing its content or media goes through
           // app/api/seller/update-product, which sends it back to review.
           // Mirrors REREVIEW_FIELDS in lib/products/sellerProductFields.ts.
+          // (setContents is listed to keep the mirror exact; a direct write of
+          // it — or of listingType — is already refused on EVERY product by
+          // the allow-list above, which includes neither.)
           && (
             resource.data.get('approvalStatus', null) in ['pending', 'rejected']
             || !request.resource.data.diff(resource.data).affectedKeys().hasAny([
               'title', 'shortTitle', 'description', 'brand', 'model',
-              'thumbnail', 'images', 'video', 'specifications'
+              'thumbnail', 'images', 'video', 'specifications', 'setContents'
             ])
           )
           && isValidProduct()
         )
         || isViewIncrement();
 
-      // Admin only. A seller takes a product off sale by ARCHIVING it
-      // (app/api/seller/product-status) — never by deleting a document that
-      // orders and statements may reference.
-      allow delete: if isAdmin();
+      // Nobody from a browser. A seller takes a product off sale by ARCHIVING
+      // it (app/api/seller/product-status); an admin deletes only through
+      // app/api/admin/products/[id]/manage (Admin SDK), which refuses a
+      // product with sales history — block it instead (Stage 6A closure, P2).
+      allow delete: if false;
+    }
+
+    // Stage 5A: a Combo's seller-declared tax information (lib/products/
+    // comboTax.ts) — the Combo's own HSN / GST rate and each item's, keyed by
+    // the item's opaque id. Written ONLY by app/api/seller/create-product and
+    // update-product (Admin SDK). Readable by the product's own seller
+    // (vendorId is copied from the product by the server, never from a
+    // client) and by admins; never by customers, delivery partners, other
+    // sellers or signed-out visitors.
+    match /productTaxPrivate/{productId} {
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.vendorId == request.auth.uid);
+      allow write: if false;
+    }
+
+    // Stage 5A: the item-level declarations of an order's Combo lines, frozen
+    // at confirmation (app/api/confirm-order, Admin SDK). Admin only: the
+    // customer, the delivery partner and the sellers read the order (or the
+    // server's seller projection), which never carries them.
+    match /orderTaxPrivate/{orderId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // Stage 5A: what each Combo line of an order contained WHEN PLACED, with
+    // the opaque item ids (orderComboItemsPrivate/{orderId}). Written only by
+    // the Admin SDK, in the transaction that creates the order; read by
+    // confirm-order to match item declarations by id. Admin only: customers,
+    // sellers and delivery partners never see item ids on an order.
+    match /orderComboItemsPrivate/{orderId} {
+      allow read: if isAdmin();
+      allow write: if false;
     }
 
     // ---------------------------------------------------------
@@ -598,7 +708,21 @@ service cloud.firestore {
     }
 
     function orderMoneyFieldsUnchanged() {
+      // commissionTerms / commissionStatus / commissionSettledAt: the rate
+      // stamped at placement and its settlement (lib/commissionPolicy,
+      // lib/commissionSettlementServer) are server-only, admins included.
       return unchanged('finalTotal')
+        && unchanged('commissionTerms')
+        && unchanged('commissionStatus')
+        && unchanged('commissionSettledAt')
+        // The seller-charges policy (fixed ₹49 courier legs, GST TCS) stamped
+        // at acceptance (lib/sellerCharges): server-only, admins included.
+        && unchanged('sellerChargesPolicy')
+        // The immutable tax snapshot frozen at confirmation (seller GST
+        // evidence, GST TCS classification) and the server-validated delivery
+        // address it was classified against: server-only, admins included.
+        && unchanged('taxSnapshot')
+        && unchanged('deliveryAddress')
         && unchanged('paymentMethod')
         && (
           unchanged('paymentStatus')
@@ -754,6 +878,20 @@ service cloud.firestore {
           && unchanged('vendorCommission')
           && unchanged('vendorEarning')
           && unchanged('sellerDeliveryCharge')
+          && unchanged('commissionSettlement')
+          && unchanged('commissionReversedTotal')
+          && unchanged('commissionReversedAt')
+          && unchanged('commissionReconciliationPending')
+          && unchanged('commissionReconciliationPendingAmount')
+          && unchanged('commissionCompensatedTotal')
+          && unchanged('payoutHolds')
+          && unchanged('payoutDeliveryConfirmations')
+          && unchanged('refundRestoredValue')
+          && unchanged('logisticsChargesTotal')
+          && unchanged('rtoForwardCharged')
+          && unchanged('tcsSettlement')
+          && unchanged('tcsReversedTotal')
+          && unchanged('tcsCompensatedTotal')
         )
         || (
           isSignedIn()
@@ -768,6 +906,20 @@ service cloud.firestore {
           && unchanged('vendorCommission')
           && unchanged('vendorEarning')
           && unchanged('sellerDeliveryCharge')
+          && unchanged('commissionSettlement')
+          && unchanged('commissionReversedTotal')
+          && unchanged('commissionReversedAt')
+          && unchanged('commissionReconciliationPending')
+          && unchanged('commissionReconciliationPendingAmount')
+          && unchanged('commissionCompensatedTotal')
+          && unchanged('payoutHolds')
+          && unchanged('payoutDeliveryConfirmations')
+          && unchanged('refundRestoredValue')
+          && unchanged('logisticsChargesTotal')
+          && unchanged('rtoForwardCharged')
+          && unchanged('tcsSettlement')
+          && unchanged('tcsReversedTotal')
+          && unchanged('tcsCompensatedTotal')
           && unchanged('confirmedAt')
           && unchanged('deliveryDeadlineAt')
           && unchanged('createdAt')
@@ -1449,11 +1601,14 @@ service cloud.firestore {
       allow read: if isAdmin()
         || ('userEmail' in resource.data && isOwnerEmail(resource.data.userEmail))
         || ('userId' in resource.data && isOwnerUid(resource.data.userId));
-      allow create: if isSignedIn()
-        && request.resource.data.userEmail == request.auth.token.email
-        && (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid)
-        && isValidString('subject', 200)
-        && isValidString('message', 2000);
+      // ONE secure ticket system for the website AND the Customer App: every
+      // ticket is created by app/api/support/tickets (Admin SDK), which
+      // verifies the caller, the order and the order line on the server and
+      // derives the seller itself — so no client can forge an order
+      // reference, a seller identity or a payout-hold outcome. Direct client
+      // creation is closed. DEPLOY ORDER: ship the Customer App build that
+      // posts to the API before deploying this rule.
+      allow create: if false;
 
       // Unchanged, and already sufficient for the "customers cannot modify
       // another customer's ticket" requirement: no customer can update or
@@ -1749,39 +1904,24 @@ service cloud.firestore {
     // ---------------------------------------------------------
 
     match /productQuestions/{questionId} {
+      // Public Q&A: anyone may read (customer names and questions stay
+      // visible; the public document carries no uid, seller uid or e-mail —
+      // lib/publicData/publicFieldPolicy.ts).
       allow read: if true;
-      // The Customer App still writes questions directly (web goes through
-      // app/api/products/[id]/questions). A new question carries no answer —
-      // the product page shows any answer as the "Seller Reply" — and its
-      // vendorId must be the product's real vendor, so nobody can route a
-      // question to themselves and "answer" it on another seller's product.
-      allow create: if isSignedIn()
-        && request.resource.data.keys().hasOnly([
-             'productId', 'productName', 'vendorId', 'vendorName', 'userId',
-             'customerName', 'customerEmail', 'question', 'answer', 'status', 'createdAt'
-           ])
-        && request.resource.data.productId is string
-        && request.resource.data.productId.size() > 0
-        && request.resource.data.vendorId
-             == get(/databases/$(database)/documents/products/$(request.resource.data.productId)).data.vendorId
-        && isValidString('question', 1000)
-        && request.resource.data.status == 'Pending'
-        && (!('answer' in request.resource.data) || request.resource.data.answer == '')
-        && (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid)
-        && (!('customerEmail' in request.resource.data)
-            || request.resource.data.customerEmail == request.auth.token.email)
-        && optionalString(request.resource.data, 'customerName', 100)
-        && optionalString(request.resource.data, 'productName', 300)
-        && optionalString(request.resource.data, 'vendorName', 200);
-      // vendorId is now written at creation (denormalized from the
-      // product), so the owning vendor can answer directly. Older docs
-      // created before this fix have no vendorId and fall through to
-      // admin-only, same as before.
-      // Seller answers go through app/api/seller/questions/[id]/answer, which
-      // checks the PRODUCT's owner (a question's own vendorId could have been
-      // chosen by whoever asked it before creation was locked down).
-      allow update: if isAdmin();
-      allow delete: if isAdmin();
+      // NO browser writes, for anyone (customers, sellers or admins). Every
+      // change goes through a server route that checks it with the Admin SDK:
+      //   ask     app/api/products/[id]/questions (web and Customer App; the
+      //           asker uid and the product's seller go to the admin-only
+      //           productQuestionsPrivate companion)
+      //   answer  app/api/seller/questions/[id]/answer (the PRODUCT's own
+      //           approved seller: Pending/Answered -> Answered)
+      //   admin   app/api/admin/questions/[id] (clear an inappropriate seller
+      //           answer: Answered -> Pending; the question itself is kept)
+      // A direct write could put identifiers back on this publicly readable
+      // document, forge a "Seller Reply", or delete a customer's question.
+      allow create: if false;
+      allow update: if false;
+      allow delete: if false;
     }
 
     match /productReviews/{reviewId} {
@@ -1801,36 +1941,11 @@ service cloud.firestore {
 
     // ---------------------------------------------------------
     // reviews  (mobile app's own product-review collection — a
-    // separate collection from productReviews above, keyed by
-    // orderId+productId+userId, written by
-    // screens/OrderDetailsScreen.tsx's submitReview() and read by
+    // separate collection from productReviews above; created only by
+    // app/api/mobile/reviews, which the Customer App's
+    // screens/OrderDetailsScreen.tsx calls, and read by
     // screens/ProductDetailsScreen.tsx's loadReviews())
     // ---------------------------------------------------------
-
-    // Confirms orderId actually belongs to the caller, the same
-    // get()-based ownership pattern returns/{returnId}'s
-    // ownsReturnOrder() already uses above — this is what stops a
-    // customer from creating a review that claims a rating/photos
-    // against an order that isn't theirs, on top of the userId==uid
-    // check already covering their own identity.
-    function ownsReviewOrder(orderId) {
-      return exists(/databases/$(database)/documents/orders/$(orderId))
-        && get(/databases/$(database)/documents/orders/$(orderId)).data.userId == request.auth.uid;
-    }
-
-    function isValidMobileReview() {
-      let d = request.resource.data;
-      return d.userId == request.auth.uid
-        && d.productId is string && d.productId.size() > 0
-        && d.orderId is string && d.orderId.size() > 0
-        && ownsReviewOrder(d.orderId)
-        // Only once the order has actually been delivered.
-        && get(/databases/$(database)/documents/orders/$(d.orderId)).data.status == 'Delivered'
-        && d.rating is number && d.rating >= 1 && d.rating <= 5
-        && isValidString('review', 2000)
-        && d.photos is list
-        && d.photos.size() <= 10;
-    }
 
     match /reviews/{reviewId} {
       // Public read, matching productReviews above — review content is
@@ -1838,13 +1953,19 @@ service cloud.firestore {
       // the viewer is signed in.
       allow read: if true;
 
-      allow create: if isSignedIn() && isValidMobileReview();
+      // Server-only: app/api/mobile/reviews creates the public review (no uid,
+      // order id, seller uid or e-mail) together with its admin-only
+      // reviewsPrivate/{key} duplicate guard, in one transaction. A direct
+      // client write would put the reviewer's identifiers back on a publicly
+      // readable document and bypass the duplicate guard.
+      allow create: if false;
 
       // No owner-edit/delete path exists in the mobile app today
-      // (submitReview() only ever creates); mirrors productReviews'
-      // own posture rather than inventing one.
+      // (submitReview() only ever creates), and no admin screen deletes a
+      // review from the browser: NO browser writes for anyone, admins
+      // included. Removing a review is a server/Admin SDK operation.
       allow update: if false;
-      allow delete: if isAdmin();
+      allow delete: if false;
     }
 
     // ---------------------------------------------------------
@@ -1885,7 +2006,80 @@ service cloud.firestore {
       // standardShippingCharge. Public read: the storefront (TopStrip,
       // cart) displays these to signed-out visitors too. Admin-only write.
       allow read: if true;
-      allow write: if isAdmin();
+      // Publicly readable, so only customer-facing fields may be ADDED or
+      // CHANGED from an admin browser (lib/publicData/publicFieldPolicy.ts
+      // SETTINGS_PUBLIC_FIELDS). Removing a field stays allowed, so a legacy
+      // updatedBy / commission field never blocks a save and can be cleaned up.
+      // The commission configuration lives in adminSettings (admin-only).
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly(publicSettingsFields())
+        && isValidPublicUpiSettings();
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).addedKeys().hasOnly(publicSettingsFields())
+        && request.resource.data.diff(resource.data).changedKeys().hasOnly(publicSettingsFields())
+        && isValidPublicUpiSettings();
+      allow delete: if isAdmin();
+    }
+
+    // The UPI VPA is published only while UPI collection is ON, and then must
+    // be well-formed (lib/upiVpa.ts UPI_VPA_PATTERN). With UPI OFF the saved
+    // document must not carry a VPA at all — a legacy one has to be removed
+    // in the same write (the admin page does).
+    function isValidPublicUpiSettings() {
+      let d = request.resource.data;
+      return (
+          d.get('upiEnabled', false) == true
+          && d.get('upiVpa', null) is string
+          && d.get('upiVpa', '').matches('^[A-Za-z0-9][A-Za-z0-9._-]{1,255}@[A-Za-z][A-Za-z0-9]{1,63}$')
+        )
+        || (d.get('upiEnabled', false) != true && !('upiVpa' in d));
+    }
+
+    function publicSettingsFields() {
+      return ['deliveryCost', 'freeShippingThreshold', 'standardShippingCharge',
+              'upiEnabled', 'upiPayeeName', 'upiVpa', 'updatedAt'];
+    }
+
+    // ---------------------------------------------------------
+    // Admin-only companions of publicly readable collections
+    // (lib/publicData/publicFieldPolicy.ts): private fields moved out of
+    // settings, products, productQuestions, reviews and vendors_public.
+    // Written only by the Admin SDK (server routes and the ops tools); an
+    // admin may read them.
+    // ---------------------------------------------------------
+    match /adminSettings/{docId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    // The seller cost price: the product's own seller may read it (Edit
+    // Product form); nothing else about the product is stored here.
+    match /productPrivate/{productId} {
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.vendorId == request.auth.uid);
+      allow write: if false;
+    }
+    // Moderation internals (the moderating admin uid): admin only.
+    match /productModerationPrivate/{productId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /productQuestionsPrivate/{questionId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    // Duplicate-review guard + reviewer identity for reviews/{id}
+    // (app/api/mobile/reviews, lib/reviews/reviewKey.ts): admin read only.
+    match /reviewsPrivate/{reviewKey} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    // Suppression metadata of a vendors_public profile (operator identity,
+    // internal reason, time, prior status): admin read only. Written by
+    // scripts/ops/suppress-orphan-public-profile.ts (Admin SDK); the public
+    // profile carries only status "Blocked".
+    match /vendorPublicSuppressions/{uid} {
+      allow read: if isAdmin();
+      allow write: if false;
     }
 
     match /audit_logs/{docId} {
@@ -2164,6 +2358,51 @@ service cloud.firestore {
       allow delete: if isSignedIn()
         && resource.data.userId == request.auth.uid;
     }
+    // ---------------------------------------------------------
+    // Commission ledger (lib/commissionSettlementServer): the immutable
+    // record of the commission charged on each successful sale, one entry
+    // per (order, seller). Written ONLY by the server; an admin and the
+    // seller it belongs to may read it.
+    // ---------------------------------------------------------
+
+    match /commissionLedger/{entryId} {
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.vendorId == request.auth.uid);
+      allow write: if false;
+    }
+
+    // Commission refund reconciliation cases (lib/commissionSettlementServer):
+    // completed refunds that could not be attributed to a product and seller.
+    // They may name several candidate sellers and carry every line of the
+    // order, so only admins read them (a seller sees only the pending count
+    // on their own sellerOrders record). Server-only writes.
+    match /commissionReconciliation/{caseId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // Recorded payment-provider reversals of completed refunds, and the
+    // internal record of post-payout shortfalls still to be recovered from a
+    // seller's FUTURE earnings (never a negative seller balance). YOMICO-
+    // internal: admin read only, server-only writes.
+    match /refundReversals/{id} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    // Seller-borne logistics charges (return pickup / replacement delivery /
+    // RTO at courier-invoiced amounts, and their correcting adjustments):
+    // written only by the server (lib/sellerLogisticsServer); the seller
+    // concerned and admins may read them; nobody edits or deletes one.
+    match /sellerLogisticsCharges/{chargeId} {
+      allow read: if isAdmin() || (isSignedIn() && resource.data.vendorId == request.auth.uid);
+      allow write: if false;
+    }
+
+    match /sellerPayoutRecoveries/{vendorId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
     // ---------------------------------------------------------
     // Everything else: default deny
     // ---------------------------------------------------------

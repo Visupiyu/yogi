@@ -3,7 +3,8 @@ import { sellerEmailNotVerified } from "@/lib/sellerEmailVerification";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { isWithinRateLimit } from "@/lib/rateLimit";
 import { unknownSellerProductFields } from "@/lib/products/sellerProductFields";
-import { planSellerProductEdit, writeSellerProductEdit } from "@/lib/products/sellerProductUpdate";
+import { planSellerProductEdit, readSellerEditContext, writeSellerProductEdit } from "@/lib/products/sellerProductUpdate";
+import { readSellerApproval } from "@/lib/sellerApproval";
 
 // ---------------------------------------------------------------------------
 // Server-authoritative product EDIT for sellers.
@@ -34,7 +35,7 @@ const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
 
 type Outcome =
   | { kind: "ok"; reReview: string[] }
-  | { kind: "error"; status: number; error: string; errors?: string[] };
+  | { kind: "error"; status: number; error: string; errors?: string[]; code?: string };
 
 export async function POST(request: Request) {
   try {
@@ -90,27 +91,25 @@ export async function POST(request: Request) {
 
     const db = getAdminDb();
 
-    // Only an admin-Approved seller may change their products — a Blocked,
-    // Rejected or Pending account cannot, whatever its token. Read by the
-    // verified uid, never from the request.
-    const vendorSnap = await db
-      .collection("vendors")
-      .where("uid", "==", requester.uid)
-      .limit(1)
-      .get();
-    if (vendorSnap.empty) {
-      return Response.json({ error: "No seller account found for this login." }, { status: 403 });
-    }
-    if (vendorSnap.docs[0].data()?.status !== "Approved") {
-      return Response.json(
-        { error: "Your seller account is not approved to change products." },
-        { status: 403 }
-      );
-    }
     const ref = db.collection("products").doc(productId);
 
-
     const outcome = await db.runTransaction<Outcome>(async (tx) => {
+      // Only an admin-Approved seller may change their products — a Blocked,
+      // Rejected or Pending account cannot, whatever its token. Read by the
+      // verified uid, never from the request, with the canonical check
+      // (lib/sellerApproval readSellerApproval — the order paths' rule): EVERY
+      // vendors record for this uid, the legacy vendors/{uid} document and the
+      // vendors_public mirror must agree on Approved, failing closed on any
+      // disagreement or on more records than can be checked. Inside this
+      // transaction, so a concurrent block either lands first or retries it.
+      const seller = await readSellerApproval(db, requester.uid, tx);
+      if (seller.reason === "missing-uid" || seller.reason === "no-record") {
+        return { kind: "error", status: 403, error: "No seller account found for this login." };
+      }
+      if (!seller.approved) {
+        return { kind: "error", status: 403, error: "Your seller account is not approved to change products." };
+      }
+
       const snap = await tx.get(ref);
       if (!snap.exists) {
         return { kind: "error", status: 404, error: "Product not found." };
@@ -126,9 +125,17 @@ export async function POST(request: Request) {
       // The edit rules (changed fields only, category lock, money and pricing
       // policy, derived discount, re-review) — lib/products/sellerProductUpdate,
       // shared with Bulk Edit via Excel.
-      const plan = planSellerProductEdit(existing, incoming);
+      // A Combo's private tax record is read here, still before any write.
+      const ctx = await readSellerEditContext(tx, db, productId, existing, requester.uid);
+      const plan = planSellerProductEdit(existing, incoming, ctx);
       if (!plan.ok) {
-        return { kind: "error", status: plan.status, error: plan.error, ...(plan.errors ? { errors: plan.errors } : {}) };
+        return {
+          kind: "error",
+          status: plan.status,
+          error: plan.error,
+          ...(plan.errors ? { errors: plan.errors } : {}),
+          ...(plan.code ? { code: plan.code } : {}),
+        };
       }
       writeSellerProductEdit(tx, db, ref, existing, plan);
       return { kind: "ok", reReview: plan.reReview };
@@ -136,7 +143,11 @@ export async function POST(request: Request) {
 
     if (outcome.kind === "error") {
       return Response.json(
-        { error: outcome.error, ...(outcome.errors ? { errors: outcome.errors } : {}) },
+        {
+          error: outcome.error,
+          ...(outcome.errors ? { errors: outcome.errors } : {}),
+          ...(outcome.code ? { code: outcome.code } : {}),
+        },
         { status: outcome.status }
       );
     }

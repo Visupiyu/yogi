@@ -4,18 +4,20 @@ import { useQuery } from "@tanstack/react-query";
 import { collection, getDocs, query, orderBy, limit } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { isProductVisible } from "@/lib/products/visibility";
+import { fetchSetPurchasable } from "@/lib/storefront/setAvailabilityClient";
+import { setBadgeText, setPresentationOf } from "@/lib/storefront/setPresentation";
 import { getHiddenCategoryIds, isProductInHiddenCategory } from "@/lib/catalog/categoryVisibility";
 import ProductCard from "./ProductCard";
 import { motion } from "framer-motion";
 
 // Was sorting by createdAt (making this a second "New Arrivals" row
 // under a "Best Sellers" heading) even though `sales` is a real,
-// live-tracked field — checkout increments it on every purchase.
+// live-tracked field â€” checkout increments it on every purchase.
 const BEST_SELLERS_LIMIT = 12;
 
 async function fetchBestSellers() {
   // Over-fetch, then drop products customers must not see (pending review,
-  // rejected, blocked — lib/products/visibility.ts) BEFORE slicing, so the
+  // rejected, blocked â€” lib/products/visibility.ts) BEFORE slicing, so the
   // row still fills when some top sellers are hidden.
   const q = query(
     collection(db, "products"),
@@ -23,10 +25,12 @@ async function fetchBestSellers() {
     limit(BEST_SELLERS_LIMIT * 4)
   );
   const snapshot = await getDocs(q);
+// Sets only when the server reports the purchase gate ON (fails closed).
+  const setPurchasable = await fetchSetPurchasable();
   const hiddenCategoryIds = await getHiddenCategoryIds();
 
   return snapshot.docs
-    .filter((doc) => isProductVisible(doc.data()) && !isProductInHiddenCategory(doc.data(), hiddenCategoryIds))
+    .filter((doc) => isProductVisible(doc.data(), { setPurchasable }) && !isProductInHiddenCategory(doc.data(), hiddenCategoryIds))
     .slice(0, BEST_SELLERS_LIMIT)
     .map((doc) => ({
       ...doc.data(),
@@ -60,7 +64,7 @@ queryFn: fetchBestSellers,
   <div>
 
      <h2 className="text-2xl md:text-2xl font-bold text-gray-900">
-     🏆 Best Sellers
+     ðŸ† Best Sellers
     </h2>
 
     </div>
@@ -111,6 +115,7 @@ queryFn: fetchBestSellers,
     }
     stock={product.stock ?? 0}
     vendorId={product.vendorId}
+    setLabel={setBadgeText(setPresentationOf(product)) || undefined}
   />
 ))}
     
@@ -120,7 +125,7 @@ queryFn: fetchBestSellers,
           <div className="text-center py-10 md:py-16">
 
   <div className="text-6xl mb-4">
-    🏆
+    ðŸ†
   </div>
 
   <h3 className="text-2xl font-bold text-gray-800">
