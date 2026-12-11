@@ -4,7 +4,7 @@ import { computeVendorShare } from "@/lib/vendorEarnings";
 import { istPeriod, reconcileSellerTcs, tcsCollectionEvent, tcsDepositDueDate, TCS_REGISTER_COLLECTION, type TcsCollectionEvent, type TcsRegisterEntry } from "@/lib/tax/tcsRegister";
 import { preGstFactor, readSellerChargesPolicy, TCS_RATE } from "@/lib/sellerCharges";
 import { readTcsClassification, tcsComponentsOn, TCS_CGST_RATE, TCS_IGST_RATE, TCS_SGST_RATE, type TcsComponentAmounts, type TcsComponentRates, type TcsHead, type TcsReviewReason } from "@/lib/tax/tcsClassification";
-import { commissionGstSplit } from "@/lib/commissionPolicy";
+import { commissionGstSplit, istDateOf } from "@/lib/commissionPolicy";
 import { sellerOrderRecordId } from "@/lib/sellerOrderRecord";
 import { returnWindowEndsAt } from "@/lib/returnEligibility";
 import {
@@ -1185,7 +1185,7 @@ export async function recordTcsRegister(db: Firestore, orderId: string, now: Dat
           ...common, ...t, status: liabilityStatus(t.status), basis: "liability", kind: "collection", period,
           collectedAt: Timestamp.fromDate(collection.collectedAt), collectionEvidence: collection.evidence,
           // Recorded after that month's GSTR-8 was due: an amendment for the practitioner.
-          recordedAfterDueDate: istPeriod(now) > period && now.toISOString().slice(0, 10) > tcsDepositDueDate(period),
+          recordedAfterDueDate: istPeriod(now) > period && istDateOf(now) > tcsDepositDueDate(period),
         } as Doc & TcsEntry;
         tx.create(reg.doc(collectionId), coll);
         ids.add(collectionId);

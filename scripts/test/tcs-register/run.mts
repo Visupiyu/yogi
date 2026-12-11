@@ -70,6 +70,7 @@ const { POST: recordPayoutRoute } = await import("../../../app/api/admin/record-
 const { recordTcsRegister, sweepTcsRegister, loadSellerTcsReconciliation } = await import("../../../lib/commissionSettlementServer.ts");
 const { TCS_REGISTER_COLLECTION: REG, summariseTcsRegister, istPeriod, tcsDepositDueDate } = await import("../../../lib/tax/tcsRegister.ts");
 const { nextScheduledPayoutDate } = await import("../../../lib/payoutEligibility.ts");
+const { istDateOf } = await import("../../../lib/commissionPolicy.ts");
 const { itemKeyForOrderIndex, itemRequestId, refundableForOrderIndex } = await import("../../../lib/itemRequests.ts");
 const { loadVendorPayableBreakdown } = await import("../../../lib/vendorPayableServer.ts");
 const { settleOrderCommission, reverseOrderCommission, REFUND_REVERSAL_COLLECTION } = await import("../../../lib/commissionSettlementServer.ts");
@@ -247,6 +248,11 @@ try {
   await confirm(pod.orderId);
   const podA = await recordTcsRegister(db, pod.orderId);
   const paidAt = new Date(Date.now() - 40 * DAY);
+  // Whether the Pay-on-Delivery collection is recorded after its month's GSTR-8
+  // due date depends on today's IST date (40 days back can still be on or before
+  // the 10th, e.g. after a 31-day month or across the IST/UTC midnight), so the
+  // expectation is computed once, in IST, and asserted in RG3 and RG12.
+  const expectedLate = istPeriod(new Date()) > istPeriod(paidAt) && istDateOf(new Date()) > tcsDepositDueDate(istPeriod(paidAt));
   await db.collection("orders").doc(pod.orderId).update({ paymentStatus: "AwaitingVerification", paymentSubmittedAt: Timestamp.fromDate(paidAt), paymentTransactionId: "UPI123" });
   await sweepTcsRegister(db);
   const podB = await regOf(pod.orderId);
@@ -257,8 +263,8 @@ try {
   record("RG3 PAY ON DELIVERY (UPI): nothing while unpaid (confirmed but not collected) or while the partner's reference AWAITS admin verification; once VERIFIED the daily sweep records it, dated by the month the customer PAID (40 days ago) — inter-state IGST ₹10 on ₹2000 — and flags that it was recorded after that month's GSTR-8 due date",
     podA.reason === "not-collected" && podB.length === 0 && podC.length === 1 && pc?.period === istPeriod(paidAt) &&
       pc?.collectionEvidence === "pod-payment-submitted" && pc?.basicAmount === 2000 && J(pc?.components) === J({ igst: 10 }) && pc?.amount === 10 &&
-      pc?.recordedAfterDueDate === (new Date().toISOString().slice(0, 10) > tcsDepositDueDate(istPeriod(paidAt))),
-    J({ a: podA.reason, b: podB.length, c: pc && [pc.period, pc.collectionEvidence, pc.components, pc.recordedAfterDueDate] }));
+      pc?.recordedAfterDueDate === expectedLate,
+    J({ a: podA.reason, b: podB.length, c: pc && [pc.period, pc.collectionEvidence, pc.components, pc.recordedAfterDueDate], expectedLate }));
 
   // =================== Refund BEFORE settlement ===================
   await deliver(on, new Date(Date.now() - 40 * DAY));
@@ -370,8 +376,8 @@ try {
   record("RG12 nothing is mislabelled: no register entry uses the ledger's withheld status \"recorded\" (all valued entries are \"liability-accrued\", basis \"liability\"); every monthly row reports depositStatus \"not-tracked\" and no \"tcs\"/\"deposited\" field; the late Pay-on-Delivery collection is listed for amendment in its month",
     everything.every((e) => e.status !== "recorded" && e.basis === "liability") && everything.some((e) => e.status === "liability-accrued") &&
       sums.every((s) => s.depositStatus === "not-tracked" && !("tcs" in s) && !("deposited" in s)) &&
-      (mPaid?.recordedAfterDueDate ?? []).some((x: Loose) => x.orderId === pod.orderId),
-    J({ statuses: [...new Set(everything.map((e) => e.status))], late: mPaid?.recordedAfterDueDate }));
+      (mPaid?.recordedAfterDueDate ?? []).some((x: Loose) => x.orderId === pod.orderId) === expectedLate,
+    J({ statuses: [...new Set(everything.map((e) => e.status))], late: mPaid?.recordedAfterDueDate, expectedLate }));
 } catch (error) {
   console.error(error);
   record("harness completed without an exception", false, String((error as Error)?.stack || error));
